@@ -7,7 +7,8 @@ use std::rc::Rc;
 use gpui_kit::component::{
     ActiveTheme, Theme,
     input::{
-        Editor, EditorState, LineDecoration, LineDecorationCollection, LineDecorationProvider, Position, Spacer, SpacerProvider, TabSize,
+        Editor, EditorState, LineDecoration, LineDecorationCollection, LineDecorationProvider, MoveDown, MoveLeft,
+        MoveRight, MoveUp, Position, RopeExt as _, Spacer, SpacerProvider, TabSize,
     },
     status_bar::StatusBar,
     h_flex, v_flex,
@@ -17,7 +18,24 @@ use gpui_kit::prelude::FluentBuilder as _;
 
 use crate::diff;
 
-actions!(codey, [CloseWindow, Quit, NextChange, PreviousChange, NextFile, PreviousFile]);
+actions!(
+    codey,
+    [
+        CloseWindow,
+        Quit,
+        NextChange,
+        PreviousChange,
+        NextFile,
+        PreviousFile,
+        ScrollLineDown,
+        ScrollLineUp,
+        HalfPageDown,
+        HalfPageUp,
+    ]
+);
+
+/// The code editor itself, not the find box or other inputs inside it.
+const EDITOR_CONTEXT: &str = "Input && mode == editor";
 
 /// Lines kept visible above the target when jumping to a line.
 const LINE_CONTEXT_ABOVE: u32 = 3;
@@ -115,6 +133,18 @@ fn launch<V: Render + 'static>(
 }
 
 fn bind_keys(cx: &mut App) {
+    // vi navigation. Bound after `gpui_kit::init`, so these win over the
+    // editor's own ctrl-e (end of line) and ctrl-y (redo).
+    cx.bind_keys([
+        KeyBinding::new("h", MoveLeft, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("j", MoveDown, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("k", MoveUp, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("l", MoveRight, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("ctrl-e", ScrollLineDown, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("ctrl-y", ScrollLineUp, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("ctrl-d", HalfPageDown, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("ctrl-u", HalfPageUp, Some(EDITOR_CONTEXT)),
+    ]);
     cx.bind_keys([
         KeyBinding::new("f7", NextChange, None),
         KeyBinding::new("shift-f7", PreviousChange, None),
@@ -153,6 +183,40 @@ fn new_editor<V>(
         }
         state.default_value(text)
     })
+}
+
+/// A vi scroll command.
+#[derive(Clone, Copy)]
+enum ViScroll {
+    /// ctrl-e / ctrl-y: the view moves by one line; the cursor stays.
+    Line { down: bool },
+    /// ctrl-d / ctrl-u: the view and the cursor move by half a page.
+    HalfPage { down: bool },
+}
+
+/// Apply a vi scroll command to `editor`.
+fn vi_scroll(editor: &Entity<EditorState>, cmd: ViScroll, window: &mut Window, cx: &mut App) {
+    editor.update(cx, |state, cx| {
+        let Some(line_height) = state.line_height() else { return };
+        let line_height = f64::from(f32::from(line_height));
+        let (lines, down, move_cursor) = match cmd {
+            ViScroll::Line { down } => (1, down, false),
+            ViScroll::HalfPage { down } => {
+                let viewport = f64::from(f32::from(state.input_bounds().size.height));
+                (((viewport / line_height) / 2.0).floor().max(1.0) as u32, down, true)
+            }
+        };
+        let delta = f64::from(lines) * line_height;
+        // Scroll offsets are negative going down.
+        state.scroll_by_y_f64(if down { -delta } else { delta }, cx);
+        if move_cursor {
+            let pos = state.cursor_position();
+            let last = state.text().lines_len().saturating_sub(1) as u32;
+            let line = if down { (pos.line + lines).min(last) } else { pos.line.saturating_sub(lines) };
+            // The column is clamped to the line's length.
+            state.set_cursor_position(Position::new(line, pos.character), window, cx);
+        }
+    });
 }
 
 /// The `Editor` element as codey shows it.
@@ -231,6 +295,10 @@ impl CodeyView {
     fn close_window(&mut self, _: &CloseWindow, window: &mut Window, _: &mut Context<Self>) {
         window.remove_window();
     }
+
+    fn vi(&mut self, cmd: ViScroll, window: &mut Window, cx: &mut Context<Self>) {
+        vi_scroll(&self.editor, cmd, window, cx);
+    }
 }
 
 impl Render for CodeyView {
@@ -238,6 +306,10 @@ impl Render for CodeyView {
         v_flex()
             .size_full()
             .on_action(cx.listener(Self::close_window))
+            .on_action(cx.listener(|this, _: &ScrollLineDown, w, cx| this.vi(ViScroll::Line { down: true }, w, cx)))
+            .on_action(cx.listener(|this, _: &ScrollLineUp, w, cx| this.vi(ViScroll::Line { down: false }, w, cx)))
+            .on_action(cx.listener(|this, _: &HalfPageDown, w, cx| this.vi(ViScroll::HalfPage { down: true }, w, cx)))
+            .on_action(cx.listener(|this, _: &HalfPageUp, w, cx| this.vi(ViScroll::HalfPage { down: false }, w, cx)))
             .child(editor_element(&self.editor, cx))
             .child(StatusBar::new().left(div().text_xs().child(self.status.clone())))
     }
@@ -544,6 +616,15 @@ impl DiffView {
         true
     }
 
+    /// vi scrolling acts on the focused side; the other follows through the
+    /// scroll sync, since a focused side that scrolls takes the lead.
+    fn vi(&mut self, cmd: ViScroll, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = self.editors.iter().position(|e| e.focus_handle(cx).is_focused(window));
+        if let Some(i) = focused {
+            vi_scroll(&self.editors[i].clone(), cmd, window, cx);
+        }
+    }
+
     fn close_window(&mut self, _: &CloseWindow, window: &mut Window, _: &mut Context<Self>) {
         window.remove_window();
     }
@@ -609,6 +690,10 @@ impl Render for DiffView {
             .on_action(cx.listener(Self::previous_change))
             .on_action(cx.listener(Self::next_file))
             .on_action(cx.listener(Self::previous_file))
+            .on_action(cx.listener(|this, _: &ScrollLineDown, w, cx| this.vi(ViScroll::Line { down: true }, w, cx)))
+            .on_action(cx.listener(|this, _: &ScrollLineUp, w, cx| this.vi(ViScroll::Line { down: false }, w, cx)))
+            .on_action(cx.listener(|this, _: &HalfPageDown, w, cx| this.vi(ViScroll::HalfPage { down: true }, w, cx)))
+            .on_action(cx.listener(|this, _: &HalfPageUp, w, cx| this.vi(ViScroll::HalfPage { down: false }, w, cx)))
             .child(h_flex().flex_1().min_h_0().w_full().child(self.pane(0, cx)).child(self.pane(1, cx)))
             .child(StatusBar::new().left(div().text_xs().child(self.status.clone())))
     }

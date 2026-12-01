@@ -154,8 +154,13 @@ Above **10 MB or 500K lines**, show the file as plain text even if a language wa
 | Next / previous change (diff mode) | F7 / Shift+F7 | same |
 | Next / previous changed file (diff mode) | ⌥F7 / ⇧⌥F7 | Alt+F7 / Shift+Alt+F7 |
 | Scroll | trackpad / wheel / PgUp / PgDn / Home / End | same |
+| vi: cursor left / down / up / right | h / j / k / l | same |
+| vi: scroll one line down / up (cursor stays) | ⌃E / ⌃Y | Ctrl+E / Ctrl+Y |
+| vi: half page down / up (cursor moves with it) | ⌃D / ⌃U | Ctrl+D / Ctrl+U |
 
 Typing, paste, cut, and undo do nothing.
+
+**vi keys.** h/j/k/l move the cursor like the arrow keys, and the view follows the cursor. ⌃E/⌃Y scroll by one line and leave the cursor where it is, even if that is off screen (unlike vi, which drags the cursor along). ⌃D/⌃U scroll by half the visible height and move the cursor down/up by the same number of lines, keeping its column where the line is long enough. The keys are bound only in the code editor's key context (`Input && mode == editor`), so typing in the find box is unaffected; they take precedence over the editor's own ⌃E (end of line) and ⌃Y (redo). There are no counts (`5j`), modes or other vi commands. In diff mode they act on the focused side, and the other side follows through the scroll sync; ⌃D/⌃U move the cursor by lines while padding rows count toward the scroll, so the cursor can drift slightly relative to the view.
 
 ## Diff mode
 
@@ -246,8 +251,9 @@ The window stays hidden unless `CODEY_WALKTHROUGH_SHOW` is set. `tests/walkthrou
 15. Scrolling either side (trackpad, wheel, scrollbar, PgUp/PgDn) moves the other in step, vertically and horizontally. This includes scrolling the left side right after launch, with the pointer already over it and not moved.
 16. An untracked file shows an empty left side; a deleted file an empty right side.
 17. F7 steps down through a file's changes and then on into the next file at its first change; Shift+F7 steps back up and into the previous file at its last change. Both sides stay level, and F7 at the last change of the last file does nothing.
-18. With several changed files, Alt+F7 shows the next one (title, headers, status "file N of M", highlighting and bands all change, scrolled to its first change) and Shift+Alt+F7 goes back; binary files are passed over; Alt+F7 at the last file does nothing.
-19. `codey --diff` outside a repo prints "not a git repository" and exits 1; in a clean repo it prints "no changes" and exits 1.
+18. h/j/k/l move the cursor; ⌃E/⌃Y scroll one line without moving it; ⌃D/⌃U scroll half a page with the cursor. In the find box (⌘F), typing h/j/k/l enters the letters. In diff mode both sides stay level.
+19. With several changed files, Alt+F7 shows the next one (title, headers, status "file N of M", highlighting and bands all change, scrolled to its first change) and Shift+Alt+F7 goes back; binary files are passed over; Alt+F7 at the last file does nothing.
+20. `codey --diff` outside a repo prints "not a git repository" and exits 1; in a clean repo it prints "no changes" and exits 1.
 
 ## Platforms
 
