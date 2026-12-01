@@ -217,7 +217,7 @@ The optional `walkthrough` feature adds the `--script` and `--script-out` flags 
 
 **Walkthrough (`cargo test --features walkthrough`):**
 
-A build with the `walkthrough` feature accepts `--script <file>` and `--script-out <dir>` (default `walkthrough-out`). It runs the script against the window, writes `<dir>/<name>.png` for each `shot` and one line per command to `<dir>/result.txt`, then exits: 0 if every command succeeded, 1 if any failed. A script that doesn't parse is reported before the window opens, exit 2.
+A build with the `walkthrough` feature accepts `--script <file>` and `--script-out <dir>` (default `walkthrough-out`), for a file view or with `--diff`. It runs the script against the window, writes `<dir>/<name>.png` for each `shot` and one line per command to `<dir>/result.txt`, then exits: 0 if every command succeeded, 1 if any failed. A script that doesn't parse is reported before the window opens, exit 2.
 
 | Command | Effect |
 |---|---|
