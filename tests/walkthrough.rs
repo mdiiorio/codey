@@ -71,3 +71,91 @@ fn bad_script_fails_before_the_window_opens() {
     assert_eq!(run.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&run.stderr).contains("line 2"));
 }
+
+/// Bands of solid colour down one column near the right edge, past the end of
+/// the fixture's lines and clear of the scrollbar: `(top, height)` of each run
+/// that isn't the background. The current-line highlight is one; the status
+/// bar (and the find bar, when open) are others.
+fn bands(image: &RgbaImage) -> Vec<(u32, u32)> {
+    let x = image.width() * 9 / 10;
+    let column: Vec<[u8; 4]> = (0..image.height()).map(|y| image.get_pixel(x, y).0).collect();
+    // The background is the most common colour in the column.
+    let mut counts = std::collections::HashMap::new();
+    for c in &column {
+        *counts.entry(*c).or_insert(0usize) += 1;
+    }
+    let background = *counts.iter().max_by_key(|(_, n)| **n).unwrap().0;
+
+    let mut runs = Vec::new();
+    let mut y = 0;
+    while y < column.len() {
+        let colour = column[y];
+        let start = y;
+        while y < column.len() && column[y] == colour {
+            y += 1;
+        }
+        // Skip anti-aliased edges and borders.
+        if colour != background && y - start >= 5 {
+            runs.push((start as u32, (y - start) as u32));
+        }
+    }
+    runs
+}
+
+/// The current-line highlight: the band that doesn't touch the top or bottom
+/// edge (status bar, find bar). Returns its top and height.
+fn current_line(image: &RgbaImage, name: &str) -> (u32, u32) {
+    let inner: Vec<_> = bands(image)
+        .into_iter()
+        .filter(|&(top, h)| top > 0 && top + h < image.height())
+        .collect();
+    assert_eq!(inner.len(), 1, "{name}: expected one current-line band, found {inner:?}");
+    inner[0]
+}
+
+#[test]
+fn vi_keys_move_the_cursor_and_view() {
+    let out = out_dir("walkthrough-vi");
+    let run = codey(&[
+        "tests/walkthrough/sample.rs",
+        "--script",
+        "tests/walkthrough/vi.txt",
+        "--script-out",
+        out.to_str().unwrap(),
+    ]);
+    let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
+    assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+    for line in results.lines() {
+        assert!(line.contains("-> ok"), "{results}");
+    }
+
+    let shot = |name: &str| image::open(out.join(format!("{name}.png"))).unwrap().to_rgba8();
+    let (motion, halfpage, pin_top, pin_bottom, find) =
+        (shot("motion"), shot("halfpage"), shot("pin_top"), shot("pin_bottom"), shot("find"));
+
+    // j j j l l w w: line 5, the fifth row from the top.
+    let (top, line_height) = current_line(&motion, "motion");
+    assert_eq!(top / line_height, 4, "motion: band at y={top}, line height {line_height}");
+
+    // ctrl-d moves the view, and the cursor with it.
+    assert!(halfpage != motion, "ctrl-d changed nothing");
+    current_line(&halfpage, "halfpage");
+
+    // ctrl-e past the cursor pins it to the top row.
+    let (top, h) = current_line(&pin_top, "pin_top");
+    assert!(top < h, "pin_top: band at y={top}, not on the top row");
+
+    // ctrl-y past the cursor pins it to the bottom row, just above the status bar.
+    let (top, h) = current_line(&pin_bottom, "pin_bottom");
+    let status_top = bands(&pin_bottom).last().unwrap().0;
+    assert!(status_top - (top + h) < h, "pin_bottom: band ends at y={}, status bar at {status_top}", top + h);
+
+    // / opens the find bar across the top and focuses its input, so the
+    // editor stops drawing its current-line highlight.
+    let top_strip = |image: &RgbaImage| -> Vec<[u8; 4]> {
+        (0..h).flat_map(|y| (0..image.width()).map(move |x| (x, y))).map(|(x, y)| image.get_pixel(x, y).0).collect()
+    };
+    assert!(top_strip(&find) != top_strip(&pin_bottom), "/ drew nothing at the top");
+    let inner = bands(&find).into_iter().filter(|&(t, bh)| t > 0 && t + bh < find.height()).count();
+    assert_eq!(inner, 0, "/ left the editor focused (current-line band still drawn)");
+}

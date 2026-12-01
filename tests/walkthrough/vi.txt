@@ -1,0 +1,101 @@
+# vi keys on the fixture. Run by tests/walkthrough.rs, which checks where the
+# current-line highlight lands in each shot.
+wait 1.5        # let highlighting finish
+shot open
+# Line 4 is empty, so l stays put; w goes to line 5's `///`, then `A`.
+key j
+key j
+key j
+key l
+key l
+key w
+key w
+shot motion     # cursor on line 5 (screen row 4)
+key ctrl-d
+wait 0.2
+shot halfpage   # view and cursor half a page down
+# Scroll down until the cursor is pinned to the top line.
+key ctrl-e
+key ctrl-e
+key ctrl-e
+key ctrl-e
+key ctrl-e
+key ctrl-e
+key ctrl-e
+key ctrl-e
+key ctrl-e
+key ctrl-e
+key ctrl-e
+key ctrl-e
+key ctrl-e
+key ctrl-e
+key ctrl-e
+key ctrl-e
+key ctrl-e
+key ctrl-e
+key ctrl-e
+key ctrl-e
+key ctrl-e
+key ctrl-e
+key ctrl-e
+key ctrl-e
+key ctrl-e
+wait 0.2
+shot pin_top    # cursor on the top line
+# Scroll back up past the start: the cursor is pinned to the bottom line.
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+key ctrl-y
+wait 0.2
+shot pin_bottom # back at the top of the file, cursor on the bottom line
+key /
+wait 0.3
+shot find       # / opens the find bar
+quit

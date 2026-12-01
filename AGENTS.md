@@ -42,6 +42,7 @@ cargo build --features walkthrough
 
 - Commands, one per line: `wait <seconds>`, `key <keystroke>` (GPUI syntax: `cmd-f`, `pagedown`, `shift-down`), `shot <name>`, `quit`. `#` starts a comment.
 - Output: `<out>/<name>.png` and `<out>/result.txt` with one `ok` or `failed:` line per command. Exit 0 if all succeeded, 1 if any failed, 2 if the script doesn't parse.
+- `tests/walkthrough/vi.txt` and its test show how to assert where the cursor is: find the current-line highlight band in a pixel column right of the text.
 - `--script` also works with `--diff`, so the diff view can be checked the same way (`key f7` steps to the next change).
 - Read the PNGs to check the result. The window stays hidden and renders at 1x; set `CODEY_WALKTHROUGH_SHOW=1` to show it.
 - Highlighting finishes in the background and there is no signal for it, so start a script with a `wait`.
