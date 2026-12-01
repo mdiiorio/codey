@@ -1310,13 +1310,15 @@ impl Render for DirView {
         })
         .scroll_bounce(false);
 
+        // Two equal halves across the panel, the shown one underlined.
         let tabs = TabBar::new("tree-mode")
-            .segmented()
+            .underline()
+            .w_full()
             .small()
             .selected_index(self.mode)
             .on_click(cx.listener(|this, mode: &usize, window, cx| this.set_mode(*mode, window, cx)))
-            .child(Tab::new().label("All"))
-            .child(Tab::new().label("Changed"));
+            .child(Tab::new().label("All").flex_1())
+            .child(Tab::new().label("Changed").flex_1());
         // The tree is drawn even when a note stands in for an empty list: it holds
         // the keyboard focus, and keys reach this view only through a drawn element.
         let note = self.changed_note.clone().filter(|_| self.mode == CHANGED_FILES).map(|note| {
