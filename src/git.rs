@@ -109,6 +109,13 @@ pub fn repo_root(dir: &Path) -> Result<PathBuf, GitError> {
     }
 }
 
+/// Tracked files plus untracked ones that aren't ignored, under `dir` and
+/// relative to it. Includes files deleted from the working tree.
+pub fn list_files(dir: &Path) -> Result<Vec<String>, GitError> {
+    let out = git(dir, &["ls-files", "-z", "--cached", "--others", "--exclude-standard"])?;
+    Ok(split_z(&out).collect())
+}
+
 /// `HEAD`, or the empty tree when there are no commits yet.
 fn base(root: &Path) -> &'static str {
     match git(root, &["rev-parse", "--verify", "--quiet", "HEAD"]) {

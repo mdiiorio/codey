@@ -1,6 +1,6 @@
 # codey
 
-A minimal native viewer that opens one source file in a window with syntax highlighting. It is read-only and starts fast. Built with Rust and [GPUI](https://github.com/longbridge/gpui-kit).
+A minimal native viewer that opens a source file in a window with syntax highlighting, or a directory with a file tree. It is read-only and starts fast. Built with Rust and [GPUI](https://github.com/longbridge/gpui-kit).
 
 ```
 codey src/main.rs
@@ -21,6 +21,7 @@ codey <FILE>                 # open a file
 codey src/main.rs:40         # open scrolled to line 40
 codey +40 src/main.rs        # same; also --line 40
 codey --lang rust notes.txt  # override language detection (or --lang plain)
+codey .                      # browse a directory: file tree on the left
 cat foo.py | codey -         # read from stdin
 codey --diff                 # changed files in this git repo vs HEAD, side by side
 codey --diff src/            # same, limited to changes under src/
@@ -28,9 +29,11 @@ codey --diff src/            # same, limited to changes under src/
 
 `codey` blocks until the window is closed, so it works as a `git difftool`- or `$EDITOR`-style command.
 
-**Keys:** ⌘C copy · ⌘A select all · ⌘F find · ⌘W / ⌘Q close. vi navigation: h j k l · w / W next word · / find · ⌃E / ⌃Y scroll a line · ⌃D / ⌃U half page. In `--diff`: F7 / Shift+F7 next / previous change (continuing into the next / previous file); ⌥F7 / ⇧⌥F7 next / previous file.
+**Keys:** ⌘C copy · ⌘A select all · ⌘F find · ⌘W / ⌘Q close. vi navigation: h j k l · w / W next word · / find · ⌃E / ⌃Y scroll a line · ⌃D / ⌃U half page. In a directory: arrow keys move and expand / collapse; ⌘0 / ⌘1 focus the tree / the file. In `--diff`: F7 / Shift+F7 next / previous change (continuing into the next / previous file); ⌥F7 / ⇧⌥F7 next / previous file.
 
 **Languages:** Rust, Swift, C, C++, Python, JavaScript, TypeScript/TSX, Go, JSON, TOML, YAML, Markdown, Bash, HTML, CSS, Makefile, CMake, Ruby. The language is detected from the filename, the extension, or a shebang line. Anything else opens as plain text.
+
+**Directories:** in a git repository the tree lists tracked and untracked files and leaves out ignored ones; elsewhere it lists everything except `.git`. At most 20,000 files are listed.
 
 **Limits:** files over 64 MB and binary files are refused. Files over 10 MB or 500K lines open without highlighting.
 
@@ -39,7 +42,7 @@ codey --diff src/            # same, limited to changes under src/
 | Code | Meaning |
 |---|---|
 | 0 | Window opened and closed normally |
-| 1 | File error (not found, directory, unreadable); with `--diff`, not a git repo or no changes |
+| 1 | File or directory error (not found, unreadable); with `--diff`, not a git repo or no changes |
 | 2 | Usage error |
 | 3 | Unsupported content (binary or too large) |
 

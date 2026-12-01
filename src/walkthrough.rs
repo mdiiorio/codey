@@ -7,6 +7,7 @@
 //! ```text
 //! wait <seconds>
 //! key <keystroke>     # GPUI syntax, e.g. `cmd-f`, `pagedown`, `shift-down`
+//! click <x> <y>       # left click, in window points from the top left
 //! shot <name>         # writes <out>/<name>.png
 //! quit
 //! ```
@@ -20,7 +21,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 // Not a glob: with test-support on, GPUI exports a `test` macro that would shadow `#[test]`.
-use gpui_kit::{AnyWindowHandle, App, AppContext as _, AsyncApp, Keystroke};
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, AsyncApp, Keystroke, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PlatformInput, point, px,
+};
 
 /// Most frames `shot` draws while waiting for the window to settle.
 const MAX_FRAMES: usize = 40;
@@ -29,6 +33,7 @@ const MAX_FRAMES: usize = 40;
 enum Command {
     Wait(Duration),
     Key(Keystroke),
+    Click(f32, f32),
     Shot(String),
     Quit,
 }
@@ -80,6 +85,13 @@ fn parse_line(line: &str) -> Result<Command, String> {
             // `Keystroke::parse` wants a 'static str; a script is read once per process.
             let source: &'static str = Box::leak(arg.to_string().into_boxed_str());
             Keystroke::parse(source).map(Command::Key).map_err(|e| e.to_string())
+        }
+        "click" => {
+            let coords: Vec<f32> = arg.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+            match coords[..] {
+                [x, y] if arg.split_whitespace().count() == 2 && x >= 0.0 && y >= 0.0 => Ok(Command::Click(x, y)),
+                _ => Err(format!("click needs x and y, got '{arg}'")),
+            }
         }
         "shot" => {
             let plain = !arg.is_empty() && arg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
@@ -138,6 +150,31 @@ async fn run(command: &Command, out_dir: &Path, window: AnyWindowHandle, cx: &mu
                 .map_err(|e| e.to_string())?;
             Ok(if handled { String::new() } else { "(not handled)".to_string() })
         }
+        Command::Click(x, y) => {
+            // Hit testing uses the last drawn frame, so draw what earlier commands changed.
+            draw_frames(window, cx).await?;
+            let position = point(px(*x), px(*y));
+            let modifiers = Modifiers::default();
+            let button = MouseButton::Left;
+            cx.update_window(window, |_, window, cx| {
+                let events = [
+                    PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers }),
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        button,
+                        position,
+                        modifiers,
+                        click_count: 1,
+                        first_mouse: false,
+                    }),
+                    PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count: 1 }),
+                ];
+                for event in events {
+                    window.dispatch_event(event, cx);
+                }
+            })
+            .map_err(|e| e.to_string())?;
+            Ok(String::new())
+        }
         Command::Shot(name) => {
             draw_frames(window, cx).await?;
             let image = cx
@@ -181,13 +218,14 @@ mod tests {
 
     #[test]
     fn parses_each_command() {
-        let script = "# comment\n\nwait 0.5\nKEY cmd-f  # trailing\nshot find_open\nquit\n";
+        let script = "# comment\n\nwait 0.5\nKEY cmd-f  # trailing\nclick 40 12.5\nshot find_open\nquit\n";
         let commands: Vec<Command> = parse(script).unwrap().into_iter().map(|(_, c)| c).collect();
         assert_eq!(
             commands,
             vec![
                 Command::Wait(Duration::from_millis(500)),
                 Command::Key(Keystroke::parse("cmd-f").unwrap()),
+                Command::Click(40.0, 12.5),
                 Command::Shot("find_open".into()),
                 Command::Quit,
             ]
@@ -201,6 +239,9 @@ mod tests {
         assert!(parse("wait -1").is_err());
         assert!(parse("shot ../escape").is_err());
         assert!(parse("shot").is_err());
+        assert!(parse("click 10").is_err());
+        assert!(parse("click 10 x").is_err());
+        assert!(parse("click 10 20 30").is_err());
         assert!(parse("quit now").is_err());
     }
 }

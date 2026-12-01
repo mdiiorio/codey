@@ -1,0 +1,13 @@
+# Browse tests/walkthrough/tree. Run by tests/walkthrough.rs.
+wait 0.5
+shot start          # the first row, docs, is selected; no file yet
+key enter           # expand docs
+key down            # docs/guide.md
+wait 1
+shot nested
+key down            # alpha.rs
+wait 1.5            # let highlighting finish
+shot rust
+click 40 20         # collapse docs; alpha.rs stays shown
+shot collapsed
+quit

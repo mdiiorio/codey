@@ -61,6 +61,31 @@ fn smoke_script_takes_screenshots() {
 }
 
 #[test]
+fn directory_shows_a_tree_and_opens_files() {
+    let out = out_dir("walkthrough-tree");
+    let run = codey(&[
+        "tests/walkthrough/tree",
+        "--script",
+        "tests/walkthrough/tree.txt",
+        "--script-out",
+        out.to_str().unwrap(),
+    ]);
+    let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
+    assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+    for line in results.lines() {
+        assert!(line.contains("-> ok"), "{results}");
+    }
+
+    let shot = |name: &str| image::open(out.join(format!("{name}.png"))).unwrap().to_rgba8();
+    let (start, nested, rust, collapsed) = (shot("start"), shot("nested"), shot("rust"), shot("collapsed"));
+    // Only the tree and a hint at first; the Rust file brings highlighting colours.
+    assert!(distinct_colours(&rust) > distinct_colours(&start) + 50, "alpha.rs looks unhighlighted");
+    assert!(start != nested, "opening docs/guide.md changed nothing");
+    assert!(nested != rust, "opening alpha.rs changed nothing");
+    assert!(rust != collapsed, "clicking docs changed nothing");
+}
+
+#[test]
 fn bad_script_fails_before_the_window_opens() {
     let dir = out_dir("walkthrough-bad");
     std::fs::create_dir_all(&dir).unwrap();

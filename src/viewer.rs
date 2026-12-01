@@ -1,5 +1,5 @@
-//! The GPUI window: one read-only code editor plus a status bar, or two side
-//! by side for a diff.
+//! The GPUI window: one read-only code editor plus a status bar, two side by
+//! side for a diff, or a file tree beside one for a directory.
 
 use std::ops::Range;
 use std::rc::Rc;
@@ -11,13 +11,16 @@ use gpui_kit::component::{
         MoveRight, MoveUp, Position, RopeExt as _, Search, Spacer, SpacerProvider, TabSize, TextDecoration,
         TextDecorationCollection,
     },
+    list::ListItem,
+    resizable::{h_resizable, resizable_panel},
     status_bar::StatusBar,
-    h_flex, v_flex,
+    tree::{TreeItem, TreeState, tree},
+    h_flex, v_flex, Icon, IconName, Sizable as _,
 };
 use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _;
 
-use crate::{diff, vi};
+use crate::{diff, dir, vi};
 
 actions!(
     codey,
@@ -34,6 +37,8 @@ actions!(
         HalfPageUp,
         WordForward,
         BigWordForward,
+        FocusTree,
+        FocusFile,
     ]
 );
 
@@ -57,6 +62,23 @@ pub struct ViewerConfig {
     pub initial_line: Option<u32>,
 }
 
+impl ViewerConfig {
+    /// `Rust · 184 lines · UTF-8`, plus notes.
+    fn status(&self) -> String {
+        let mut status = format!(
+            "{} · {} {}",
+            self.language_display,
+            self.line_count,
+            if self.line_count == 1 { "line" } else { "lines" }
+        );
+        status.push_str(if self.lossy { " · UTF-8 (lossy)" } else { " · UTF-8" });
+        if self.highlighting_off {
+            status.push_str(" · highlighting off (large file)");
+        }
+        status
+    }
+}
+
 /// A walkthrough script to run against the window. Always `None` without the
 /// `walkthrough` feature.
 #[cfg(feature = "walkthrough")]
@@ -76,13 +98,20 @@ pub fn run_diff(config: DiffConfig, script: Script) {
     launch(title, size(px(1400.), px(800.)), script, move |window, cx| DiffView::new(config, window, cx));
 }
 
+/// Open a directory window and block until it closes.
+pub fn run_dir(config: DirConfig, script: Script) {
+    let title = config.title.clone();
+    launch(title, size(px(1280.), px(800.)), script, move |window, cx| DirView::new(config, window, cx));
+}
+
 fn launch<V: Render + 'static>(
     title: String,
     window_size: Size<Pixels>,
     script: Script,
     build: impl FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
 ) {
-    gpui_kit::application().run(move |cx| {
+    // Without the bundled assets every icon (tree chevrons, the find bar's buttons) draws blank.
+    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
         pick_code_font(cx);
         bind_keys(cx);
@@ -158,14 +187,24 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-f7", PreviousChange, None),
         KeyBinding::new("alt-f7", NextFile, None),
         KeyBinding::new("shift-alt-f7", PreviousFile, None),
+        // The tree binds the arrow keys itself but leaves Enter (expand / collapse) unbound.
+        KeyBinding::new(
+            "enter",
+            gpui_kit::base::actions::Confirm { secondary: false },
+            Some(gpui_kit::base::tree_key_context()),
+        ),
     ]);
     #[cfg(target_os = "macos")]
     cx.bind_keys([
+        KeyBinding::new("cmd-0", FocusTree, None),
+        KeyBinding::new("cmd-1", FocusFile, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-q", Quit, None),
     ]);
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([
+        KeyBinding::new("ctrl-0", FocusTree, None),
+        KeyBinding::new("ctrl-1", FocusFile, None),
         KeyBinding::new("ctrl-w", CloseWindow, None),
         KeyBinding::new("ctrl-q", Quit, None),
         KeyBinding::new("alt-f4", CloseWindow, None),
@@ -379,19 +418,10 @@ pub struct CodeyView {
 
 impl CodeyView {
     fn new(config: ViewerConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let ViewerConfig { text, language, language_display, line_count, lossy, highlighting_off, initial_line, .. } =
-            config;
+        let status = config.status();
+        let ViewerConfig { text, language, line_count, initial_line, .. } = config;
 
         let editor = new_editor(text, language, window, cx);
-
-        let mut status = format!(
-            "{language_display} · {line_count} {}",
-            if line_count == 1 { "line" } else { "lines" }
-        );
-        status.push_str(if lossy { " · UTF-8 (lossy)" } else { " · UTF-8" });
-        if highlighting_off {
-            status.push_str(" · highlighting off (large file)");
-        }
 
         // Focus the editor so selection, copy and find work immediately.
         let focus = editor.focus_handle(cx);
@@ -901,6 +931,184 @@ impl Render for DiffView {
             .on_action(cx.listener(|this, _: &WordForward, w, cx| this.word(false, w, cx)))
             .on_action(cx.listener(|this, _: &BigWordForward, w, cx| this.word(true, w, cx)))
             .child(h_flex().flex_1().min_h_0().w_full().child(self.pane(0, cx)).child(self.pane(1, cx)))
+            .child(StatusBar::new().left(div().text_xs().child(self.status.clone())))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Directory view
+
+/// Loads a file by its path relative to the directory.
+pub type LoadFile = Box<dyn Fn(&str) -> Result<ViewerConfig, String>>;
+
+pub struct DirConfig {
+    /// Window title while no file is shown.
+    pub title: String,
+    /// Status bar text while no file is shown.
+    pub status: String,
+    pub nodes: Vec<dir::Node>,
+    pub load: LoadFile,
+}
+
+/// Width the tree starts at, and each level's indent.
+const TREE_WIDTH: Pixels = px(260.);
+const TREE_INDENT: Pixels = px(14.);
+
+fn tree_item(node: dir::Node) -> TreeItem {
+    TreeItem::new(node.path, node.name).children(node.children.into_iter().map(tree_item))
+}
+
+pub struct DirView {
+    tree: Entity<TreeState>,
+    editor: Entity<EditorState>,
+    /// Relative path of the selected file, shown or not.
+    open: Option<SharedString>,
+    /// Shown in place of the editor: a hint before a file is picked, or why
+    /// the selected one can't be shown.
+    message: Option<SharedString>,
+    title: String,
+    dir_status: SharedString,
+    status: SharedString,
+    load: LoadFile,
+    _subscription: Subscription,
+}
+
+impl DirView {
+    fn new(config: DirConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let DirConfig { title, status, nodes, load } = config;
+        let message = if nodes.is_empty() { "No files" } else { "Select a file" };
+
+        let items: Vec<TreeItem> = nodes.into_iter().map(tree_item).collect();
+        let tree = cx.new(|cx| TreeState::new(cx).items(items));
+        let editor = new_editor(String::new(), None, window, cx);
+        let subscription = cx.observe_in(&tree, window, |this, _, window, cx| this.show_selected(window, cx));
+
+        // Arrow keys work immediately, starting from the first row.
+        tree.update(cx, |tree, cx| tree.set_selected_index(Some(0), cx));
+        let focus = tree.focus_handle(cx);
+        window.defer(cx, move |window, cx| focus.focus(window, cx));
+
+        let dir_status: SharedString = status.into();
+        Self {
+            tree,
+            editor,
+            open: None,
+            message: Some(message.into()),
+            title,
+            status: dir_status.clone(),
+            dir_status,
+            load,
+            _subscription: subscription,
+        }
+    }
+
+    /// Show the file selected in the tree, unless it's already the one shown.
+    /// Selecting a directory leaves the current file up.
+    fn show_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.tree.read(cx).selected_entry().filter(|e| !e.is_folder()).map(|e| e.item().id.clone())
+        else {
+            return;
+        };
+        if self.open.as_ref() == Some(&id) {
+            return;
+        }
+        match (self.load)(&id) {
+            Ok(config) => {
+                window.set_window_title(&config.title);
+                self.status = config.status().into();
+                self.message = None;
+                self.editor.update(cx, |state, cx| {
+                    // An empty name is the editor's plain text.
+                    state.set_highlighter(config.language.unwrap_or(""), cx);
+                    state.set_value(config.text, window, cx);
+                });
+            }
+            Err(err) => {
+                window.set_window_title(&self.title);
+                self.status = self.dir_status.clone();
+                self.message = Some(format!("{id}: {err}").into());
+            }
+        }
+        self.open = Some(id);
+        cx.notify();
+    }
+
+    fn focus_tree(&mut self, _: &FocusTree, window: &mut Window, cx: &mut Context<Self>) {
+        self.tree.update(cx, |tree, cx| tree.focus(window, cx));
+    }
+
+    fn focus_file(&mut self, _: &FocusFile, window: &mut Window, cx: &mut Context<Self>) {
+        if self.message.is_none() {
+            self.editor.focus_handle(cx).focus(window, cx);
+        }
+    }
+
+    fn close_window(&mut self, _: &CloseWindow, window: &mut Window, _: &mut Context<Self>) {
+        window.remove_window();
+    }
+
+    fn vi(&mut self, cmd: ViScroll, window: &mut Window, cx: &mut Context<Self>) {
+        vi_scroll(&self.editor, cmd, window, cx);
+    }
+
+    fn word(&mut self, big: bool, window: &mut Window, cx: &mut Context<Self>) {
+        word_forward(&self.editor, big, window, cx);
+    }
+}
+
+impl Render for DirView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let rows = tree(&self.tree, |ix, entry, _, _, cx| {
+            let marker = if entry.is_folder() {
+                let icon = if entry.is_expanded() { IconName::ChevronDown } else { IconName::ChevronRight };
+                Icon::new(icon).small().text_color(cx.theme().muted_foreground).into_any_element()
+            } else {
+                div().size_4().into_any_element()
+            };
+            ListItem::new(ix).pl(px(6.) + TREE_INDENT * entry.depth() as f32).child(
+                h_flex().gap_1().text_sm().child(marker).child(div().truncate().child(entry.item().label.clone())),
+            )
+        })
+        .scroll_bounce(false);
+
+        let file = match &self.message {
+            Some(message) => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(message.clone())
+                .into_any_element(),
+            None => editor_element(&self.editor, cx).into_any_element(),
+        };
+
+        v_flex()
+            .size_full()
+            .on_action(cx.listener(Self::close_window))
+            .on_action(cx.listener(Self::focus_tree))
+            .on_action(cx.listener(Self::focus_file))
+            .on_action(cx.listener(|this, _: &ScrollLineDown, w, cx| this.vi(ViScroll::Line { down: true }, w, cx)))
+            .on_action(cx.listener(|this, _: &ScrollLineUp, w, cx| this.vi(ViScroll::Line { down: false }, w, cx)))
+            .on_action(cx.listener(|this, _: &HalfPageDown, w, cx| this.vi(ViScroll::HalfPage { down: true }, w, cx)))
+            .on_action(cx.listener(|this, _: &HalfPageUp, w, cx| this.vi(ViScroll::HalfPage { down: false }, w, cx)))
+            .on_action(cx.listener(|this, _: &WordForward, w, cx| this.word(false, w, cx)))
+            .on_action(cx.listener(|this, _: &BigWordForward, w, cx| this.word(true, w, cx)))
+            .child(
+                div().flex_1().min_h_0().w_full().child(
+                    h_resizable("dir-split")
+                        .child(
+                            resizable_panel()
+                                .size(TREE_WIDTH)
+                                .size_range(px(140.)..px(600.))
+                                .fixed()
+                                .child(div().size_full().py_1().bg(theme.sidebar).child(rows)),
+                        )
+                        .child(resizable_panel().child(v_flex().size_full().child(file))),
+                ),
+            )
             .child(StatusBar::new().left(div().text_xs().child(self.status.clone())))
     }
 }

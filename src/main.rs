@@ -1,4 +1,5 @@
 mod diff;
+mod dir;
 mod file;
 mod git;
 mod language;
@@ -19,7 +20,8 @@ use crate::file::LoadedFile;
 #[derive(Parser, Debug)]
 #[command(name = "codey", version, about)]
 struct Args {
-    /// File to show. Use `-` to read from stdin. `path:N` jumps to line N.
+    /// File to show, or a directory to browse. Use `-` to read from stdin.
+    /// `path:N` jumps to line N.
     /// With `--diff`, an optional path that limits which changes are shown.
     #[arg(value_name = "FILE", required_unless_present = "diff")]
     file: Option<PathBuf>,
@@ -77,6 +79,11 @@ fn main() -> ExitCode {
     let file = args.file.as_deref().expect("clap requires FILE without --diff");
 
     let target = resolve_target(file, |p| p.exists());
+    if let Target::Path { path, .. } = &target {
+        if path.is_dir() {
+            return run_dir(path, &args, script);
+        }
+    }
     let (loaded, path_line) = match &target {
         Target::Stdin => (file::load_reader(std::io::stdin().lock()), None),
         Target::Path { path, line } => {
@@ -96,23 +103,74 @@ fn main() -> ExitCode {
         }
     };
 
-    let detected = language::detect(loaded.path.as_deref(), loaded.first_line(), args.lang.map(|l| l.0));
+    let config = viewer_config(loaded, args.lang.map(|l| l.0), args.line.or(path_line));
+    viewer::run(config, script);
+    ExitCode::SUCCESS
+}
+
+/// Everything the window shows for one loaded file.
+fn viewer_config(loaded: LoadedFile, lang: Option<Option<&'static str>>, initial_line: Option<u32>) -> viewer::ViewerConfig {
+    let detected = language::detect(loaded.path.as_deref(), loaded.first_line(), lang);
     let line_count = loaded.line_count();
     let too_large = language::too_large_to_highlight(loaded.text.len(), line_count);
-
-    let config = viewer::ViewerConfig {
+    viewer::ViewerConfig {
         title: window_title(&loaded, too_large),
         language: if too_large { None } else { detected },
         language_display: language::display_name(detected),
         line_count,
         lossy: loaded.lossy,
         highlighting_off: too_large && detected.is_some(),
-        initial_line: args.line.or(path_line),
+        initial_line,
         text: loaded.text,
-    };
+    }
+}
 
-    viewer::run(config, script);
+/// `codey <DIR>`: list the directory here, before GPUI starts. Files load
+/// later from the window, where an error is shown in place of the file.
+fn run_dir(path: &Path, args: &Args, script: viewer::Script) -> ExitCode {
+    if args.line.is_some() {
+        eprintln!("codey: --line needs a file, not a directory");
+        return ExitCode::from(2);
+    }
+    let listing = match dir::list(path) {
+        Ok(listing) => listing,
+        Err(err) => {
+            eprintln!("codey: {}: {err}", path.display());
+            return ExitCode::from(1);
+        }
+    };
+    let root = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let title = dir_title(&root);
+    let status = dir_status(&listing);
+    let lang = args.lang.map(|l| l.0);
+    let load = move |rel: &str| -> Result<viewer::ViewerConfig, String> {
+        let loaded = file::load_path(&root.join(rel), rel).map_err(|e| e.to_string())?;
+        Ok(viewer_config(loaded, lang, None))
+    };
+    viewer::run_dir(viewer::DirConfig { title, status, nodes: listing.nodes, load: Box::new(load) }, script);
     ExitCode::SUCCESS
+}
+
+/// `codey — ~/src`.
+fn dir_title(root: &Path) -> String {
+    let name = root.file_name().map_or_else(|| root.display().to_string(), |n| n.to_string_lossy().into_owned());
+    match root.parent() {
+        Some(parent) => format!("{name} — {}", tildify(parent)),
+        None => name,
+    }
+}
+
+/// `128 files · ignored files hidden`, plus a note when the listing was cut short.
+fn dir_status(listing: &dir::Listing) -> String {
+    let n = listing.file_count;
+    let mut s = format!("{n} {}", if n == 1 { "file" } else { "files" });
+    if listing.truncated {
+        s = format!("first {s} shown");
+    }
+    if listing.from_git {
+        s.push_str(" · ignored files hidden");
+    }
+    s
 }
 
 /// Read the `--script` file, if one was given.

@@ -5,13 +5,13 @@ codey is a read-only native source viewer built on GPUI. `SPEC.md` is the source
 ## Build & test
 
 - Rust comes from rustup (`~/.cargo/bin`). A non-login shell may not have it on PATH: run `. "$HOME/.cargo/env"` first.
-- `cargo test`: unit tests for `file.rs`, `language.rs` and the CLI parsing in `main.rs`.
+- `cargo test`: unit tests for the GPUI-free modules and the CLI parsing in `main.rs`, plus `tests/cli.rs`, which runs the binary for errors reported before a window opens.
 - `cargo test --features walkthrough`: also runs `tests/walkthrough.rs`, which drives the real binary and takes screenshots (macOS, needs a logged-in desktop session; about 5 seconds).
 - `cargo build --release`. The first build compiles all of GPUI and takes several minutes. Run it in the background.
 
 ## Rules
 
-- `file.rs` and `language.rs` must not depend on GPUI. A future diff tool will reuse them.
+- `file.rs`, `language.rs`, `git.rs`, `diff.rs` and `dir.rs` must not depend on GPUI.
 - Anything that can fail (arguments, file loading, validation) happens in `main.rs` before GPUI starts, so errors reach the terminal with the right exit code (see SPEC.md).
 - `gpui-kit` is pinned to `=0.12.0`. Don't bump it casually: GPUI's API changes between releases.
 
@@ -40,14 +40,14 @@ cargo build --features walkthrough
 ./target/debug/codey src/main.rs:40 --script tests/walkthrough/smoke.txt --script-out /tmp/shots
 ```
 
-- Commands, one per line: `wait <seconds>`, `key <keystroke>` (GPUI syntax: `cmd-f`, `pagedown`, `shift-down`), `shot <name>`, `quit`. `#` starts a comment.
+- Commands, one per line: `wait <seconds>`, `key <keystroke>` (GPUI syntax: `cmd-f`, `pagedown`, `shift-down`), `click <x> <y>` (left click, window points from the top left; these equal screenshot pixels while the window is hidden), `shot <name>`, `quit`. `#` starts a comment.
 - Output: `<out>/<name>.png` and `<out>/result.txt` with one `ok` or `failed:` line per command. Exit 0 if all succeeded, 1 if any failed, 2 if the script doesn't parse.
 - `tests/walkthrough/vi.txt` and its test show how to assert where the cursor is: find the current-line highlight band in a pixel column right of the text.
-- `--script` also works with `--diff`, so the diff view can be checked the same way (`key f7` steps to the next change).
+- `--script` also works with a directory (`codey . --script ...`) and with `--diff`, so the diff view can be checked the same way (`key f7` steps to the next change).
 - Read the PNGs to check the result. The window stays hidden and renders at 1x; set `CODEY_WALKTHROUGH_SHOW=1` to show it.
 - Highlighting finishes in the background and there is no signal for it, so start a script with a `wait`.
 - A scripted run turns on GPUI's reduced motion, so fades snap and repeat runs give identical PNGs on one machine. Wall-clock state can still differ if a `shot` lands on a boundary: the scrollbar hides 2 seconds after the last scroll. Whether PNGs match across machines is untested, so there are no stored reference images.
-- There is no mouse, scroll wheel or text input yet. Add a command in `src/walkthrough.rs` if you need one.
+- There is no scroll wheel, drag, right click or text input yet. Add a command in `src/walkthrough.rs` if you need one.
 - `walkthrough` turns on GPUI's `test-support` feature. Never enable it for a release build.
 
 The runner can't show the title bar, the app coming to the front, or how scrolling feels. After UI changes, check what you can with a script, then ask the user to run the remaining items in SPEC.md's manual acceptance list, and don't claim those work until they confirm.

@@ -1,9 +1,10 @@
 # codey — Spec
 
-A minimal native desktop viewer that opens a single source file in a window with syntax highlighting.
+A minimal native desktop viewer that opens a source file in a window with syntax highlighting, or browses a directory with a file tree.
 
 ```
 codey <file>
+codey <dir>
 codey --diff [path]
 ```
 
@@ -17,7 +18,7 @@ codey --diff [path]
 ## Non-goals (v1)
 
 - Editing or saving
-- Multiple files, tabs, or a file tree
+- Tabs, or more than one file shown at once (outside diff mode)
 - LSP, diagnostics, go-to-definition
 - Diff features beyond Diff mode below (see Future)
 - Settings UI
@@ -40,6 +41,7 @@ codey --diff [path]
 
 ```
 codey [OPTIONS] <FILE>
+codey [OPTIONS] <DIR>          # browse a directory (see Directory mode)
 codey [OPTIONS] -              # read from stdin
 codey --diff [OPTIONS] [PATH]  # changed files in the git repo, side by side
 codey --help
@@ -49,7 +51,7 @@ codey --version
 | Option | Meaning |
 |---|---|
 | `--lang <LANG>` | Override language detection. `LANG` is a name from the language table (e.g. `rust`, `python`) or `plain`. An unknown name is a usage error (exit 2) that lists the valid names. |
-| `--line <N>`, `+N` | Scroll to line `N` (1-based) and put it near the top of the view. Clamp to the last line if `N` is past the end. |
+| `--line <N>`, `+N` | Scroll to line `N` (1-based) and put it near the top of the view. Clamp to the last line if `N` is past the end. With a directory it is a usage error (exit 2). |
 | `--diff` | Diff mode (see below). `FILE` becomes an optional git pathspec. Can't be combined with `--line` (exit 2) or `-` (exit 2). |
 
 - `FILE` is required, except with `--diff`. Relative paths resolve against the current working directory.
@@ -65,7 +67,7 @@ codey --version
 | Code | Meaning |
 |---|---|
 | 0 | Window opened and closed normally |
-| 1 | File error (not found, is a directory, permission denied, unreadable). With `--diff`: not a git repository, git not found or failed, or no changes |
+| 1 | File or directory error (not found, permission denied, unreadable). With `--diff`: not a git repository, git not found or failed, or no changes |
 | 2 | Usage error (from clap, including an unknown `--lang`) |
 | 3 | Unsupported content (binary file, or too large). With `--diff`: every changed file is binary or too large |
 
@@ -74,7 +76,7 @@ codey --version
 Done in `main` before GPUI starts. `file.rs` validates **bytes plus a display name**, so files and stdin share one code path.
 
 1. Keep the path exactly as the user typed it for error messages. Then resolve it against the working directory (applying the `path:N` rule above).
-2. Reject it if it doesn't exist, is a directory, or can't be read. Show the path as typed: `codey: src/foo.rs: No such file or directory`.
+2. If it is a directory, open Directory mode instead. Reject it if it doesn't exist or can't be read. Show the path as typed: `codey: src/foo.rs: No such file or directory`.
 3. Reject files larger than **64 MB** (exit 3). For stdin, stop reading once past the limit.
 4. Canonicalize the path (used only for the window title).
 5. Read the bytes. Treat the content as **binary** if the first 8 KB contain a NUL byte, and reject it (exit 3): `codey: image.png: binary file not shown`.
@@ -152,6 +154,8 @@ Above **10 MB or 500K lines**, show the file as plain text even if a language wa
 | Select all | ⌘A | Ctrl+A |
 | Find (if the editor supports it) | ⌘F | Ctrl+F |
 | Close window / quit | ⌘W, ⌘Q | Ctrl+W, Ctrl+Q (and Alt+F4 on Windows) |
+| Move in the tree (directory mode) | ↑ / ↓; → / ← expand / collapse; Enter toggles a directory | same |
+| Focus the tree / the file (directory mode) | ⌘0 / ⌘1 | Ctrl+0 / Ctrl+1 |
 | Next / previous change (diff mode) | F7 / Shift+F7 | same |
 | Next / previous changed file (diff mode) | ⌥F7 / ⇧⌥F7 | Alt+F7 / Shift+Alt+F7 |
 | Scroll | trackpad / wheel / PgUp / PgDn / Home / End | same |
@@ -164,6 +168,20 @@ Above **10 MB or 500K lines**, show the file as plain text even if a language wa
 Typing, paste, cut, and undo do nothing.
 
 **vi keys.** h/j/k/l move the cursor like the arrow keys, and the view follows the cursor. w moves to the start of the next word: a run of letters, digits and `_`, or a run of other non-blank characters (so `()` is one word). W moves to the start of the next run of non-blank characters. Both cross lines, stop at empty lines, and with no next word go to the last character. / opens the editor's find, like ⌘F. ⌃E/⌃Y scroll by one line and leave the cursor where it is, unless it would go off screen; then, as in vi, it moves (keeping its column) to the first or last visible line. A line cut off at the edge counts as visible, and the editor scrolls it fully into view. ⌃D/⌃U scroll by half the visible height and move the cursor down/up by the same number of lines, keeping its column where the line is long enough. The keys are bound only in the code editor's key context (`Input && mode == editor`), so typing in the find box is unaffected; they take precedence over the editor's own ⌃E (end of line) and ⌃Y (redo). There are no counts (`5j`), modes or other vi commands (no b, e, n). In diff mode they act on the focused side, and the other side follows through the scroll sync; ⌃D/⌃U move the cursor by lines while padding rows count toward the scroll, so the cursor can drift slightly relative to the view.
+
+## Directory mode
+
+`codey <DIR>` (for example `codey .`) opens a window with a file tree on the left and the selected file on the right.
+
+- **Which files:** inside a git repository the list comes from git: tracked files plus untracked ones that aren't ignored, limited to `DIR`. Files deleted from the working tree and submodules are left out. Outside a repository (or if git isn't installed) the directory is walked; `.git` is skipped, symlinks to directories are not followed, and unreadable subdirectories are skipped. Either way, a directory with no files in it is not shown.
+- **Limit:** at most 20,000 files are listed. Past that the status bar says `first 20000 files shown`.
+- **Order:** directories first, then files, each sorted by name ignoring case. Directories start collapsed.
+- **Loading:** the listing runs in `main` before GPUI starts. A directory that can't be read prints `codey: <path>: <message>` and exits 1. The list is taken once at launch.
+- **Selecting a file** (click, or moving onto it with the arrow keys) shows it, read with the same validation and decoding as a single file. A file that can't be shown (binary, over 64 MB, unreadable) can't use exit codes, so its message replaces the editor: `image.png: binary file not shown`. Selecting a directory leaves the current file shown; clicking one also expands or collapses it.
+- **At launch** the first row is selected and the tree has focus. If that row is a file it is shown; otherwise the right side says `Select a file` (or `No files` for an empty listing).
+- **Layout:** the tree is 260 px wide and keeps its width when the window resizes; drag the divider to resize it (140 to 600 px).
+- **Language** is detected per file as usual; `--lang` applies to every file opened.
+- **Title:** `codey — ~/src` until a file is shown, then that file's normal title. **Status bar:** `18 files · ignored files hidden` (the note only when the list came from git) until a file is shown, then that file's normal status.
 
 ## Diff mode
 
@@ -191,14 +209,15 @@ codey/
     ├── main.rs       # clap args, path:N parsing, read file/stdin, start app, map errors → exit codes
     ├── file.rs       # LoadedFile { name, path: Option<PathBuf>, text, lossy: bool }; validates bytes
     ├── language.rs   # detect(path, first_line, override) -> Option<&'static str>; --lang names
+    ├── dir.rs        # the files under a directory as a tree (from git, or by walking)
     ├── git.rs        # changed files and both sides of one file, via the git CLI
     ├── diff.rs       # line diff → changed ranges and padding per side
     ├── vi.rs         # vi motions (w, W) over chars
-    ├── viewer.rs     # CodeyView (one editor) and DiffView (two linked editors); implement Render
+    ├── viewer.rs     # CodeyView (one editor), DiffView (two linked editors), DirView (tree + editor)
     └── walkthrough.rs  # dev-only script runner (`walkthrough` feature): keystrokes in, screenshots out
 ```
 
-- `file.rs`, `language.rs`, `git.rs`, `diff.rs` and `vi.rs` have no GPUI dependency and are unit-tested.
+- `file.rs`, `language.rs`, `git.rs`, `diff.rs`, `dir.rs` and `vi.rs` have no GPUI dependency and are unit-tested.
 - `main.rs` does everything that can fail *before* calling into GPUI, so errors always reach the terminal.
 
 ## Cargo.toml
@@ -224,24 +243,27 @@ The optional `walkthrough` feature adds the `--script` and `--script-out` flags 
 - Git: name-status parsing (including renames); a temporary repository with modified, deleted, untracked and binary files, including stepping forward and back past a binary file; a repository with no commits. These tests are skipped if git isn't installed.
 - vi motions: `w` and `W` over words, punctuation, empty and blank lines, Unicode, and the end of the text.
 - CLI: `--diff` with and without a path; `--diff --line` → exit 2.
+- Directory listing: directories before files, names ignoring case; the walk skips `.git` and empty directories; a missing directory is an error; in a temporary repository, ignored and deleted files are left out and a subdirectory lists only its own files (skipped if git isn't installed).
+- `tests/cli.rs` runs the binary: `--line` with a directory → exit 2.
 
 **Walkthrough (`cargo test --features walkthrough`):**
 
-A build with the `walkthrough` feature accepts `--script <file>` and `--script-out <dir>` (default `walkthrough-out`), for a file view or with `--diff`. It runs the script against the window, writes `<dir>/<name>.png` for each `shot` and one line per command to `<dir>/result.txt`, then exits: 0 if every command succeeded, 1 if any failed. A script that doesn't parse is reported before the window opens, exit 2.
+A build with the `walkthrough` feature accepts `--script <file>` and `--script-out <dir>` (default `walkthrough-out`), for a file, a directory or `--diff`. It runs the script against the window, writes `<dir>/<name>.png` for each `shot` and one line per command to `<dir>/result.txt`, then exits: 0 if every command succeeded, 1 if any failed. A script that doesn't parse is reported before the window opens, exit 2.
 
 | Command | Effect |
 |---|---|
 | `wait <seconds>` | Pause. |
 | `key <keystroke>` | Dispatch a keystroke in GPUI syntax, e.g. `cmd-f`, `pagedown`. |
+| `click <x> <y>` | Left click at a position in window points from the top left. |
 | `shot <name>` | Draw the window and save it as `<name>.png`. |
 | `quit` | End the run. A script also ends after its last line. |
 
-The window stays hidden unless `CODEY_WALKTHROUGH_SHOW` is set. `tests/walkthrough.rs` runs `tests/walkthrough/smoke.txt` against a fixture and checks that every command succeeds, that each screenshot is highlighted (many distinct colours), and that page down and find each change the picture. It also runs `tests/walkthrough/vi.txt` and finds the current-line highlight (a full-width band in a column right of the text) in each screenshot, to check where the cursor lands: j/l/w on line 5, ⌃E pinning it to the top row, ⌃Y to the bottom row above the status bar, and / moving focus to the find bar (the band disappears). A diff test commits the fixture to a temporary repository, changes a line, and checks that the removed-line band on the left and the added-line band on the right sit at the same height at launch and after ↓ then w, which once threw the sides out of step. A scripted run turns on reduced motion so that fades (such as the scrollbar's) snap; without it a screenshot taken mid-fade differs from run to run. Repeat runs on one machine give identical screenshots. They are not compared to stored images, because that is untested across machines.
+The window stays hidden unless `CODEY_WALKTHROUGH_SHOW` is set. `tests/walkthrough.rs` runs `tests/walkthrough/smoke.txt` against a fixture and checks that every command succeeds, that each screenshot is highlighted (many distinct colours), and that page down and find each change the picture. It also runs `tests/walkthrough/vi.txt` and finds the current-line highlight (a full-width band in a column right of the text) in each screenshot, to check where the cursor lands: j/l/w on line 5, ⌃E pinning it to the top row, ⌃Y to the bottom row above the status bar, and / moving focus to the find bar (the band disappears). A diff test commits the fixture to a temporary repository, changes a line, and checks that the removed-line band on the left and the added-line band on the right sit at the same height at launch and after ↓ then w, which once threw the sides out of step. It also runs `tests/walkthrough/tree.txt` against a fixture directory and checks that moving onto files shows them, highlighted, and that clicking a directory changes the tree. A scripted run turns on reduced motion so that fades (such as the scrollbar's) snap; without it a screenshot taken mid-fade differs from run to run. Repeat runs on one machine give identical screenshots. They are not compared to stored images, because that is untested across machines.
 
 **Manual acceptance:**
 1. `codey src/main.rs` opens a highlighted Rust file with line numbers and comes to the front.
 2. `codey nope.rs` prints an error and exits 1; no window appears.
-3. `codey .` prints an error about a directory and exits 1.
+3. `codey .` opens a file tree; clicking a file shows it, and dragging the divider resizes the tree.
 4. `codey some.png` prints "binary file not shown" and exits 3.
 5. `codey Makefile` and a shebang-only script are highlighted correctly.
 6. `codey notes.xyz` opens as plain text; `codey --lang rust notes.xyz` highlights it as Rust.
