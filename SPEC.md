@@ -1,0 +1,231 @@
+# codey — Spec
+
+A minimal native desktop viewer that opens a single source file in a window with syntax highlighting.
+
+```
+codey <file>
+```
+
+## Goals
+
+- Open one file, read-only, with accurate syntax highlighting and line numbers.
+- Launch fast and stay smooth on large files (target: 200K lines).
+- Native-quality text rendering (GPUI uses CoreText on macOS, DirectWrite on Windows).
+- Fail clearly in the terminal when the file can't be shown.
+
+## Non-goals (v1)
+
+- Editing or saving
+- Multiple files, tabs, or a file tree
+- LSP, diagnostics, go-to-definition
+- Diffing (planned for a later tool)
+- Settings UI
+- Live reload (see Future)
+- Single-instance / multiple windows in one process (see Decisions)
+
+## Stack
+
+| Concern | Choice |
+|---|---|
+| Language | Rust (stable, edition 2024) |
+| UI | GPUI via `gpui-kit` (re-exports `gpui`, `gpui-base`, `gpui-component`, and pins a matching GPUI version) |
+| Highlighting | Tree-sitter through gpui-component's code editor (`tree-sitter` + per-language `tree-sitter-<lang>` features) |
+| CLI parsing | `clap` (derive) |
+| Errors | `anyhow` |
+
+> **Before starting:**
+> 1. Check that `gpui-kit` exists at the version below and re-exports what this spec assumes. If it doesn't, depend on `gpui` and `gpui-component` from git directly, pinned to a single commit.
+> 2. Read the `example-editor` crate in `longbridge/gpui-component` (`cargo run -p example-editor`). Use it as the reference for how to construct the code editor, set its language, make it read-only, and show line numbers. The API changes between releases, so take names from the version you pin, not from this spec.
+
+## CLI
+
+```
+codey [OPTIONS] <FILE>
+codey [OPTIONS] -              # read from stdin
+codey --help
+codey --version
+```
+
+| Option | Meaning |
+|---|---|
+| `--lang <LANG>` | Override language detection. `LANG` is a name from the language table (e.g. `rust`, `python`) or `plain`. An unknown name is a usage error (exit 2) that lists the valid names. |
+| `--line <N>`, `+N` | Scroll to line `N` (1-based) and put it near the top of the view. Clamp to the last line if `N` is past the end. |
+
+- `FILE` is required. Relative paths resolve against the current working directory.
+- `-` reads the whole of stdin, then applies the same validation as a file (size limit, binary check, decoding). The title is `stdin`.
+- **`path:N` shorthand:** if `FILE` doesn't exist as given, but ends in `:N` (N all digits) and the part before the colon does exist, treat it as `--line N` on that path. This makes `grep -n` output pasteable while keeping filenames that contain colons, and Windows drive letters, working. If both `--line` and `:N` are given, `--line` wins.
+- The process **blocks** until the window closes, then exits `0`. This supports `git difftool` and `$EDITOR`-style use.
+  - Quit the app when the window closes. On macOS, GPUI doesn't do this by default.
+  - Call `cx.activate(true)` at launch so the window comes to the front when started from a terminal.
+- Every validation error is printed to stderr **before** any window opens, and the process exits non-zero.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Window opened and closed normally |
+| 1 | File error (not found, is a directory, permission denied, unreadable) |
+| 2 | Usage error (from clap, including an unknown `--lang`) |
+| 3 | Unsupported content (binary file, or too large) |
+
+## File loading
+
+Done in `main` before GPUI starts. `file.rs` validates **bytes plus a display name**, so files and stdin share one code path.
+
+1. Keep the path exactly as the user typed it for error messages. Then resolve it against the working directory (applying the `path:N` rule above).
+2. Reject it if it doesn't exist, is a directory, or can't be read. Show the path as typed: `codey: src/foo.rs: No such file or directory`.
+3. Reject files larger than **64 MB** (exit 3). For stdin, stop reading once past the limit.
+4. Canonicalize the path (used only for the window title).
+5. Read the bytes. Treat the content as **binary** if the first 8 KB contain a NUL byte, and reject it (exit 3): `codey: image.png: binary file not shown`.
+6. Strip a UTF-8 BOM if present.
+7. Decode as UTF-8. If decoding fails, decode lossily and set the window title suffix to ` — (invalid UTF-8)`.
+8. Normalize CRLF to LF for display. Don't change the file on disk.
+
+## Language detection
+
+In order:
+
+1. **`--lang`**, if given.
+2. **Exact filename**: `Makefile`, `Dockerfile`, `CMakeLists.txt`, `.bashrc`, `.zshrc`, `Cargo.lock` (as TOML). This comes before the extension check so that adding an extension mapping later (e.g. `txt`) can't shadow these.
+3. **File extension** → language (table below). Match case-insensitively.
+4. **Shebang** on the first line, for `python`, `bash`, `sh`, `zsh`, `node`, `ruby`:
+   - Take the interpreter from `#!/path/to/interp` or `#!/usr/bin/env [-S] interp`, skipping env flags and `VAR=value` assignments.
+   - Use the basename and strip a trailing version (`python3`, `python3.12` → `python`).
+5. Otherwise **plain text** (no highlighting, still fully functional).
+
+For stdin, only `--lang` and the shebang apply.
+
+v1 languages (enable only those whose `tree-sitter-*` feature exists in the pinned version; drop the rest without fuss):
+
+| Language | Extensions |
+|---|---|
+| Rust | `rs` |
+| Swift | `swift` |
+| C | `c`, `h` |
+| C++ | `cc`, `cpp`, `cxx`, `hpp`, `hh`, `hxx` |
+| Python | `py` |
+| JavaScript | `js`, `mjs`, `cjs`, `jsx` |
+| TypeScript | `ts`, `tsx` |
+| Go | `go` |
+| JSON | `json` |
+| TOML | `toml` |
+| YAML | `yaml`, `yml` |
+| Markdown | `md`, `markdown` |
+| Bash | `sh`, `bash`, `zsh` |
+| HTML / CSS | `html`, `htm`, `css` |
+
+Keep the mapping, including the `--lang` names, in one table in `language.rs` so adding a language is a one-line change plus a Cargo feature.
+
+### Large-file cutoff
+
+Above **10 MB or 500K lines**, show the file as plain text even if a language was detected. This keeps launch time and memory within the targets. Note it in the status bar if there is one, otherwise in the title suffix (` — (highlighting off: large file)`). Keep both thresholds as constants in `language.rs` or `file.rs`.
+
+## Window & UI
+
+- **Title:** the file name, then an em dash, then the parent directory, e.g. `main.rs — ~/src/codey/src`. Use `~` for the home directory. For stdin, `stdin`.
+- **Initial size:** 1000×720 logical px, centered. Minimum 400×300.
+- **Content:** one full-window read-only code editor:
+  - Line numbers in a gutter
+  - Monospace font (platform default: SF Mono / Cascadia Mono / DejaVu Sans Mono), 13 px
+  - No soft wrap; horizontal scrolling for long lines
+  - Tab width 4
+  - The current-line highlight may stay off, since there's no cursor-driven workflow
+- **Theme:** follows the OS light/dark setting at launch, using gpui-component's built-in light/dark themes.
+- **Status bar** (optional, nice-to-have): language name · line count · encoding note · large-file note.
+
+### Interaction
+
+| Action | macOS | Windows/Linux |
+|---|---|---|
+| Select text | mouse / shift+arrows | same |
+| Copy | ⌘C | Ctrl+C |
+| Select all | ⌘A | Ctrl+A |
+| Find (if the editor supports it) | ⌘F | Ctrl+F |
+| Close window / quit | ⌘W, ⌘Q | Ctrl+W, Ctrl+Q (and Alt+F4 on Windows) |
+| Scroll | trackpad / wheel / PgUp / PgDn / Home / End | same |
+
+Typing, paste, cut, and undo do nothing.
+
+## Code layout
+
+```
+codey/
+├── Cargo.toml
+└── src/
+    ├── main.rs       # clap args, path:N parsing, read file/stdin, start app, map errors → exit codes
+    ├── file.rs       # LoadedFile { name, path: Option<PathBuf>, text, lossy: bool }; validates bytes
+    ├── language.rs   # detect(path, first_line, override) -> Option<&'static str>; --lang names
+    └── viewer.rs     # CodeyView: owns the editor state, initial scroll line, implements Render
+```
+
+- `file.rs` and `language.rs` have no GPUI dependency and are unit-tested.
+- `main.rs` does everything that can fail *before* calling into GPUI, so errors always reach the terminal.
+
+## Cargo.toml (sketch)
+
+```toml
+[package]
+name = "codey"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+gpui-kit = { version = "0.7", features = [
+  "tree-sitter",
+  # one per supported language, names as defined by the pinned version:
+  # "tree-sitter-rust", "tree-sitter-swift", ...
+] }
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"
+```
+
+Pin exact versions (or a git rev) once a working combination is found. GPUI makes breaking changes often.
+
+## Performance targets
+
+- Window shows highlighted content within **300 ms** for a 5K-line file on an M-series Mac (release build).
+- Scrolling stays at the display refresh rate on a 200K-line file.
+- Peak memory under **10×** the file size, plus baseline. Files over the large-file cutoff are plain text, so this target applies to them unhighlighted.
+
+## Testing
+
+**Unit (`cargo test`):**
+- Language detection: each extension (including uppercase), filename, and shebang case (`env`, `env -S`, versioned interpreters); filename beats extension; `--lang` beats everything; unknown → plain text.
+- File validation: missing, directory, empty file (allowed), NUL detection, size limit, invalid UTF-8 → lossy flag, CRLF normalized, BOM stripped.
+- CLI parsing: `path:N` when the path exists vs. doesn't; a real filename containing a colon; `--line` overriding `:N`; `+N`; unknown `--lang` → exit 2.
+- Large-file cutoff by size and by line count.
+
+**Manual acceptance:**
+1. `codey src/main.rs` opens a highlighted Rust file with line numbers and comes to the front.
+2. `codey nope.rs` prints an error and exits 1; no window appears.
+3. `codey .` prints an error about a directory and exits 1.
+4. `codey some.png` prints "binary file not shown" and exits 3.
+5. `codey Makefile` and a shebang-only script are highlighted correctly.
+6. `codey notes.xyz` opens as plain text; `codey --lang rust notes.xyz` highlights it as Rust.
+7. A 200K-line generated file scrolls smoothly.
+8. Toggling OS dark mode, then relaunching, picks the matching theme.
+9. Typing in the editor changes nothing.
+10. `cat src/main.rs | codey --lang rust -` opens with the title `stdin`.
+11. `codey src/main.rs:40` and `codey --line 40 src/main.rs` open scrolled to line 40.
+12. Closing the window returns to the shell with exit 0 (`echo $?`).
+13. A 20 MB file opens as plain text with the large-file note.
+
+## Platforms
+
+- **v1:** macOS (primary)
+- **v1.1:** Linux (Wayland/X11) and Windows, pending a check that the pinned GPUI version builds cleanly there
+
+## Decisions
+
+Resolved from the earlier open questions:
+
+- **Block, don't detach.** Blocking supports `git difftool` and `$EDITOR` use and keeps the exit codes meaningful. A `--detach` flag may come later.
+- **stdin and `--lang` are in v1.** Both are cheap because `file.rs` validates bytes.
+- **Jump to line is in v1** as `--line N` / `+N`, plus the guarded `path:N` shorthand.
+- **No live reload in v1.** It needs a watcher, scroll preservation, and handling of deleted or truncated files. Planned for v1.1.
+- **No single-instance mode.** It needs IPC and conflicts with blocking. Revisit only if detach becomes the default.
+
+## Future
+
+- **v1.1:** live reload on disk changes (keep scroll position; show a note if the file is deleted); `--detach`.
+- This viewer is meant to grow into a diff viewer. Keep `file.rs` and `language.rs` independent of the UI so the diff tool can reuse them for loading both sides and highlighting full files before mapping highlights onto diff hunks.
