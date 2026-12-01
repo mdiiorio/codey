@@ -28,14 +28,12 @@ codey <file>
 | Concern | Choice |
 |---|---|
 | Language | Rust (stable, edition 2024) |
-| UI | GPUI via `gpui-kit` (re-exports `gpui`, `gpui-base`, `gpui-component`, and pins a matching GPUI version) |
+| UI | GPUI via `gpui-kit` **=0.12.0** (re-exports `gpui`, `gpui-base`, `gpui-component`, and pins a matching GPUI version) |
 | Highlighting | Tree-sitter through gpui-component's code editor (`tree-sitter` + per-language `tree-sitter-<lang>` features) |
 | CLI parsing | `clap` (derive) |
 | Errors | `anyhow` |
 
-> **Before starting:**
-> 1. Check that `gpui-kit` exists at the version below and re-exports what this spec assumes. If it doesn't, depend on `gpui` and `gpui-component` from git directly, pinned to a single commit.
-> 2. Read the `example-editor` crate in `longbridge/gpui-component` (`cargo run -p example-editor`). Use it as the reference for how to construct the code editor, set its language, make it read-only, and show line numbers. The API changes between releases, so take names from the version you pin, not from this spec.
+> **API reference:** the editor setup follows `examples/editor` in `longbridge/gpui-kit` at tag `v0.12.0`. The editor state type (`EditorState`) lives in `gpui-base`, and the `Editor` element in `gpui-component`. The API changes between releases, so when upgrading, take names from the new version's sources, not from this spec.
 
 ## CLI
 
@@ -86,7 +84,7 @@ Done in `main` before GPUI starts. `file.rs` validates **bytes plus a display na
 In order:
 
 1. **`--lang`**, if given.
-2. **Exact filename**: `Makefile`, `Dockerfile`, `CMakeLists.txt`, `.bashrc`, `.zshrc`, `Cargo.lock` (as TOML). This comes before the extension check so that adding an extension mapping later (e.g. `txt`) can't shadow these.
+2. **Exact filename**: `Makefile`, `makefile`, `GNUmakefile`, `CMakeLists.txt`, `.bashrc`, `.zshrc`, `Cargo.lock` (as TOML). (No `Dockerfile`: there is no Dockerfile grammar in gpui-kit 0.12.0.) This comes before the extension check so that adding an extension mapping later (e.g. `txt`) can't shadow these.
 3. **File extension** → language (table below). Match case-insensitively.
 4. **Shebang** on the first line, for `python`, `bash`, `sh`, `zsh`, `node`, `ruby`:
    - Take the interpreter from `#!/path/to/interp` or `#!/usr/bin/env [-S] interp`, skipping env flags and `VAR=value` assignments.
@@ -95,26 +93,34 @@ In order:
 
 For stdin, only `--lang` and the shebang apply.
 
-v1 languages (enable only those whose `tree-sitter-*` feature exists in the pinned version; drop the rest without fuss):
+v1 languages. The `--lang` name is the gpui-component highlighter id.
 
-| Language | Extensions |
-|---|---|
-| Rust | `rs` |
-| Swift | `swift` |
-| C | `c`, `h` |
-| C++ | `cc`, `cpp`, `cxx`, `hpp`, `hh`, `hxx` |
-| Python | `py` |
-| JavaScript | `js`, `mjs`, `cjs`, `jsx` |
-| TypeScript | `ts`, `tsx` |
-| Go | `go` |
-| JSON | `json` |
-| TOML | `toml` |
-| YAML | `yaml`, `yml` |
-| Markdown | `md`, `markdown` |
-| Bash | `sh`, `bash`, `zsh` |
-| HTML / CSS | `html`, `htm`, `css` |
+| Language | `--lang` | Extensions | Filenames / shebang |
+|---|---|---|---|
+| Rust | `rust` | `rs` | |
+| Swift | `swift` | `swift` | |
+| C | `c` | `c`, `h` | |
+| C++ | `cpp` | `cc`, `cpp`, `cxx`, `hpp`, `hh`, `hxx` | |
+| Python | `python` | `py` | `python` |
+| JavaScript | `javascript` | `js`, `mjs`, `cjs`, `jsx` | `node` |
+| TypeScript | `typescript` | `ts` | |
+| TSX | `tsx` | `tsx` | |
+| Go | `go` | `go` | |
+| JSON | `json` | `json` | |
+| TOML | `toml` | `toml` | `Cargo.lock` |
+| YAML | `yaml` | `yaml`, `yml` | |
+| Markdown | `markdown` | `md`, `markdown` | |
+| Bash | `bash` | `sh`, `bash`, `zsh` | `.bashrc`, `.zshrc`; `bash`, `sh`, `zsh` |
+| HTML | `html` | `html`, `htm` | |
+| CSS | `css` | `css` | |
+| Makefile | `make` | `mk` | `Makefile`, `makefile`, `GNUmakefile` |
+| CMake | `cmake` | `cmake` | `CMakeLists.txt` |
+| Ruby | `ruby` | `rb` | `ruby` |
+| (none) | `plain` | | |
 
-Keep the mapping, including the `--lang` names, in one table in `language.rs` so adding a language is a one-line change plus a Cargo feature.
+Make, CMake and Ruby were added beyond the original list so that the listed filenames and the `ruby` shebang actually highlight.
+
+Keep the mapping, including the `--lang` names, in the one `LANGUAGES` table in `language.rs`. Adding a language is a one-line change there plus the matching `tree-sitter-<lang>` feature in Cargo.toml.
 
 ### Large-file cutoff
 
@@ -131,7 +137,7 @@ Above **10 MB or 500K lines**, show the file as plain text even if a language wa
   - Tab width 4
   - The current-line highlight may stay off, since there's no cursor-driven workflow
 - **Theme:** follows the OS light/dark setting at launch, using gpui-component's built-in light/dark themes.
-- **Status bar** (optional, nice-to-have): language name · line count · encoding note · large-file note.
+- **Status bar:** language name · line count · encoding (`UTF-8` or `UTF-8 (lossy)`) · large-file note when highlighting is off.
 
 ### Interaction
 
@@ -161,25 +167,9 @@ codey/
 - `file.rs` and `language.rs` have no GPUI dependency and are unit-tested.
 - `main.rs` does everything that can fail *before* calling into GPUI, so errors always reach the terminal.
 
-## Cargo.toml (sketch)
+## Cargo.toml
 
-```toml
-[package]
-name = "codey"
-version = "0.1.0"
-edition = "2024"
-
-[dependencies]
-gpui-kit = { version = "0.7", features = [
-  "tree-sitter",
-  # one per supported language, names as defined by the pinned version:
-  # "tree-sitter-rust", "tree-sitter-swift", ...
-] }
-clap = { version = "4", features = ["derive"] }
-anyhow = "1"
-```
-
-Pin exact versions (or a git rev) once a working combination is found. GPUI makes breaking changes often.
+`gpui-kit` is pinned exactly (`=0.12.0`) and `Cargo.lock` is committed, because GPUI makes breaking changes often. Features: `tree-sitter` plus one `tree-sitter-<lang>` per language in the table (`markdown` also needs `tree-sitter-markdown-inline`; JSON is built into `tree-sitter`). The release profile uses thin LTO.
 
 ## Performance targets
 
