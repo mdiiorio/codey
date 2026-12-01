@@ -7,7 +7,7 @@ use std::rc::Rc;
 use gpui_kit::component::{
     ActiveTheme, Theme,
     input::{
-        Editor, EditorState, LineDecoration, LineDecorationProvider, Position, Spacer, SpacerProvider, TabSize,
+        Editor, EditorState, LineDecoration, LineDecorationCollection, LineDecorationProvider, Position, Spacer, SpacerProvider, TabSize,
     },
     status_bar::StatusBar,
     h_flex, v_flex,
@@ -17,7 +17,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 
 use crate::diff;
 
-actions!(codey, [CloseWindow, Quit, NextChange, PreviousChange]);
+actions!(codey, [CloseWindow, Quit, NextChange, PreviousChange, NextFile, PreviousFile]);
 
 /// Lines kept visible above the target when jumping to a line.
 const LINE_CONTEXT_ABOVE: u32 = 3;
@@ -44,7 +44,7 @@ pub fn run(config: ViewerConfig) {
 
 /// Open a diff window and block until it closes.
 pub fn run_diff(config: DiffConfig) {
-    let title = config.title.clone();
+    let title = config.first.title.clone();
     launch(title, size(px(1400.), px(800.)), move |window, cx| DiffView::new(config, window, cx));
 }
 
@@ -87,6 +87,8 @@ fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("f7", NextChange, None),
         KeyBinding::new("shift-f7", PreviousChange, None),
+        KeyBinding::new("alt-f7", NextFile, None),
+        KeyBinding::new("shift-alt-f7", PreviousFile, None),
     ]);
     #[cfg(target_os = "macos")]
     cx.bind_keys([
@@ -213,7 +215,19 @@ impl Render for CodeyView {
 // ---------------------------------------------------------------------------
 // Diff view
 
+/// Finds the next showable changed file from a 0-based index, forward or
+/// back, and returns its index and page; `Ok(None)` when there's none.
+pub type LoadPage = Box<dyn Fn(usize, bool) -> Result<Option<(usize, DiffPage)>, String>>;
+
 pub struct DiffConfig {
+    pub first: DiffPage,
+    /// 0-based index of `first` among the changed files.
+    pub index: usize,
+    pub load: LoadPage,
+}
+
+/// What the window shows for one changed file.
+pub struct DiffPage {
     pub title: String,
     pub status: String,
     /// Header above each side.
@@ -271,6 +285,8 @@ impl SpacerProvider for SideDecorations {
 pub struct DiffView {
     /// Old (`HEAD`) on the left, new (working tree) on the right.
     editors: [Entity<EditorState>; 2],
+    /// Changed-line bands of each side; their providers change with the file.
+    decorations: [LineDecorationCollection; 2],
     labels: [SharedString; 2],
     status: SharedString,
     /// The side whose scrolling the other follows.
@@ -281,23 +297,22 @@ pub struct DiffView {
     /// other notifications (and from the offset we just copied in).
     last_y: [f64; 2],
     last_x: [f32; 2],
+    /// 0-based index of the shown file among the changed files.
+    index: usize,
+    load: LoadPage,
     _subscriptions: Vec<Subscription>,
 }
 
 impl DiffView {
     fn new(config: DiffConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let DiffConfig { status, old_label, new_label, language, old_text, new_text, alignment, .. } = config;
-        let hunk_rows = alignment.hunk_rows.clone();
+        let DiffConfig { first, index, load } = config;
 
-        let old = new_editor(old_text, language, window, cx);
-        let new = new_editor(new_text, language, window, cx);
-        for (editor, side, kind) in [(&old, alignment.old, Kind::Removed), (&new, alignment.new, Kind::Added)] {
-            let provider = Rc::new(SideDecorations { side, kind });
-            editor.update(cx, |state, cx| {
-                state.create_line_decorations_collection(provider.clone(), cx);
-                state.set_spacer_provider(Some(provider), cx);
-            });
-        }
+        let old = new_editor(String::new(), None, window, cx);
+        let new = new_editor(String::new(), None, window, cx);
+        let decorations = [&old, &new].map(|editor| {
+            let empty = Rc::new(SideDecorations { side: diff::Side::default(), kind: Kind::Added });
+            editor.update(cx, |state, cx| state.create_line_decorations_collection(empty, cx))
+        });
 
         let mut subscriptions = Vec::new();
         for i in 0..2 {
@@ -311,19 +326,88 @@ impl DiffView {
         let focus = new.focus_handle(cx);
         window.defer(cx, move |window, cx| focus.focus(window, cx));
 
-        if let Some(&row) = hunk_rows.first() {
-            Self::scroll_to_row([old.clone(), new.clone()], row, window, cx, 0);
-        }
-
-        Self {
+        let mut view = Self {
             editors: [old, new],
-            labels: [old_label.into(), new_label.into()],
-            status: status.into(),
+            decorations,
+            labels: Default::default(),
+            status: SharedString::default(),
             leader: 1,
-            hunk_rows,
+            hunk_rows: Vec::new(),
             last_y: [0.0; 2],
             last_x: [0.0; 2],
+            index,
+            load,
             _subscriptions: subscriptions,
+        };
+        view.show_page(first, index, false, window, cx);
+        view
+    }
+
+    /// Put `page` in both editors and scroll to its first change, or its last
+    /// when `at_last_change` (arriving backwards with Shift+F7).
+    fn show_page(
+        &mut self,
+        page: DiffPage,
+        index: usize,
+        at_last_change: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let DiffPage { title, status, old_label, new_label, language, old_text, new_text, alignment } = page;
+        window.set_window_title(&title);
+        self.index = index;
+        self.labels = [old_label.into(), new_label.into()];
+        self.status = status.into();
+        self.hunk_rows = alignment.hunk_rows;
+
+        let sides = [(old_text, alignment.old, Kind::Removed), (new_text, alignment.new, Kind::Added)];
+        for (i, (text, side, kind)) in sides.into_iter().enumerate() {
+            let provider = Rc::new(SideDecorations { side, kind });
+            self.editors[i].update(cx, |state, cx| {
+                // An empty name is the editor's plain text.
+                state.set_highlighter(language.unwrap_or(""), cx);
+                state.set_value(text, window, cx);
+                state.set_spacer_provider(Some(provider.clone()), cx);
+            });
+            self.decorations[i].set_provider(provider, cx);
+        }
+
+        // `set_value` scrolls back to the top.
+        self.last_y = [0.0; 2];
+        self.last_x = [0.0; 2];
+        let row = if at_last_change { self.hunk_rows.last() } else { self.hunk_rows.first() };
+        if let Some(&row) = row {
+            Self::scroll_to_row(self.editors.clone(), row, window, cx, 0);
+        }
+        cx.notify();
+    }
+
+    fn next_file(&mut self, _: &NextFile, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_file(true, false, window, cx);
+    }
+
+    fn previous_file(&mut self, _: &PreviousFile, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_file(false, false, window, cx);
+    }
+
+    /// Show the next or previous changed file that can be shown, at its first
+    /// change or (`at_last_change`) its last. At either end nothing happens; a
+    /// git error is shown in the status bar.
+    fn step_file(&mut self, forward: bool, at_last_change: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let start = if forward {
+            self.index + 1
+        } else if self.index == 0 {
+            return;
+        } else {
+            self.index - 1
+        };
+        match (self.load)(start, forward) {
+            Ok(Some((index, page))) => self.show_page(page, index, at_last_change, window, cx),
+            Ok(None) => {}
+            Err(err) => {
+                self.status = format!("codey: {err}").into();
+                cx.notify();
+            }
         }
     }
 
@@ -385,21 +469,28 @@ impl DiffView {
         }
     }
 
-    fn next_change(&mut self, _: &NextChange, _: &mut Window, cx: &mut Context<Self>) {
-        self.jump_to_change(true, cx);
+    fn next_change(&mut self, _: &NextChange, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.jump_to_change(true, cx) {
+            self.step_file(true, false, window, cx);
+        }
     }
 
-    fn previous_change(&mut self, _: &PreviousChange, _: &mut Window, cx: &mut Context<Self>) {
-        self.jump_to_change(false, cx);
+    /// Before the first change, go to the previous file's last change.
+    fn previous_change(&mut self, _: &PreviousChange, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.jump_to_change(false, cx) {
+            self.step_file(false, true, window, cx);
+        }
     }
 
     /// Scroll both sides to the next or previous change, placed like the first
     /// one at launch. Changes are compared by the scroll offset they'd need,
     /// clamped to what the editor allows, so near the ends a change that
     /// wouldn't move the view is passed over instead of jumped to again.
-    fn jump_to_change(&mut self, forward: bool, cx: &mut Context<Self>) {
+    /// Returns false when there's no change further that way in this file.
+    fn jump_to_change(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
         let state = self.editors[1].read(cx);
-        let Some(line_height) = state.line_height() else { return };
+        // Before the first layout, don't move on to another file either.
+        let Some(line_height) = state.line_height() else { return true };
         let line_height = f64::from(f32::from(line_height));
         let viewport = f64::from(f32::from(state.input_bounds().size.height));
         let lowest = -(state.content_height_f64() - viewport).max(0.0);
@@ -413,12 +504,13 @@ impl DiffView {
         } else {
             self.hunk_rows.iter().rev().map(offset_for).find(|&y| y > current + 0.5)
         };
-        let Some(y) = target else { return };
+        let Some(y) = target else { return false };
         for (i, editor) in self.editors.iter().enumerate() {
             // Immediately, and recorded, so the scroll sync sees nothing to copy.
             self.last_y[i] = y;
             editor.update(cx, |state, cx| state.scroll_by_y_f64(y - state.scroll_y_f64(), cx));
         }
+        true
     }
 
     fn close_window(&mut self, _: &CloseWindow, window: &mut Window, _: &mut Context<Self>) {
@@ -484,6 +576,8 @@ impl Render for DiffView {
             .on_action(cx.listener(Self::close_window))
             .on_action(cx.listener(Self::next_change))
             .on_action(cx.listener(Self::previous_change))
+            .on_action(cx.listener(Self::next_file))
+            .on_action(cx.listener(Self::previous_file))
             .child(h_flex().flex_1().min_h_0().w_full().child(self.pane(0, cx)).child(self.pane(1, cx)))
             .child(StatusBar::new().left(div().text_xs().child(self.status.clone())))
     }

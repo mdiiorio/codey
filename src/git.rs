@@ -223,20 +223,36 @@ fn read_worktree(path: &Path) -> Result<Vec<u8>, LoadError> {
     std::fs::read(path).map_err(LoadError::File)
 }
 
-/// The first changed file that can be shown, its 1-based index, and the number
-/// of changed files.
+/// The first changed file that can be shown and its 0-based index.
 pub fn first_showable(root: &Path, changes: &[Change]) -> Result<(FileDiff, usize), GitError> {
     if changes.is_empty() {
         return Err(GitError::NoChanges);
     }
-    for (i, change) in changes.iter().enumerate() {
-        match load(root, change) {
-            Ok(diff) => return Ok((diff, i + 1)),
+    find_showable(root, changes, 0, true)?.ok_or(GitError::NothingShowable)
+}
+
+/// Starting at index `start` and moving forward or back, the first changed
+/// file that can be shown and its 0-based index; `None` if there's none.
+/// Files that can't be shown (binary, too large, …) are passed over.
+pub fn find_showable(
+    root: &Path,
+    changes: &[Change],
+    start: usize,
+    forward: bool,
+) -> Result<Option<(FileDiff, usize)>, GitError> {
+    let indices: Box<dyn Iterator<Item = usize>> = if forward {
+        Box::new(start..changes.len())
+    } else {
+        Box::new((0..=start.min(changes.len().saturating_sub(1))).rev())
+    };
+    for i in indices {
+        match load(root, &changes[i]) {
+            Ok(diff) => return Ok(Some((diff, i))),
             Err(SkipReason::Git(e)) => return Err(e),
             Err(SkipReason::Unshowable) => continue,
         }
     }
-    Err(GitError::NothingShowable)
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -320,13 +336,19 @@ mod tests {
         assert_eq!(changes[1].kind, ChangeKind::Deleted);
 
         let (diff, index) = first_showable(root, &changes).unwrap();
-        assert_eq!(index, 1);
+        assert_eq!(index, 0);
         assert_eq!(diff.old_text, "");
         assert_eq!(diff.new_text, "untracked\n");
 
         let deleted = load(root, &changes[1]).unwrap();
         assert_eq!(deleted.old_text, "fn b() {}\n");
         assert_eq!(deleted.new_text, "");
+
+        // Stepping skips the binary file in either direction.
+        assert!(find_showable(root, &changes, 3, true).unwrap().is_none());
+        assert_eq!(find_showable(root, &changes, 3, false).unwrap().unwrap().1, 2);
+        assert_eq!(find_showable(root, &changes, 1, true).unwrap().unwrap().1, 1);
+        assert!(find_showable(root, &changes, 4, true).unwrap().is_none());
 
         // A pathspec narrows the list; the binary file alone can't be shown.
         let only_bin = changed_files(root, root, Some(Path::new("img.bin"))).unwrap();

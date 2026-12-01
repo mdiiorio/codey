@@ -19,7 +19,7 @@ codey --diff [path]
 - Editing or saving
 - Multiple files, tabs, or a file tree
 - LSP, diagnostics, go-to-definition
-- Diffing beyond the first changed file (see Diff mode and Future)
+- Diff features beyond Diff mode below (see Future)
 - Settings UI
 - Live reload (see Future)
 - Single-instance / multiple windows in one process (see Decisions)
@@ -41,7 +41,7 @@ codey --diff [path]
 ```
 codey [OPTIONS] <FILE>
 codey [OPTIONS] -              # read from stdin
-codey --diff [OPTIONS] [PATH]  # first changed file in the git repo, side by side
+codey --diff [OPTIONS] [PATH]  # changed files in the git repo, side by side
 codey --help
 codey --version
 ```
@@ -152,22 +152,24 @@ Above **10 MB or 500K lines**, show the file as plain text even if a language wa
 | Find (if the editor supports it) | ⌘F | Ctrl+F |
 | Close window / quit | ⌘W, ⌘Q | Ctrl+W, Ctrl+Q (and Alt+F4 on Windows) |
 | Next / previous change (diff mode) | F7 / Shift+F7 | same |
+| Next / previous changed file (diff mode) | ⌥F7 / ⇧⌥F7 | Alt+F7 / Shift+Alt+F7 |
 | Scroll | trackpad / wheel / PgUp / PgDn / Home / End | same |
 
 Typing, paste, cut, and undo do nothing.
 
 ## Diff mode
 
-`codey --diff [PATH]` shows one changed file in a git repository: its `HEAD` version on the left, the working tree on the right.
+`codey --diff [PATH]` shows the changed files in a git repository one at a time: the `HEAD` version on the left, the working tree on the right.
 
 - **Changes** are the working tree against `HEAD`, staged and unstaged together (like `git diff HEAD`), plus untracked files that aren't ignored. In a repository with no commits, the base is empty. `PATH` is a pathspec relative to the current directory that limits which changes count.
-- **Which file:** changed paths are sorted (byte order, relative to the repository root) and the first one that can be shown opens. Binary files (NUL in the first 8 KB), files over 64 MB, submodules and unreadable files are skipped silently.
+- **Which file:** changed paths are sorted (byte order, relative to the repository root) and the first one that can be shown opens. Binary files (NUL in the first 8 KB), files over 64 MB, submodules and unreadable files are skipped silently, both at launch and when stepping.
+- **File navigation:** Alt+F7 (⌥F7) shows the next changed file and Shift+Alt+F7 the previous one, both scrolled to the file's first change. The list of changed files is taken once at launch; each file's two sides are read from git and disk when it's shown. At the last or first file the key does nothing. Errors while stepping (git failing) can't use exit codes, so they replace the status bar text as `codey: <message>` and the current file stays shown.
 - **Kinds:** a new or untracked file shows an empty left side; a deleted file an empty right side; a rename (git's rename detection) shows the old path in the left header. A symlink shows its target path.
-- **Loading** runs in `main` before GPUI starts, using the same decoding as `file.rs` (BOM strip, lossy UTF-8, CRLF → LF). Errors print `codey: <message>` and exit with the codes above.
+- **Loading** of the file list and the first file runs in `main` before GPUI starts, using the same decoding as `file.rs` (BOM strip, lossy UTF-8, CRLF → LF). Errors print `codey: <message>` and exit with the codes above.
 - **Layout:** two read-only editors with the same settings as the normal view, each under a header (`HEAD` / `Working tree`, with a note for new, untracked, deleted and renamed files). Removed lines have a red band on the left, added lines a green band on the right. The shorter side of each hunk is padded with blank rows (no line numbers) so unchanged lines stay level.
 - **Scrolling** is linked: the side that last got a scroll or click (by the event's position, so it works before the mouse has moved), or the focused side when scrolled from the keyboard, leads; the other follows vertically and horizontally.
 - **Initial position:** both sides scroll to the first change, with 3 lines of context above it. The working-tree side has focus.
-- **Change navigation:** F7 scrolls both sides to the next change and Shift+F7 to the previous one, placed like the first. A change is a run of removed and/or added lines between unchanged ones. "Next" is relative to the current scroll position, so it works after scrolling by hand. A change that the view can't scroll to any further (near the end of the file) is passed over, and at the last or first change the key does nothing. Navigation stays within the one file.
+- **Change navigation:** F7 scrolls both sides to the next change and Shift+F7 to the previous one, placed like the first. A change is a run of removed and/or added lines between unchanged ones. "Next" is relative to the current scroll position, so it works after scrolling by hand. A change that the view can't scroll to any further (near the end of the file) is passed over. Past the last change, F7 moves on to the next changed file at its first change; before the first change, Shift+F7 moves to the previous file at its last change. At the last change of the last file (or the first of the first) the key does nothing.
 - **Language** is detected from the shown path (then the first line's shebang); `--lang` overrides it. The large-file cutoff applies to the larger side.
 - **Title:** `main.rs — ~/src/codey/src — diff`. **Status bar:** path relative to the repo root · language · `−removed +added` · `file N of M` · encoding.
 - The diff is line based (Myers, via the `similar` crate) and gives up looking for a minimal diff after 2 s.
@@ -207,7 +209,7 @@ codey/
 - CLI parsing: `path:N` when the path exists vs. doesn't; a real filename containing a colon; `--line` overriding `:N`; `+N`; unknown `--lang` → exit 2.
 - Large-file cutoff by size and by line count.
 - Diff alignment: insertions, deletions, replacements, new/deleted files, trailing-newline differences; unchanged lines land on the same row on both sides; each hunk row is the first row of a change.
-- Git: name-status parsing (including renames); a temporary repository with modified, deleted, untracked and binary files; a repository with no commits. These tests are skipped if git isn't installed.
+- Git: name-status parsing (including renames); a temporary repository with modified, deleted, untracked and binary files, including stepping forward and back past a binary file; a repository with no commits. These tests are skipped if git isn't installed.
 - CLI: `--diff` with and without a path; `--diff --line` → exit 2.
 
 **Manual acceptance:**
@@ -227,8 +229,9 @@ codey/
 14. In a repo with an edited file, `codey --diff` opens it side by side, scrolled to the first change, with red/green bands and blank padding rows that keep unchanged lines level.
 15. Scrolling either side (trackpad, wheel, scrollbar, PgUp/PgDn) moves the other in step, vertically and horizontally. This includes scrolling the left side right after launch, with the pointer already over it and not moved.
 16. An untracked file shows an empty left side; a deleted file an empty right side.
-17. With several changes in one file, F7 steps down through them and Shift+F7 back up; both sides stay level, and F7 at the last change does nothing.
-18. `codey --diff` outside a repo prints "not a git repository" and exits 1; in a clean repo it prints "no changes" and exits 1.
+17. F7 steps down through a file's changes and then on into the next file at its first change; Shift+F7 steps back up and into the previous file at its last change. Both sides stay level, and F7 at the last change of the last file does nothing.
+18. With several changed files, Alt+F7 shows the next one (title, headers, status "file N of M", highlighting and bands all change, scrolled to its first change) and Shift+Alt+F7 goes back; binary files are passed over; Alt+F7 at the last file does nothing.
+19. `codey --diff` outside a repo prints "not a git repository" and exits 1; in a clean repo it prints "no changes" and exits 1.
 
 ## Platforms
 
@@ -248,4 +251,4 @@ Resolved from the earlier open questions:
 ## Future
 
 - **v1.1:** live reload on disk changes (keep scroll position; show a note if the file is deleted); `--detach`.
-- Diff mode: keys to step to the next/previous changed file; word-level highlights inside changed lines; choosing the base (`--diff <rev>`, staged only).
+- Diff mode: word-level highlights inside changed lines; choosing the base (`--diff <rev>`, staged only).

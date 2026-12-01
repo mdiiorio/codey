@@ -21,8 +21,8 @@ struct Args {
     #[arg(value_name = "FILE", required_unless_present = "diff")]
     file: Option<PathBuf>,
 
-    /// Show the first changed file in the current git repository side by side
-    /// with its `HEAD` version.
+    /// Show the changed files in the current git repository side by side
+    /// with their `HEAD` versions, starting with the first.
     #[arg(long, conflicts_with = "line")]
     diff: bool,
 
@@ -127,24 +127,38 @@ fn run_diff(args: &Args) -> ExitCode {
         Err(e) => return fail(e),
     };
 
+    let lang = args.lang.map(|l| l.0);
+    let total = changes.len();
+    let first = diff_page(diff, index, total, lang);
+    // Later files load from the window (Alt+F7). Errors then go to the status bar.
+    let load = move |start: usize, forward: bool| -> Result<Option<(usize, viewer::DiffPage)>, String> {
+        match git::find_showable(&root, &changes, start, forward) {
+            Ok(found) => Ok(found.map(|(diff, i)| (i, diff_page(diff, i, total, lang)))),
+            Err(e) => Err(e.to_string()),
+        }
+    };
+    viewer::run_diff(viewer::DiffConfig { first, index, load: Box::new(load) });
+    ExitCode::SUCCESS
+}
+
+/// Everything the window shows for one changed file. `index` is 0-based.
+fn diff_page(diff: git::FileDiff, index: usize, total: usize, lang: Option<Option<&'static str>>) -> viewer::DiffPage {
     let alignment = diff::align(&diff.old_text, &diff.new_text);
     let first_line = diff.new_text.lines().next().or(diff.old_text.lines().next()).unwrap_or("");
-    let detected = language::detect(Some(&diff.abs_path), first_line, args.lang.map(|l| l.0));
+    let detected = language::detect(Some(&diff.abs_path), first_line, lang);
     let lines = diff::line_count(&diff.old_text).max(diff::line_count(&diff.new_text));
     let too_large = language::too_large_to_highlight(diff.old_text.len().max(diff.new_text.len()), lines);
 
-    let config = viewer::DiffConfig {
+    viewer::DiffPage {
         title: diff_title(&diff.abs_path, too_large),
-        status: diff_status(&diff, &alignment, detected, too_large, index, changes.len()),
+        status: diff_status(&diff, &alignment, detected, too_large, index + 1, total),
         old_label: diff_old_label(&diff.change),
         new_label: diff_new_label(&diff.change),
         language: if too_large { None } else { detected },
         old_text: diff.old_text,
         new_text: diff.new_text,
         alignment,
-    };
-    viewer::run_diff(config);
-    ExitCode::SUCCESS
+    }
 }
 
 /// `main.rs — ~/src/codey/src — diff`, plus notes.

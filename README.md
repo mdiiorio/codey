@@ -22,13 +22,13 @@ codey src/main.rs:40         # open scrolled to line 40
 codey +40 src/main.rs        # same; also --line 40
 codey --lang rust notes.txt  # override language detection (or --lang plain)
 cat foo.py | codey -         # read from stdin
-codey --diff                 # first changed file in this git repo, side by side with HEAD
+codey --diff                 # changed files in this git repo vs HEAD, side by side
 codey --diff src/            # same, limited to changes under src/
 ```
 
 `codey` blocks until the window is closed, so it works as a `git difftool`- or `$EDITOR`-style command.
 
-**Keys:** ⌘C copy · ⌘A select all · ⌘F find · ⌘W / ⌘Q close. In `--diff`: F7 / Shift+F7 next / previous change.
+**Keys:** ⌘C copy · ⌘A select all · ⌘F find · ⌘W / ⌘Q close. In `--diff`: F7 / Shift+F7 next / previous change (continuing into the next / previous file); ⌥F7 / ⇧⌥F7 next / previous file.
 
 **Languages:** Rust, Swift, C, C++, Python, JavaScript, TypeScript/TSX, Go, JSON, TOML, YAML, Markdown, Bash, HTML, CSS, Makefile, CMake, Ruby. The language is detected from the filename, the extension, or a shebang line. Anything else opens as plain text.
 
