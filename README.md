@@ -28,7 +28,7 @@ codey --diff src/            # same, limited to changes under src/
 
 `codey` blocks until the window is closed, so it works as a `git difftool`- or `$EDITOR`-style command.
 
-**Keys:** ⌘C copy · ⌘A select all · ⌘F find · ⌘W / ⌘Q close.
+**Keys:** ⌘C copy · ⌘A select all · ⌘F find · ⌘W / ⌘Q close. In `--diff`: F7 / Shift+F7 next / previous change.
 
 **Languages:** Rust, Swift, C, C++, Python, JavaScript, TypeScript/TSX, Go, JSON, TOML, YAML, Markdown, Bash, HTML, CSS, Makefile, CMake, Ruby. The language is detected from the filename, the extension, or a shebang line. Anything else opens as plain text.
 

@@ -17,7 +17,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 
 use crate::diff;
 
-actions!(codey, [CloseWindow, Quit]);
+actions!(codey, [CloseWindow, Quit, NextChange, PreviousChange]);
 
 /// Lines kept visible above the target when jumping to a line.
 const LINE_CONTEXT_ABOVE: u32 = 3;
@@ -84,6 +84,10 @@ fn launch<V: Render + 'static>(
 }
 
 fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("f7", NextChange, None),
+        KeyBinding::new("shift-f7", PreviousChange, None),
+    ]);
     #[cfg(target_os = "macos")]
     cx.bind_keys([
         KeyBinding::new("cmd-w", CloseWindow, None),
@@ -271,6 +275,8 @@ pub struct DiffView {
     status: SharedString,
     /// The side whose scrolling the other follows.
     leader: usize,
+    /// Display row where each change starts, from `diff::Alignment`.
+    hunk_rows: Vec<usize>,
     /// Each side's vertical offset when last seen, to tell real scrolls from
     /// other notifications (and from the offset we just copied in).
     last_y: [f64; 2],
@@ -281,7 +287,7 @@ pub struct DiffView {
 impl DiffView {
     fn new(config: DiffConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let DiffConfig { status, old_label, new_label, language, old_text, new_text, alignment, .. } = config;
-        let first_row = alignment.first_change_row;
+        let hunk_rows = alignment.hunk_rows.clone();
 
         let old = new_editor(old_text, language, window, cx);
         let new = new_editor(new_text, language, window, cx);
@@ -305,7 +311,7 @@ impl DiffView {
         let focus = new.focus_handle(cx);
         window.defer(cx, move |window, cx| focus.focus(window, cx));
 
-        if let Some(row) = first_row {
+        if let Some(&row) = hunk_rows.first() {
             Self::scroll_to_row([old.clone(), new.clone()], row, window, cx, 0);
         }
 
@@ -314,6 +320,7 @@ impl DiffView {
             labels: [old_label.into(), new_label.into()],
             status: status.into(),
             leader: 1,
+            hunk_rows,
             last_y: [0.0; 2],
             last_x: [0.0; 2],
             _subscriptions: subscriptions,
@@ -378,6 +385,42 @@ impl DiffView {
         }
     }
 
+    fn next_change(&mut self, _: &NextChange, _: &mut Window, cx: &mut Context<Self>) {
+        self.jump_to_change(true, cx);
+    }
+
+    fn previous_change(&mut self, _: &PreviousChange, _: &mut Window, cx: &mut Context<Self>) {
+        self.jump_to_change(false, cx);
+    }
+
+    /// Scroll both sides to the next or previous change, placed like the first
+    /// one at launch. Changes are compared by the scroll offset they'd need,
+    /// clamped to what the editor allows, so near the ends a change that
+    /// wouldn't move the view is passed over instead of jumped to again.
+    fn jump_to_change(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let state = self.editors[1].read(cx);
+        let Some(line_height) = state.line_height() else { return };
+        let line_height = f64::from(f32::from(line_height));
+        let viewport = f64::from(f32::from(state.input_bounds().size.height));
+        let lowest = -(state.content_height_f64() - viewport).max(0.0);
+        let current = state.scroll_y_f64();
+        let offset_for = |row: &usize| {
+            let top = row.saturating_sub(LINE_CONTEXT_ABOVE as usize) as f64;
+            (-top * line_height).clamp(lowest, 0.0)
+        };
+        let target = if forward {
+            self.hunk_rows.iter().map(offset_for).find(|&y| y < current - 0.5)
+        } else {
+            self.hunk_rows.iter().rev().map(offset_for).find(|&y| y > current + 0.5)
+        };
+        let Some(y) = target else { return };
+        for (i, editor) in self.editors.iter().enumerate() {
+            // Immediately, and recorded, so the scroll sync sees nothing to copy.
+            self.last_y[i] = y;
+            editor.update(cx, |state, cx| state.scroll_by_y_f64(y - state.scroll_y_f64(), cx));
+        }
+    }
+
     fn close_window(&mut self, _: &CloseWindow, window: &mut Window, _: &mut Context<Self>) {
         window.remove_window();
     }
@@ -439,6 +482,8 @@ impl Render for DiffView {
         v_flex()
             .size_full()
             .on_action(cx.listener(Self::close_window))
+            .on_action(cx.listener(Self::next_change))
+            .on_action(cx.listener(Self::previous_change))
             .child(h_flex().flex_1().min_h_0().w_full().child(self.pane(0, cx)).child(self.pane(1, cx)))
             .child(StatusBar::new().left(div().text_xs().child(self.status.clone())))
     }

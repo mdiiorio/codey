@@ -151,6 +151,7 @@ Above **10 MB or 500K lines**, show the file as plain text even if a language wa
 | Select all | ⌘A | Ctrl+A |
 | Find (if the editor supports it) | ⌘F | Ctrl+F |
 | Close window / quit | ⌘W, ⌘Q | Ctrl+W, Ctrl+Q (and Alt+F4 on Windows) |
+| Next / previous change (diff mode) | F7 / Shift+F7 | same |
 | Scroll | trackpad / wheel / PgUp / PgDn / Home / End | same |
 
 Typing, paste, cut, and undo do nothing.
@@ -166,6 +167,7 @@ Typing, paste, cut, and undo do nothing.
 - **Layout:** two read-only editors with the same settings as the normal view, each under a header (`HEAD` / `Working tree`, with a note for new, untracked, deleted and renamed files). Removed lines have a red band on the left, added lines a green band on the right. The shorter side of each hunk is padded with blank rows (no line numbers) so unchanged lines stay level.
 - **Scrolling** is linked: the side that last got a scroll or click (by the event's position, so it works before the mouse has moved), or the focused side when scrolled from the keyboard, leads; the other follows vertically and horizontally.
 - **Initial position:** both sides scroll to the first change, with 3 lines of context above it. The working-tree side has focus.
+- **Change navigation:** F7 scrolls both sides to the next change and Shift+F7 to the previous one, placed like the first. A change is a run of removed and/or added lines between unchanged ones. "Next" is relative to the current scroll position, so it works after scrolling by hand. A change that the view can't scroll to any further (near the end of the file) is passed over, and at the last or first change the key does nothing. Navigation stays within the one file.
 - **Language** is detected from the shown path (then the first line's shebang); `--lang` overrides it. The large-file cutoff applies to the larger side.
 - **Title:** `main.rs — ~/src/codey/src — diff`. **Status bar:** path relative to the repo root · language · `−removed +added` · `file N of M` · encoding.
 - The diff is line based (Myers, via the `similar` crate) and gives up looking for a minimal diff after 2 s.
@@ -204,7 +206,7 @@ codey/
 - File validation: missing, directory, empty file (allowed), NUL detection, size limit, invalid UTF-8 → lossy flag, CRLF normalized, BOM stripped.
 - CLI parsing: `path:N` when the path exists vs. doesn't; a real filename containing a colon; `--line` overriding `:N`; `+N`; unknown `--lang` → exit 2.
 - Large-file cutoff by size and by line count.
-- Diff alignment: insertions, deletions, replacements, new/deleted files, trailing-newline differences; unchanged lines land on the same row on both sides.
+- Diff alignment: insertions, deletions, replacements, new/deleted files, trailing-newline differences; unchanged lines land on the same row on both sides; each hunk row is the first row of a change.
 - Git: name-status parsing (including renames); a temporary repository with modified, deleted, untracked and binary files; a repository with no commits. These tests are skipped if git isn't installed.
 - CLI: `--diff` with and without a path; `--diff --line` → exit 2.
 
@@ -225,7 +227,8 @@ codey/
 14. In a repo with an edited file, `codey --diff` opens it side by side, scrolled to the first change, with red/green bands and blank padding rows that keep unchanged lines level.
 15. Scrolling either side (trackpad, wheel, scrollbar, PgUp/PgDn) moves the other in step, vertically and horizontally. This includes scrolling the left side right after launch, with the pointer already over it and not moved.
 16. An untracked file shows an empty left side; a deleted file an empty right side.
-17. `codey --diff` outside a repo prints "not a git repository" and exits 1; in a clean repo it prints "no changes" and exits 1.
+17. With several changes in one file, F7 steps down through them and Shift+F7 back up; both sides stay level, and F7 at the last change does nothing.
+18. `codey --diff` outside a repo prints "not a git repository" and exits 1; in a clean repo it prints "no changes" and exits 1.
 
 ## Platforms
 
@@ -245,4 +248,4 @@ Resolved from the earlier open questions:
 ## Future
 
 - **v1.1:** live reload on disk changes (keep scroll position; show a note if the file is deleted); `--detach`.
-- Diff mode: keys to step to the next/previous changed file and hunk; word-level highlights inside changed lines; choosing the base (`--diff <rev>`, staged only).
+- Diff mode: keys to step to the next/previous changed file; word-level highlights inside changed lines; choosing the base (`--diff <rev>`, staged only).

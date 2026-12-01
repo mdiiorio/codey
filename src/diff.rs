@@ -46,8 +46,10 @@ pub struct Alignment {
     /// Lines removed and added.
     pub removed: usize,
     pub added: usize,
-    /// Display row (same on both sides) where the first change starts.
-    pub first_change_row: Option<usize>,
+    /// Display row (the same on both sides) where each change starts, in
+    /// order. A change is a run of removed and/or added lines between
+    /// unchanged ones.
+    pub hunk_rows: Vec<usize>,
 }
 
 /// Number of lines the editor shows for `text`.
@@ -63,16 +65,20 @@ pub fn align(old: &str, new: &str) -> Alignment {
         .diff_lines(old, new);
 
     let (old_lines, new_lines) = (line_count(old), line_count(new));
-    let mut a = Alignment { old: Side::default(), new: Side::default(), removed: 0, added: 0, first_change_row: None };
+    let mut a = Alignment { old: Side::default(), new: Side::default(), removed: 0, added: 0, hunk_rows: Vec::new() };
 
+    // Old-side line where each change starts.
+    let mut hunk_lines = Vec::new();
+    let mut after_equal = true;
     for op in diff.ops() {
         let (old_range, new_range) = (op.old_range(), op.new_range());
         if matches!(op, DiffOp::Equal { .. }) {
+            after_equal = true;
             continue;
         }
-        if a.first_change_row.is_none() {
-            // Nothing is padded before the first change, so lines are rows.
-            a.first_change_row = Some(old_range.start);
+        if after_equal {
+            hunk_lines.push(old_range.start);
+            after_equal = false;
         }
         if !old_range.is_empty() {
             a.old.changed.push(old_range.clone());
@@ -106,6 +112,17 @@ pub fn align(old: &str, new: &str) -> Alignment {
 
     merge(&mut a.old.changed);
     merge(&mut a.new.changed);
+
+    // A change starts at its old line, after every padding row above that
+    // line. Padding at the line itself belongs to this change.
+    let mut pads = a.old.pads.iter().peekable();
+    let mut padded = 0;
+    for line in hunk_lines {
+        while let Some(p) = pads.next_if(|p| p.line < line) {
+            padded += p.rows;
+        }
+        a.hunk_rows.push(line + padded);
+    }
     a
 }
 
@@ -170,7 +187,33 @@ mod tests {
             oi += usize::from(o.is_some());
             ni += usize::from(n.is_some());
         }
+        check_hunk_rows(old, new, &a);
         a
+    }
+
+    /// Each hunk row is the first row of a change: there, at least one side
+    /// shows a change or padding, and the row above shows unchanged lines.
+    fn check_hunk_rows(old: &str, new: &str, a: &Alignment) {
+        let changed_rows = |text: &str, side: &Side| -> Vec<bool> {
+            let mut line = 0;
+            layout(text, side)
+                .iter()
+                .map(|row| match row {
+                    None => true,
+                    Some(_) => {
+                        line += 1;
+                        side.is_changed(line - 1)
+                    }
+                })
+                .collect()
+        };
+        let (co, cn) = (changed_rows(old, &a.old), changed_rows(new, &a.new));
+        let changed = |r: usize| co[r] || cn[r];
+        assert!(a.hunk_rows.windows(2).all(|w| w[0] < w[1]), "hunk rows not increasing: {:?}", a.hunk_rows);
+        for &r in &a.hunk_rows {
+            assert!(changed(r), "hunk row {r} isn't a change for {old:?} / {new:?}");
+            assert!(r == 0 || !changed(r - 1), "hunk row {r} isn't the start of a change for {old:?} / {new:?}");
+        }
     }
 
     #[test]
@@ -178,7 +221,7 @@ mod tests {
         let a = check("a\nb\n", "a\nb\n");
         assert!(a.old.changed.is_empty() && a.new.changed.is_empty());
         assert!(a.old.pads.is_empty() && a.new.pads.is_empty());
-        assert_eq!(a.first_change_row, None);
+        assert!(a.hunk_rows.is_empty());
     }
 
     #[test]
@@ -188,7 +231,7 @@ mod tests {
         assert!(a.old.changed.is_empty());
         assert_eq!(a.old.pads, vec![Pad { line: 1, rows: 2, above: true }]);
         assert_eq!((a.removed, a.added), (0, 2));
-        assert_eq!(a.first_change_row, Some(1));
+        assert_eq!(a.hunk_rows, vec![1]);
     }
 
     #[test]
@@ -217,7 +260,7 @@ mod tests {
     fn new_file_and_deleted_file() {
         let a = check("", "x\ny\n");
         assert_eq!(a.new.changed, vec![0..2]);
-        assert_eq!(a.first_change_row, Some(0));
+        assert_eq!(a.hunk_rows, vec![0]);
         let a = check("x\ny\n", "");
         assert_eq!(a.old.changed, vec![0..2]);
     }
@@ -234,7 +277,9 @@ mod tests {
         let old = "1\n2\n3\n4\n5\n6\n7\n8\n9\n";
         let new = "1\n2a\n3\n5\n6\n6b\n6c\n7\n9\n10\n";
         let a = check(old, new);
-        assert_eq!(a.first_change_row, Some(1));
+        // 2→2a; 4 removed; 6b, 6c added; 8 removed; 10 added at the end.
+        assert_eq!(a.hunk_rows.len(), 5);
+        assert_eq!(a.hunk_rows[0], 1);
         assert!(a.removed > 0 && a.added > 0);
     }
 
