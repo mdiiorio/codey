@@ -251,6 +251,16 @@ fn inner_bands_at(image: &RgbaImage, x: u32) -> Vec<(u32, u32)> {
 /// A throwaway repository holding the fixture with one line changed far
 /// enough down that `--diff` opens scrolled.
 fn diff_fixture(name: &str) -> PathBuf {
+    git_fixture(name, |sample| {
+        let changed = sample.replacen("self.side * 4.0", "self.side * 40.0", 1);
+        assert_ne!(changed, sample, "fixture line to change not found");
+        changed
+    })
+}
+
+/// A repository with `sample.rs` committed, then changed by `edit` in the
+/// working tree.
+fn git_fixture(name: &str, edit: impl Fn(&str) -> String) -> PathBuf {
     let repo = out_dir(name);
     std::fs::create_dir_all(&repo).unwrap();
     let git = |args: &[&str]| {
@@ -269,9 +279,7 @@ fn diff_fixture(name: &str) -> PathBuf {
     std::fs::write(repo.join("sample.rs"), &sample).unwrap();
     git(&["add", "."]);
     git(&["commit", "-q", "-m", "base"]);
-    let changed = sample.replacen("self.side * 4.0", "self.side * 40.0", 1);
-    assert_ne!(changed, sample, "fixture line to change not found");
-    std::fs::write(repo.join("sample.rs"), changed).unwrap();
+    std::fs::write(repo.join("sample.rs"), edit(&sample)).unwrap();
     repo
 }
 
@@ -305,4 +313,58 @@ fn diff_sides_stay_level_when_the_cursor_moves() {
             "{name}: sides out of step; left band at y={top}, right bands {right:?}"
         );
     }
+}
+
+/// The rows of the gutter (left of `x_max`) that hold a pixel `matches`
+/// picks, as runs of `(top, bottom)`.
+fn gutter_runs(image: &RgbaImage, x_max: u32, matches: impl Fn([u8; 4]) -> bool) -> Vec<(u32, u32)> {
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for y in 0..image.height() {
+        if (0..x_max).any(|x| matches(image.get_pixel(x, y).0)) {
+            match runs.last_mut() {
+                Some(run) if run.1 + 1 == y => run.1 = y,
+                _ => runs.push((y, y)),
+            }
+        }
+    }
+    runs
+}
+
+#[test]
+fn gutter_marks_changes_against_head() {
+    // Lines 4 and 5 added, line 12 (`pub side`) modified, line 21 (`"shape1"`) removed.
+    let repo = git_fixture("walkthrough-gutter-repo", |sample| {
+        let mut lines: Vec<String> = sample.split('\n').map(String::from).collect();
+        assert_eq!(lines[20].trim(), "\"shape1\"", "fixture line to remove not found");
+        lines.remove(20);
+        lines[11] = "    pub side: f32,".into();
+        lines.insert(3, "// added".into());
+        lines.insert(3, "// added".into());
+        lines.join("\n")
+    });
+    let out = out_dir("walkthrough-gutter");
+    let script = out_dir("walkthrough-gutter-script").with_extension("txt");
+    std::fs::write(&script, "wait 1\nshot open\nquit\n").unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_codey"))
+        .args([repo.join("sample.rs").to_str().unwrap(), "--script", script.to_str().unwrap()])
+        .args(["--script-out", out.to_str().unwrap()])
+        .output()
+        .expect("run codey");
+    let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
+    assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+
+    let image = image::open(out.join("open.png")).unwrap().to_rgba8();
+    let (r, g, b) = (|p: [u8; 4]| p[0] as i32, |p: [u8; 4]| p[1] as i32, |p: [u8; 4]| p[2] as i32);
+    // The gutter: line numbers, then the marks. The text starts past 44 px.
+    let added = gutter_runs(&image, 42, |p| g(p) > r(p) + 60 && g(p) > b(p) + 30);
+    let modified = gutter_runs(&image, 42, |p| b(p) > r(p) + 60 && b(p) > g(p));
+    let removed = gutter_runs(&image, 42, |p| r(p) > g(p) + 60 && r(p) > b(p) + 60);
+    assert_eq!(added.len(), 1, "one added run expected, found {added:?}");
+    assert_eq!(modified.len(), 1, "one modified run expected, found {modified:?}");
+    assert_eq!(removed.len(), 1, "one removed mark expected, found {removed:?}");
+    let height = |(top, bottom): (u32, u32)| bottom - top + 1;
+    // Two lines, one line, and a short pill between two lines.
+    assert!(height(added[0]) > height(modified[0]) * 3 / 2, "added {added:?} vs modified {modified:?}");
+    assert!(height(removed[0]) < height(modified[0]), "removed {removed:?} vs modified {modified:?}");
+    assert!(added[0].1 < modified[0].0 && modified[0].1 < removed[0].0, "marks out of order: {added:?} {modified:?} {removed:?}");
 }

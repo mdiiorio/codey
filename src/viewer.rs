@@ -7,8 +7,9 @@ use std::rc::Rc;
 use gpui_kit::component::{
     ActiveTheme, Theme,
     input::{
-        Editor, EditorState, LineDecoration, LineDecorationCollection, LineDecorationProvider, MoveDown, MoveLeft,
-        MoveRight, MoveUp, Position, RopeExt as _, Search, Spacer, SpacerProvider, TabSize, TextDecoration,
+        GutterStyle,
+        Editor, EditorState, GutterColumn, GutterDecoration, GutterDecorationCollection, LineDecoration, LineDecorationCollection, LineDecorationProvider, MoveDown, MoveLeft,
+        MoveRight, MoveUp, OverviewRulerDecoration, OverviewRulerDecorationCollection, OverviewRulerLane, Position, RopeExt as _, Search, Spacer, SpacerProvider, TabSize, TextDecoration,
         TextDecorationCollection,
     },
     list::ListItem,
@@ -75,6 +76,9 @@ pub struct ViewerConfig {
     pub highlighting_off: bool,
     /// 1-based line to scroll to.
     pub initial_line: Option<u32>,
+    /// Changes against `HEAD` for the gutter; `None` outside git (or for an
+    /// ignored file), which leaves the gutter without the marks' strip.
+    pub marks: Option<Vec<diff::Mark>>,
 }
 
 impl ViewerConfig {
@@ -154,6 +158,7 @@ fn launch<V: Render + 'static>(
 
         let result = gpui_kit::open_window(options, cx, |window, cx| {
             Theme::sync_system_appearance(Some(window), cx);
+            set_editor_background(cx);
             cx.new(|cx| build(window, cx))
         });
         let window = match result {
@@ -251,12 +256,67 @@ fn new_editor<V>(
             .soft_wrap(false)
             .folding(false)
             .scroll_bounce(false)
+            // Change marks sit between the line numbers and the text.
+            .gutter_order([GutterColumn::FoldIcons, GutterColumn::Decorations, GutterColumn::LineNumbers])
+            .gutter_decorations_width(px(CHANGE_MARK_WIDTH))
             .tab_size(TabSize { tab_size: 4, hard_tabs: false });
         if let Some(lang) = language {
             state = state.language(lang);
         }
         state.default_value(text)
     })
+}
+
+/// Width of the change marks' strip in the gutter, in px.
+const CHANGE_MARK_WIDTH: f32 = 4.;
+
+/// Space between the gutter and the text, in px (the editor's default is 6).
+const GUTTER_GAP: f32 = 10.;
+
+/// The changes against `HEAD`, marked in an editor's gutter and on its
+/// scrollbar track. The strip appears with the first file that has marks
+/// (one in git) and then stays, so the text doesn't shift between files.
+#[derive(Default)]
+struct ChangeMarks(Option<(GutterDecorationCollection, OverviewRulerDecorationCollection)>);
+
+impl ChangeMarks {
+    fn show(&mut self, editor: &Entity<EditorState>, marks: Option<&[diff::Mark]>, cx: &mut App) {
+        let marks = marks.unwrap_or_default();
+        if self.0.is_none() && marks.is_empty() {
+            return;
+        }
+        let theme = cx.theme();
+        let colored: Vec<(Range<usize>, Hsla)> = marks
+            .iter()
+            .map(|m| {
+                let color = match m.kind {
+                    diff::MarkKind::Added => theme.success,
+                    diff::MarkKind::Modified => theme.info,
+                    diff::MarkKind::Deleted => theme.danger,
+                };
+                (m.bytes.clone(), color)
+            })
+            .collect();
+        let gutter: Vec<_> = colored.iter().map(|(r, c)| GutterDecoration::new(r.clone()).with_color(*c)).collect();
+        let ruler: Vec<_> = colored
+            .iter()
+            .map(|(r, c)| OverviewRulerDecoration::new(r.clone()).with_color(*c).with_lane(OverviewRulerLane::Left))
+            .collect();
+        match &self.0 {
+            Some((g, o)) => {
+                g.set(gutter, cx);
+                o.set(ruler, cx);
+            }
+            None => {
+                self.0 = Some(editor.update(cx, |state, cx| {
+                    (
+                        state.create_gutter_decorations_collection(gutter, cx),
+                        state.create_overview_ruler_decorations_collection(ruler, cx),
+                    )
+                }));
+            }
+        }
+    }
 }
 
 /// A vi scroll command.
@@ -361,6 +421,29 @@ fn font_installed(family: &'static str, cx: &App) -> bool {
     text.get_font_for_id(text.resolve_font(&wanted)).as_ref() == Some(&wanted)
 }
 
+/// The code editors' background in light mode: a warm off-white, after
+/// JetBrains' light theme. Only the editors (and their gutters) use it; the
+/// tree, headers and status bar keep the theme's colours.
+const LIGHT_EDITOR_BACKGROUND: u32 = 0xF6F6EF;
+
+/// Give the code editors their own background. The dark theme keeps its own.
+fn set_editor_background(cx: &mut App) {
+    if cx.theme().is_dark() {
+        return;
+    }
+    let theme = Theme::global_mut(cx);
+    let mut highlight = (*theme.highlight_theme).clone();
+    let bg: Hsla = rgb(LIGHT_EDITOR_BACKGROUND).into();
+    highlight.style.editor_background = Some(bg);
+    highlight.style.editor_gutter_background = Some(bg);
+    theme.highlight_theme = std::sync::Arc::new(highlight);
+}
+
+/// The background behind code, for drawing the block cursor's character.
+fn editor_background(theme: &Theme) -> Hsla {
+    theme.highlight_theme.style.editor_background.unwrap_or(theme.background)
+}
+
 /// Use the preferred code and UI fonts where the system has them, else the theme's.
 fn pick_fonts(cx: &mut App) {
     let code = if font_installed(PREFERRED_FONT, cx) { PREFERRED_FONT.into() } else { cx.theme().mono_font_family.clone() };
@@ -406,7 +489,7 @@ impl BlockCursor {
             Some(range) => {
                 let theme = cx.theme();
                 let style = HighlightStyle {
-                    color: Some(theme.background),
+                    color: Some(editor_background(theme)),
                     background_color: Some(theme.caret),
                     ..Default::default()
                 };
@@ -444,10 +527,13 @@ fn editor_element(state: &Entity<EditorState>, cx: &App) -> Editor {
         .h(relative(1.))
         .font_family(font)
         .text_size(theme.mono_font_size)
+        // Room between the change marks (or the line numbers) and the text.
+        .gutter_style(GutterStyle::default().with_gap(px(GUTTER_GAP)))
 }
 
 pub struct CodeyView {
     editor: Entity<EditorState>,
+    _marks: ChangeMarks,
     block: BlockCursor,
     status: SharedString,
     _subscriptions: Vec<Subscription>,
@@ -456,9 +542,11 @@ pub struct CodeyView {
 impl CodeyView {
     fn new(config: ViewerConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let status = config.status();
-        let ViewerConfig { text, language, line_count, initial_line, .. } = config;
+        let ViewerConfig { text, language, line_count, initial_line, marks, .. } = config;
 
         let editor = new_editor(text, language, window, cx);
+        let mut change_marks = ChangeMarks::default();
+        change_marks.show(&editor, marks.as_deref(), cx);
 
         // Focus the editor so selection, copy and find work immediately.
         let focus = editor.focus_handle(cx);
@@ -471,7 +559,7 @@ impl CodeyView {
 
         let block = BlockCursor::new(&editor, cx);
         let subscriptions = BlockCursor::subscribe(&editor, window, cx, |this: &mut Self| &mut this.block);
-        Self { editor, block, status: status.into(), _subscriptions: subscriptions }
+        Self { editor, _marks: change_marks, block, status: status.into(), _subscriptions: subscriptions }
     }
 
     /// Put the cursor on `line` (1-based) and scroll it near the top.
@@ -1044,6 +1132,7 @@ pub struct DirView {
     /// Shown in place of the changed list when it's empty or git failed.
     changed_note: Option<SharedString>,
     editor: Entity<EditorState>,
+    change_marks: ChangeMarks,
     /// Relative path of the opened file, whether it could be shown or not.
     open: Option<SharedString>,
     /// Shown in place of the editor: a hint before a file is picked, or why
@@ -1079,6 +1168,7 @@ impl DirView {
             marks: Rc::default(),
             changed_note: None,
             editor,
+            change_marks: ChangeMarks::default(),
             open: None,
             message: Some(message.into()),
             title,
@@ -1275,6 +1365,8 @@ impl DirView {
                     state.set_highlighter(config.language.unwrap_or(""), cx);
                     state.set_value(config.text, window, cx);
                 });
+                // After `set_value`, so the ranges are offsets into the new text.
+                self.change_marks.show(&self.editor, config.marks.as_deref(), cx);
             }
             Err(err) => {
                 window.set_window_title(&self.title);

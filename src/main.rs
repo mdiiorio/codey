@@ -113,6 +113,7 @@ fn viewer_config(loaded: LoadedFile, lang: Option<Option<&'static str>>, initial
     let detected = language::detect(loaded.path.as_deref(), loaded.first_line(), lang);
     let line_count = loaded.line_count();
     let too_large = language::too_large_to_highlight(loaded.text.len(), line_count);
+    let marks = loaded.path.as_deref().and_then(git::head_text).map(|base| diff::gutter_marks(&base, &loaded.text));
     viewer::ViewerConfig {
         title: window_title(&loaded, too_large),
         language: if too_large { None } else { detected },
@@ -121,6 +122,7 @@ fn viewer_config(loaded: LoadedFile, lang: Option<Option<&'static str>>, initial
         lossy: loaded.lossy,
         highlighting_off: too_large && detected.is_some(),
         initial_line,
+        marks,
         text: loaded.text,
     }
 }

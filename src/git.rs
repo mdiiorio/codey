@@ -173,6 +173,29 @@ fn parse_name_status(out: &[u8]) -> Vec<Change> {
     changes
 }
 
+/// The `HEAD` version of the working-tree file at `path`, decoded for
+/// display, to mark the file's changes against. Empty for a file that git
+/// would list but `HEAD` doesn't have (new, untracked, or no commits yet), as
+/// in Diff mode. `None` when there is nothing to compare: not in a repository,
+/// ignored, git missing or failing, or a base that can't be shown (binary,
+/// too large).
+pub fn head_text(path: &Path) -> Option<String> {
+    let dir = path.parent()?;
+    let name = path.file_name()?.to_str()?;
+    // `--full-name` gives the path from the repository root, which `HEAD:` needs.
+    let listed = git(dir, &["ls-files", "--cached", "--others", "--exclude-standard", "--full-name", "-z", "--", name]).ok()?;
+    let full = split_z(&listed).next()?;
+    let blob = match git(dir, &["cat-file", "blob", &format!("HEAD:{full}")]) {
+        Ok(blob) => blob,
+        Err(GitError::Command(_)) => return Some(String::new()),
+        Err(_) => return None,
+    };
+    if blob.len() as u64 > file::MAX_BYTES {
+        return None;
+    }
+    file::decode(blob).ok().map(|(text, _)| text)
+}
+
 /// Why one changed file can't be shown.
 #[derive(Debug)]
 pub enum SkipReason {
@@ -360,6 +383,25 @@ mod tests {
         // A pathspec narrows the list; the binary file alone can't be shown.
         let only_bin = changed_files(root, root, Some(Path::new("img.bin"))).unwrap();
         assert!(matches!(first_showable(root, &only_bin), Err(GitError::NothingShowable)));
+    }
+
+    #[test]
+    fn head_text_of_one_file() {
+        let Some(repo) = Repo::new("head") else { return };
+        let root = &repo.0;
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        repo.write("sub/a.rs", b"one\r\ntwo\n");
+        repo.write(".gitignore", b"*.log\n");
+        repo.commit();
+        repo.write("sub/a.rs", b"one\nTWO\n");
+        repo.write("new.rs", b"new\n");
+        repo.write("out.log", b"ignored\n");
+        // Decoded like the working-tree file: CRLF becomes LF.
+        assert_eq!(head_text(&root.join("sub/a.rs")).as_deref(), Some("one\ntwo\n"));
+        // Untracked: nothing in HEAD, so everything counts as added.
+        assert_eq!(head_text(&root.join("new.rs")).as_deref(), Some(""));
+        // Ignored: no marks at all.
+        assert_eq!(head_text(&root.join("out.log")), None);
     }
 
     #[test]

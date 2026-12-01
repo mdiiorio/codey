@@ -129,6 +129,73 @@ pub fn align(old: &str, new: &str) -> Alignment {
     a
 }
 
+/// How a run of lines in the working tree differs from the base.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkKind {
+    Added,
+    Modified,
+    /// Lines were removed here; the mark's range is empty.
+    Deleted,
+}
+
+/// A gutter mark for one change, in byte offsets of the new text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mark {
+    pub kind: MarkKind,
+    /// The changed lines, from the start of the first to the start of the line
+    /// after the last (or the end of the text). Empty for `Deleted`: the start
+    /// of the line below the removed ones, or the end of the text.
+    pub bytes: Range<usize>,
+}
+
+/// The changes from `old` to `new` as gutter marks on `new`: lines added,
+/// lines modified (a change with lines on both sides), and places where lines
+/// were removed.
+pub fn gutter_marks(old: &str, new: &str) -> Vec<Mark> {
+    let diff = TextDiff::configure()
+        .algorithm(Algorithm::Myers)
+        .timeout(DIFF_TIMEOUT)
+        .diff_lines(old, new);
+
+    // Byte offset of each line start in `new`, plus the end of the text.
+    let mut starts: Vec<usize> = std::iter::once(0).chain(new.match_indices('\n').map(|(i, _)| i + 1)).collect();
+    if starts.last() != Some(&new.len()) {
+        starts.push(new.len());
+    }
+    let offset = |line: usize| starts.get(line).copied().unwrap_or(new.len());
+
+    let mut marks = Vec::new();
+    // The current change: lines removed, and the new lines it covers.
+    let mut removed = 0;
+    let mut added: Option<Range<usize>> = None;
+    let mut flush = |removed: &mut usize, added: &mut Option<Range<usize>>, at: usize| {
+        let mark = match (added.take(), *removed) {
+            (Some(lines), 0) => Mark { kind: MarkKind::Added, bytes: offset(lines.start)..offset(lines.end) },
+            (Some(lines), _) => Mark { kind: MarkKind::Modified, bytes: offset(lines.start)..offset(lines.end) },
+            (None, 0) => return,
+            (None, _) => Mark { kind: MarkKind::Deleted, bytes: offset(at)..offset(at) },
+        };
+        *removed = 0;
+        marks.push(mark);
+    };
+    for op in diff.ops() {
+        let (old_range, new_range) = (op.old_range(), op.new_range());
+        if matches!(op, DiffOp::Equal { .. }) {
+            flush(&mut removed, &mut added, new_range.start);
+            continue;
+        }
+        removed += old_range.len();
+        if !new_range.is_empty() {
+            added = Some(match added {
+                Some(a) => a.start..new_range.end,
+                None => new_range,
+            });
+        }
+    }
+    flush(&mut removed, &mut added, diff.new_slices().len());
+    marks
+}
+
 /// Add `rows` blank rows before `line`, or after the last line if `line` is past it.
 fn add_pad(side: &mut Side, line: usize, rows: usize, lines: usize) {
     let pad = if line < lines { Pad { line, rows, above: true } } else { Pad { line: lines - 1, rows, above: false } };
@@ -293,6 +360,49 @@ mod tests {
         assert_eq!(a.hunk_rows.len(), 5);
         assert_eq!(a.hunk_rows[0], 1);
         assert!(a.removed > 0 && a.added > 0);
+    }
+
+    fn marks(old: &str, new: &str) -> Vec<(MarkKind, Range<usize>)> {
+        gutter_marks(old, new).into_iter().map(|m| (m.kind, m.bytes)).collect()
+    }
+
+    #[test]
+    fn marks_added_modified_deleted() {
+        use MarkKind::*;
+        assert!(marks("a\nb\n", "a\nb\n").is_empty());
+        // "x\n" inserted after "a\n": bytes 2..4.
+        assert_eq!(marks("a\nb\n", "a\nx\nb\n"), vec![(Added, 2..4)]);
+        // "b" changed to "B".
+        assert_eq!(marks("a\nb\nc\n", "a\nB\nc\n"), vec![(Modified, 2..4)]);
+        // "b" removed: a boundary at the start of "c".
+        assert_eq!(marks("a\nb\nc\n", "a\nc\n"), vec![(Deleted, 2..2)]);
+        // Two lines replaced by three is one modified run.
+        assert_eq!(marks("a\nb\nc\nd\n", "a\nx\ny\nz\nd\n"), vec![(Modified, 2..8)]);
+    }
+
+    #[test]
+    fn marks_at_the_ends() {
+        use MarkKind::*;
+        // Removed from the end: a boundary at the end of the text.
+        assert_eq!(marks("a\nb\n", "a\n"), vec![(Deleted, 2..2)]);
+        assert_eq!(marks("a\nb", "a\n"), vec![(Deleted, 2..2)]);
+        // Appended without a final newline: up to the end of the text.
+        assert_eq!(marks("a\n", "a\nb"), vec![(Added, 2..3)]);
+        // Removed from the start.
+        assert_eq!(marks("x\na\n", "a\n"), vec![(Deleted, 0..0)]);
+        // A new file is all added; an emptied one is one boundary.
+        assert_eq!(marks("", "a\nb\n"), vec![(Added, 0..4)]);
+        assert_eq!(marks("a\n", ""), vec![(Deleted, 0..0)]);
+        // An added empty line still covers its newline, so it isn't a boundary.
+        assert_eq!(marks("a\nb\n", "a\n\nb\n"), vec![(Added, 2..3)]);
+    }
+
+    #[test]
+    fn marks_several_changes() {
+        use MarkKind::*;
+        let old = "1\n2\n3\n4\n5\n";
+        let new = "1\n2a\n3\n5\n6\n";
+        assert_eq!(marks(old, new), vec![(Modified, 2..5), (Deleted, 7..7), (Added, 9..11)]);
     }
 
     #[test]
