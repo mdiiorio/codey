@@ -545,6 +545,10 @@ pub struct DiffView {
     leader: usize,
     /// Display row where each change starts, from `diff::Alignment`.
     hunk_rows: Vec<usize>,
+    /// For each change, its first line on the old and new side.
+    hunk_lines: Vec<(usize, usize)>,
+    /// A scroll-sync recheck is scheduled for an upcoming frame.
+    recheck_scheduled: bool,
     /// Each side's vertical offset when last seen, to tell real scrolls from
     /// other notifications (and from the offset we just copied in).
     last_y: [f64; 2],
@@ -589,6 +593,8 @@ impl DiffView {
             status: SharedString::default(),
             leader: 1,
             hunk_rows: Vec::new(),
+            hunk_lines: Vec::new(),
+            recheck_scheduled: false,
             last_y: [0.0; 2],
             last_x: [0.0; 2],
             index,
@@ -615,6 +621,7 @@ impl DiffView {
         self.labels = [old_label.into(), new_label.into()];
         self.status = status.into();
         self.hunk_rows = alignment.hunk_rows;
+        self.hunk_lines = alignment.hunk_lines;
 
         let sides = [(old_text, alignment.old, Kind::Removed), (new_text, alignment.new, Kind::Added)];
         for (i, (text, side, kind)) in sides.into_iter().enumerate() {
@@ -631,9 +638,9 @@ impl DiffView {
         // `set_value` scrolls back to the top.
         self.last_y = [0.0; 2];
         self.last_x = [0.0; 2];
-        let row = if at_last_change { self.hunk_rows.last() } else { self.hunk_rows.first() };
-        if let Some(&row) = row {
-            Self::scroll_to_row(self.editors.clone(), row, window, cx, 0);
+        if !self.hunk_rows.is_empty() {
+            let hunk = if at_last_change { self.hunk_rows.len() - 1 } else { 0 };
+            self.scroll_to_hunk(hunk, window, cx, 0);
         }
         cx.notify();
     }
@@ -670,6 +677,30 @@ impl DiffView {
     /// Keep the two sides scrolled together. The leader is the side that last
     /// got a scroll or click, or the focused side when it scrolls (keyboard).
     fn on_editor_notified(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_scroll(i, window, cx);
+        self.schedule_recheck(window, cx);
+    }
+
+    /// Look at both sides again two frames from now. An editor scrolling
+    /// itself (to reveal the cursor, or a deferred scroll) applies the new
+    /// offset while laying out the next frame and doesn't notify afterwards,
+    /// so the notification that started it still saw the old offset.
+    fn schedule_recheck(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.recheck_scheduled {
+            return;
+        }
+        self.recheck_scheduled = true;
+        cx.on_next_frame(window, |_, window, cx| {
+            cx.on_next_frame(window, |this, window, cx| {
+                this.recheck_scheduled = false;
+                for i in 0..2 {
+                    this.sync_scroll(i, window, cx);
+                }
+            });
+        });
+    }
+
+    fn sync_scroll(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         let state = self.editors[i].read(cx);
         let y = state.scroll_y_f64();
         let x = f32::from(state.scroll_offset().x);
@@ -703,37 +734,47 @@ impl DiffView {
     /// Scroll both sides so `row` (0-based display row) is near the top. The
     /// line height is only known after the first layout, so retry for a few
     /// frames until it is.
-    fn scroll_to_row(
-        editors: [Entity<EditorState>; 2],
-        row: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        attempt: u32,
-    ) {
-        let Some(line_height) = editors[1].read(cx).line_height() else {
+    fn scroll_to_hunk(&mut self, hunk: usize, window: &mut Window, cx: &mut Context<Self>, attempt: u32) {
+        let Some(line_height) = self.editors[1].read(cx).line_height() else {
             if attempt < 30 {
-                cx.on_next_frame(window, move |_, window, cx| {
-                    Self::scroll_to_row(editors, row, window, cx, attempt + 1);
+                cx.on_next_frame(window, move |this, window, cx| {
+                    this.scroll_to_hunk(hunk, window, cx, attempt + 1);
                 });
             }
             return;
         };
-        let top = row.saturating_sub(LINE_CONTEXT_ABOVE as usize) as f64;
+        // The cursor first: putting it there asks the editor to reveal it,
+        // and the scroll set after this replaces that request.
+        self.place_cursor(hunk, window, cx);
+        let top = self.hunk_rows[hunk].saturating_sub(LINE_CONTEXT_ABOVE as usize) as f64;
         let y = -top * f64::from(f32::from(line_height));
-        for editor in &editors {
+        for editor in &self.editors {
             editor.update(cx, |state, cx| state.set_scroll_y_f64(y, cx));
         }
     }
 
+    /// Put the cursor at the start of change `hunk`, on the focused side (the
+    /// working tree side if neither is focused). Keyboard movement then starts
+    /// from the change on screen, not from wherever the cursor was.
+    fn place_cursor(&mut self, hunk: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let side = self.editors.iter().position(|e| e.focus_handle(cx).is_focused(window)).unwrap_or(1);
+        let (old_line, new_line) = self.hunk_lines[hunk];
+        let line = if side == 0 { old_line } else { new_line };
+        self.editors[side].update(cx, |state, cx| {
+            let last = state.text().lines_len().saturating_sub(1);
+            state.set_cursor_position(Position::new(line.min(last) as u32, 0), window, cx);
+        });
+    }
+
     fn next_change(&mut self, _: &NextChange, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.jump_to_change(true, cx) {
+        if !self.jump_to_change(true, window, cx) {
             self.step_file(true, false, window, cx);
         }
     }
 
     /// Before the first change, go to the previous file's last change.
     fn previous_change(&mut self, _: &PreviousChange, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.jump_to_change(false, cx) {
+        if !self.jump_to_change(false, window, cx) {
             self.step_file(false, true, window, cx);
         }
     }
@@ -743,7 +784,7 @@ impl DiffView {
     /// clamped to what the editor allows, so near the ends a change that
     /// wouldn't move the view is passed over instead of jumped to again.
     /// Returns false when there's no change further that way in this file.
-    fn jump_to_change(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
+    fn jump_to_change(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let state = self.editors[1].read(cx);
         // Before the first layout, don't move on to another file either.
         let Some(line_height) = state.line_height() else { return true };
@@ -755,17 +796,20 @@ impl DiffView {
             let top = row.saturating_sub(LINE_CONTEXT_ABOVE as usize) as f64;
             (-top * line_height).clamp(lowest, 0.0)
         };
+        let offsets = self.hunk_rows.iter().map(offset_for).enumerate();
         let target = if forward {
-            self.hunk_rows.iter().map(offset_for).find(|&y| y < current - 0.5)
+            offsets.clone().find(|&(_, y)| y < current - 0.5)
         } else {
-            self.hunk_rows.iter().rev().map(offset_for).find(|&y| y > current + 0.5)
+            offsets.rev().find(|&(_, y)| y > current + 0.5)
         };
-        let Some(y) = target else { return false };
+        let Some((hunk, y)) = target else { return false };
         for (i, editor) in self.editors.iter().enumerate() {
             // Immediately, and recorded, so the scroll sync sees nothing to copy.
             self.last_y[i] = y;
             editor.update(cx, |state, cx| state.scroll_by_y_f64(y - state.scroll_y_f64(), cx));
         }
+        // After the scroll, so the cursor is already in view and nothing moves.
+        self.place_cursor(hunk, window, cx);
         true
     }
 

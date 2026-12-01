@@ -159,3 +159,87 @@ fn vi_keys_move_the_cursor_and_view() {
     let inner = bands(&find).into_iter().filter(|&(t, bh)| t > 0 && t + bh < find.height()).count();
     assert_eq!(inner, 0, "/ left the editor focused (current-line band still drawn)");
 }
+
+/// Bands in one column of a diff screenshot that don't touch the top or
+/// bottom edge (headers, status bar): changed-line bands and the current line.
+fn inner_bands_at(image: &RgbaImage, x: u32) -> Vec<(u32, u32)> {
+    let column: Vec<[u8; 4]> = (0..image.height()).map(|y| image.get_pixel(x, y).0).collect();
+    let mut counts = std::collections::HashMap::new();
+    for c in &column {
+        *counts.entry(*c).or_insert(0usize) += 1;
+    }
+    let background = *counts.iter().max_by_key(|(_, n)| **n).unwrap().0;
+    let mut runs = Vec::new();
+    let mut y = 0;
+    while y < column.len() {
+        let colour = column[y];
+        let start = y;
+        while y < column.len() && column[y] == colour {
+            y += 1;
+        }
+        let (top, h) = (start as u32, (y - start) as u32);
+        if colour != background && h >= 5 && top > 0 && top + h < image.height() {
+            runs.push((top, h));
+        }
+    }
+    runs
+}
+
+/// A throwaway repository holding the fixture with one line changed far
+/// enough down that `--diff` opens scrolled.
+fn diff_fixture(name: &str) -> PathBuf {
+    let repo = out_dir(name);
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let ok = Command::new("git")
+            .current_dir(&repo)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .expect("run git")
+            .status
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    let sample = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/walkthrough/sample.rs")).unwrap();
+    git(&["init", "-q"]);
+    std::fs::write(repo.join("sample.rs"), &sample).unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "base"]);
+    let changed = sample.replacen("self.side * 4.0", "self.side * 40.0", 1);
+    assert_ne!(changed, sample, "fixture line to change not found");
+    std::fs::write(repo.join("sample.rs"), changed).unwrap();
+    repo
+}
+
+#[test]
+fn diff_sides_stay_level_when_the_cursor_moves() {
+    let repo = diff_fixture("walkthrough-diff-repo");
+    let out = out_dir("walkthrough-diff");
+    let script = out_dir("walkthrough-diff-script").with_extension("txt");
+    // `down` then `w`: before the fix the cursor was still on line 1, so `w`
+    // made the editor jump that side back to the top and the other side
+    // stayed put.
+    std::fs::write(&script, "wait 1.5\nshot open\nkey down\nkey w\nwait 0.4\nshot moved\nquit\n").unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_codey"))
+        .current_dir(&repo)
+        .args(["--diff", "--script", script.to_str().unwrap(), "--script-out", out.to_str().unwrap()])
+        .output()
+        .expect("run codey");
+    let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
+    assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+
+    for name in ["open", "moved"] {
+        let image = image::open(out.join(format!("{name}.png"))).unwrap().to_rgba8();
+        let w = image.width();
+        // Right of the text in each pane, clear of the scrollbars.
+        let left = inner_bands_at(&image, w * 45 / 100);
+        let right = inner_bands_at(&image, w * 95 / 100);
+        assert_eq!(left.len(), 1, "{name}: expected one removed-line band on the left, found {left:?}");
+        let (top, _) = left[0];
+        assert!(
+            right.iter().any(|&(t, _)| t == top),
+            "{name}: sides out of step; left band at y={top}, right bands {right:?}"
+        );
+    }
+}

@@ -50,6 +50,10 @@ pub struct Alignment {
     /// order. A change is a run of removed and/or added lines between
     /// unchanged ones.
     pub hunk_rows: Vec<usize>,
+    /// For each change, the line it starts at on the old and the new side.
+    /// A side with nothing in the change gives the line after it (which may be
+    /// one past the last line).
+    pub hunk_lines: Vec<(usize, usize)>,
 }
 
 /// Number of lines the editor shows for `text`.
@@ -65,10 +69,9 @@ pub fn align(old: &str, new: &str) -> Alignment {
         .diff_lines(old, new);
 
     let (old_lines, new_lines) = (line_count(old), line_count(new));
-    let mut a = Alignment { old: Side::default(), new: Side::default(), removed: 0, added: 0, hunk_rows: Vec::new() };
+    let mut a = Alignment { old: Side::default(), new: Side::default(), removed: 0, added: 0, hunk_rows: Vec::new(), hunk_lines: Vec::new() };
 
-    // Old-side line where each change starts.
-    let mut hunk_lines = Vec::new();
+    // Lines where each change starts.
     let mut after_equal = true;
     for op in diff.ops() {
         let (old_range, new_range) = (op.old_range(), op.new_range());
@@ -77,7 +80,7 @@ pub fn align(old: &str, new: &str) -> Alignment {
             continue;
         }
         if after_equal {
-            hunk_lines.push(old_range.start);
+            a.hunk_lines.push((old_range.start, new_range.start));
             after_equal = false;
         }
         if !old_range.is_empty() {
@@ -117,7 +120,7 @@ pub fn align(old: &str, new: &str) -> Alignment {
     // line. Padding at the line itself belongs to this change.
     let mut pads = a.old.pads.iter().peekable();
     let mut padded = 0;
-    for line in hunk_lines {
+    for &(line, _) in &a.hunk_lines {
         while let Some(p) = pads.next_if(|p| p.line < line) {
             padded += p.rows;
         }
@@ -232,6 +235,15 @@ mod tests {
         assert_eq!(a.old.pads, vec![Pad { line: 1, rows: 2, above: true }]);
         assert_eq!((a.removed, a.added), (0, 2));
         assert_eq!(a.hunk_rows, vec![1]);
+        assert_eq!(a.hunk_lines, vec![(1, 1)]);
+    }
+
+    #[test]
+    fn hunk_lines_follow_each_side() {
+        // Deleting two lines shifts the new side's later lines up by two.
+        let a = check("a\nx\ny\nb\nc\nd\n", "a\nb\nc\nD\n");
+        assert_eq!(a.hunk_lines, vec![(1, 1), (5, 3)]);
+        assert_eq!(a.hunk_lines.len(), a.hunk_rows.len());
     }
 
     #[test]
