@@ -193,18 +193,18 @@ fn bind_keys(cx: &mut App) {
             gpui_kit::base::actions::Confirm { secondary: false },
             Some(gpui_kit::base::tree_key_context()),
         ),
+        // Only in the tree, so Escape in the editor still closes find.
+        KeyBinding::new("escape", FocusFile, Some(gpui_kit::base::tree_key_context())),
     ]);
     #[cfg(target_os = "macos")]
     cx.bind_keys([
-        KeyBinding::new("cmd-0", FocusTree, None),
-        KeyBinding::new("cmd-1", FocusFile, None),
+        KeyBinding::new("cmd-1", FocusTree, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-q", Quit, None),
     ]);
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([
-        KeyBinding::new("ctrl-0", FocusTree, None),
-        KeyBinding::new("ctrl-1", FocusFile, None),
+        KeyBinding::new("ctrl-1", FocusTree, None),
         KeyBinding::new("ctrl-w", CloseWindow, None),
         KeyBinding::new("ctrl-q", Quit, None),
         KeyBinding::new("alt-f4", CloseWindow, None),

@@ -8,6 +8,15 @@ shot nested
 key down            # alpha.rs
 wait 1.5            # let highlighting finish
 shot rust
+key escape          # focus the file
+key j               # the cursor moves down a line
+shot in_file
+key cmd-1           # focus the tree
+key up              # the selection moves to docs/guide.md, which opens
+wait 1
+shot back_in_tree
+key down            # alpha.rs again
+wait 1
 click 40 20         # collapse docs; alpha.rs stays shown
 shot collapsed
 quit

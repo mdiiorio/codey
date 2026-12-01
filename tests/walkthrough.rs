@@ -83,6 +83,9 @@ fn directory_shows_a_tree_and_opens_files() {
     assert!(start != nested, "opening docs/guide.md changed nothing");
     assert!(nested != rust, "opening alpha.rs changed nothing");
     assert!(rust != collapsed, "clicking docs changed nothing");
+    // Escape hands the keys to the file, and cmd-1 hands them back to the tree.
+    assert!(shot("in_file") != rust, "j after Escape didn't move the file's cursor");
+    assert!(shot("back_in_tree") == nested, "up after cmd-1 didn't select docs/guide.md");
 }
 
 #[test]
