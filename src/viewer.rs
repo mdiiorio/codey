@@ -36,21 +36,29 @@ pub struct ViewerConfig {
     pub initial_line: Option<u32>,
 }
 
+/// A walkthrough script to run against the window. Always `None` without the
+/// `walkthrough` feature.
+#[cfg(feature = "walkthrough")]
+pub type Script = Option<crate::walkthrough::Script>;
+#[cfg(not(feature = "walkthrough"))]
+pub type Script = Option<std::convert::Infallible>;
+
 /// Open the window and block until it closes.
-pub fn run(config: ViewerConfig) {
+pub fn run(config: ViewerConfig, script: Script) {
     let title = config.title.clone();
-    launch(title, size(px(1000.), px(720.)), move |window, cx| CodeyView::new(config, window, cx));
+    launch(title, size(px(1000.), px(720.)), script, move |window, cx| CodeyView::new(config, window, cx));
 }
 
 /// Open a diff window and block until it closes.
-pub fn run_diff(config: DiffConfig) {
+pub fn run_diff(config: DiffConfig, script: Script) {
     let title = config.first.title.clone();
-    launch(title, size(px(1400.), px(800.)), move |window, cx| DiffView::new(config, window, cx));
+    launch(title, size(px(1400.), px(800.)), script, move |window, cx| DiffView::new(config, window, cx));
 }
 
 fn launch<V: Render + 'static>(
     title: String,
     window_size: Size<Pixels>,
+    script: Script,
     build: impl FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
 ) {
     gpui_kit::application().run(move |cx| {
@@ -59,7 +67,11 @@ fn launch<V: Render + 'static>(
         cx.on_action(|_: &Quit, cx| cx.quit());
         // Closing the only window ends the process (macOS keeps apps alive otherwise).
         cx.on_window_closed(|cx, _| cx.quit()).detach();
-        cx.activate(true);
+        // A scripted run stays hidden so it doesn't take focus; the runner draws its own frames.
+        let hidden = script.is_some() && std::env::var_os("CODEY_WALKTHROUGH_SHOW").is_none();
+        if !hidden {
+            cx.activate(true);
+        }
 
         let bounds = Bounds::centered(None, window_size, cx);
         let options = WindowOptions {
@@ -69,6 +81,8 @@ fn launch<V: Render + 'static>(
                 title: Some(title.into()),
                 ..Default::default()
             }),
+            show: !hidden,
+            focus: !hidden,
             ..Default::default()
         };
 
@@ -76,9 +90,21 @@ fn launch<V: Render + 'static>(
             Theme::sync_system_appearance(Some(window), cx);
             cx.new(|cx| build(window, cx))
         });
-        if let Err(err) = result {
-            eprintln!("codey: failed to open window: {err}");
-            std::process::exit(1);
+        let window = match result {
+            Ok((window, _)) => window,
+            Err(err) => {
+                eprintln!("codey: failed to open window: {err}");
+                std::process::exit(1);
+            }
+        };
+        match script {
+            #[cfg(feature = "walkthrough")]
+            Some(script) => crate::walkthrough::start(script, window, cx),
+            #[cfg(not(feature = "walkthrough"))]
+            Some(never) => match never {},
+            None => {
+                let _ = window;
+            }
         }
     });
 }

@@ -29,6 +29,8 @@ gpui-kit = { version = "=0.12.0", features = [
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
 similar = "2"
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 
-[profile.release]
-lto = "thin"
+[features]
+# Dev-only script runner with screenshots (src/walkthrough.rs). Not for release builds.
+walkthrough = ["gpui-kit/test-support", "dep:image"]

@@ -185,7 +185,8 @@ codey/
     ├── language.rs   # detect(path, first_line, override) -> Option<&'static str>; --lang names
     ├── git.rs        # changed files and both sides of one file, via the git CLI
     ├── diff.rs       # line diff → changed ranges and padding per side
-    └── viewer.rs     # CodeyView (one editor) and DiffView (two linked editors); implement Render
+    ├── viewer.rs     # CodeyView (one editor) and DiffView (two linked editors); implement Render
+    └── walkthrough.rs  # dev-only script runner (`walkthrough` feature): keystrokes in, screenshots out
 ```
 
 - `file.rs`, `language.rs`, `git.rs` and `diff.rs` have no GPUI dependency and are unit-tested.
@@ -194,6 +195,8 @@ codey/
 ## Cargo.toml
 
 `gpui-kit` is pinned exactly (`=0.12.0`) and `Cargo.lock` is committed, because GPUI makes breaking changes often. Features: `tree-sitter` plus one `tree-sitter-<lang>` per language in the table (`markdown` also needs `tree-sitter-markdown-inline`; JSON is built into `tree-sitter`). The release profile uses thin LTO.
+
+The optional `walkthrough` feature adds the `--script` and `--script-out` flags for UI testing (see Testing). It enables GPUI's `test-support` feature and is not part of a release build.
 
 ## Performance targets
 
@@ -211,6 +214,19 @@ codey/
 - Diff alignment: insertions, deletions, replacements, new/deleted files, trailing-newline differences; unchanged lines land on the same row on both sides; each hunk row is the first row of a change.
 - Git: name-status parsing (including renames); a temporary repository with modified, deleted, untracked and binary files, including stepping forward and back past a binary file; a repository with no commits. These tests are skipped if git isn't installed.
 - CLI: `--diff` with and without a path; `--diff --line` → exit 2.
+
+**Walkthrough (`cargo test --features walkthrough`):**
+
+A build with the `walkthrough` feature accepts `--script <file>` and `--script-out <dir>` (default `walkthrough-out`). It runs the script against the window, writes `<dir>/<name>.png` for each `shot` and one line per command to `<dir>/result.txt`, then exits: 0 if every command succeeded, 1 if any failed. A script that doesn't parse is reported before the window opens, exit 2.
+
+| Command | Effect |
+|---|---|
+| `wait <seconds>` | Pause. |
+| `key <keystroke>` | Dispatch a keystroke in GPUI syntax, e.g. `cmd-f`, `pagedown`. |
+| `shot <name>` | Draw the window and save it as `<name>.png`. |
+| `quit` | End the run. A script also ends after its last line. |
+
+The window stays hidden unless `CODEY_WALKTHROUGH_SHOW` is set. `tests/walkthrough.rs` runs `tests/walkthrough/smoke.txt` against a fixture and checks that every command succeeds, that each screenshot is highlighted (many distinct colours), and that page down and find each change the picture. Screenshots vary slightly between runs, so they are not compared to stored images.
 
 **Manual acceptance:**
 1. `codey src/main.rs` opens a highlighted Rust file with line numbers and comes to the front.

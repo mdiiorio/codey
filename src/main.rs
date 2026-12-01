@@ -3,6 +3,8 @@ mod file;
 mod git;
 mod language;
 mod viewer;
+#[cfg(feature = "walkthrough")]
+mod walkthrough;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -33,6 +35,16 @@ struct Args {
     /// Scroll to line N (1-based). Also accepted as `+N`.
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     line: Option<u32>,
+
+    /// Run a walkthrough script against the window, then exit.
+    #[cfg(feature = "walkthrough")]
+    #[arg(long, value_name = "SCRIPT")]
+    script: Option<PathBuf>,
+
+    /// Where the walkthrough writes screenshots and result.txt.
+    #[cfg(feature = "walkthrough")]
+    #[arg(long, value_name = "DIR", default_value = "walkthrough-out")]
+    script_out: PathBuf,
 }
 
 /// A validated `--lang` value; `LangArg(None)` is `plain`.
@@ -53,8 +65,13 @@ enum Target {
 
 fn main() -> ExitCode {
     let args = Args::parse_from(rewrite_plus_line(std::env::args_os()));
+    // Loaded first so a bad script is reported before any other work.
+    let script = match load_script(&args) {
+        Ok(script) => script,
+        Err(code) => return code,
+    };
     if args.diff {
-        return run_diff(&args);
+        return run_diff(&args, script);
     }
     let file = args.file.as_deref().expect("clap requires FILE without --diff");
 
@@ -93,12 +110,27 @@ fn main() -> ExitCode {
         text: loaded.text,
     };
 
-    viewer::run(config);
+    viewer::run(config, script);
     ExitCode::SUCCESS
 }
 
+/// Read the `--script` file, if one was given.
+#[cfg(feature = "walkthrough")]
+fn load_script(args: &Args) -> Result<viewer::Script, ExitCode> {
+    let Some(path) = &args.script else { return Ok(None) };
+    walkthrough::Script::load(path, args.script_out.clone()).map(Some).map_err(|err| {
+        eprintln!("codey: {}: {err}", path.display());
+        ExitCode::from(2)
+    })
+}
+
+#[cfg(not(feature = "walkthrough"))]
+fn load_script(_: &Args) -> Result<viewer::Script, ExitCode> {
+    Ok(None)
+}
+
 /// `codey --diff [PATH]`: everything that can fail happens here, before GPUI starts.
-fn run_diff(args: &Args) -> ExitCode {
+fn run_diff(args: &Args, script: viewer::Script) -> ExitCode {
     let fail = |err: git::GitError| {
         eprintln!("codey: {err}");
         ExitCode::from(err.exit_code() as u8)
@@ -137,7 +169,7 @@ fn run_diff(args: &Args) -> ExitCode {
             Err(e) => Err(e.to_string()),
         }
     };
-    viewer::run_diff(viewer::DiffConfig { first, index, load: Box::new(load) });
+    viewer::run_diff(viewer::DiffConfig { first, index, load: Box::new(load) }, script);
     ExitCode::SUCCESS
 }
 

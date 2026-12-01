@@ -6,6 +6,7 @@ codey is a read-only native source viewer built on GPUI. `SPEC.md` is the source
 
 - Rust comes from rustup (`~/.cargo/bin`). A non-login shell may not have it on PATH: run `. "$HOME/.cargo/env"` first.
 - `cargo test`: unit tests for `file.rs`, `language.rs` and the CLI parsing in `main.rs`.
+- `cargo test --features walkthrough`: also runs `tests/walkthrough.rs`, which drives the real binary and takes screenshots (macOS, needs a logged-in desktop session; about 5 seconds).
 - `cargo build --release`. The first build compiles all of GPUI and takes several minutes. Run it in the background.
 
 ## Rules
@@ -32,4 +33,19 @@ codey is a read-only native source viewer built on GPUI. `SPEC.md` is the source
 
 ## Verifying the UI
 
-An agent's terminal usually can't screenshot or script the window (no Screen Recording or Automation permission). After UI changes, check what you can from the terminal (exit codes, stderr, that the process stays up). Then ask the user to run the manual acceptance list in SPEC.md, and don't claim the UI works until they confirm.
+An agent's terminal usually can't screenshot or script the window (no Screen Recording or Automation permission). Use the walkthrough runner instead: a build with `--features walkthrough` takes `--script <file>`, feeds keystrokes to the window and saves screenshots that GPUI renders itself, so no permission is needed.
+
+```bash
+cargo build --features walkthrough
+./target/debug/codey src/main.rs:40 --script tests/walkthrough/smoke.txt --script-out /tmp/shots
+```
+
+- Commands, one per line: `wait <seconds>`, `key <keystroke>` (GPUI syntax: `cmd-f`, `pagedown`, `shift-down`), `shot <name>`, `quit`. `#` starts a comment.
+- Output: `<out>/<name>.png` and `<out>/result.txt` with one `ok` or `failed:` line per command. Exit 0 if all succeeded, 1 if any failed, 2 if the script doesn't parse.
+- Read the PNGs to check the result. The window stays hidden and renders at 1x; set `CODEY_WALKTHROUGH_SHOW=1` to show it.
+- Highlighting finishes in the background and there is no signal for it, so start a script with a `wait`.
+- Screenshots are not pixel-identical between runs. Don't compare them byte for byte.
+- There is no mouse, scroll wheel or text input yet. Add a command in `src/walkthrough.rs` if you need one.
+- `walkthrough` turns on GPUI's `test-support` feature. Never enable it for a release build.
+
+The runner can't show the title bar, the app coming to the front, or how scrolling feels. After UI changes, check what you can with a script, then ask the user to run the remaining items in SPEC.md's manual acceptance list, and don't claim those work until they confirm.

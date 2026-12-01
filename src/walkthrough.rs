@@ -1,0 +1,206 @@
+//! Dev-only script runner: feeds keystrokes to the window and saves
+//! screenshots, so the UI can be checked from a shell. Compiled only with
+//! `--features walkthrough`.
+//!
+//! One command per line; `#` comments and blank lines are ignored:
+//!
+//! ```text
+//! wait <seconds>
+//! key <keystroke>     # GPUI syntax, e.g. `cmd-f`, `pagedown`, `shift-down`
+//! shot <name>         # writes <out>/<name>.png
+//! quit
+//! ```
+//!
+//! The process exits when the script ends: 0 if every command succeeded, 1 otherwise.
+//! `<out>/result.txt` gets one line per command. The window stays hidden unless
+//! `CODEY_WALKTHROUGH_SHOW` is set.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+// Not a glob: with test-support on, GPUI exports a `test` macro that would shadow `#[test]`.
+use gpui_kit::{AnyWindowHandle, App, AppContext as _, AsyncApp, Keystroke};
+
+/// Most frames `shot` draws while waiting for the window to settle.
+const MAX_FRAMES: usize = 40;
+
+#[derive(Debug, Clone, PartialEq)]
+enum Command {
+    Wait(Duration),
+    Key(Keystroke),
+    Shot(String),
+    Quit,
+}
+
+pub struct Script {
+    /// Each command with its source line, for the result file.
+    commands: Vec<(String, Command)>,
+    out_dir: PathBuf,
+}
+
+impl Script {
+    /// Read and parse `path`. Any bad line is an error, so a typo is reported
+    /// before the window opens.
+    pub fn load(path: &Path, out_dir: PathBuf) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let commands = parse(&text)?;
+        std::fs::create_dir_all(&out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
+        Ok(Self { commands, out_dir })
+    }
+}
+
+fn parse(text: &str) -> Result<Vec<(String, Command)>, String> {
+    let mut commands = Vec::new();
+    for (index, raw) in text.lines().enumerate() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let command = parse_line(line).map_err(|e| format!("line {}: {e}", index + 1))?;
+        commands.push((line.to_string(), command));
+    }
+    Ok(commands)
+}
+
+fn parse_line(line: &str) -> Result<Command, String> {
+    let (verb, arg) = match line.split_once(char::is_whitespace) {
+        Some((verb, arg)) => (verb, arg.trim()),
+        None => (line, ""),
+    };
+    match verb.to_ascii_lowercase().as_str() {
+        "wait" => {
+            let seconds: f64 = arg.parse().map_err(|_| format!("wait needs seconds, got '{arg}'"))?;
+            if !seconds.is_finite() || seconds < 0.0 {
+                return Err(format!("wait needs a non-negative number, got '{arg}'"));
+            }
+            Ok(Command::Wait(Duration::from_secs_f64(seconds)))
+        }
+        "key" => {
+            // `Keystroke::parse` wants a 'static str; a script is read once per process.
+            let source: &'static str = Box::leak(arg.to_string().into_boxed_str());
+            Keystroke::parse(source).map(Command::Key).map_err(|e| e.to_string())
+        }
+        "shot" => {
+            let plain = !arg.is_empty() && arg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            if !plain {
+                return Err(format!("shot needs a name of letters, digits, '_' or '-', got '{arg}'"));
+            }
+            Ok(Command::Shot(arg.to_string()))
+        }
+        "quit" if arg.is_empty() => Ok(Command::Quit),
+        _ => Err(format!("unknown command '{line}'")),
+    }
+}
+
+/// Run `script` against `window`, then exit the process.
+pub fn start(script: Script, window: AnyWindowHandle, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let started = Instant::now();
+        let result_path = script.out_dir.join("result.txt");
+        let mut results = String::new();
+        let mut failed = false;
+
+        for (line, command) in &script.commands {
+            let outcome = run(command, &script.out_dir, window, cx).await;
+            let elapsed = started.elapsed().as_secs_f32();
+            match &outcome {
+                Ok(detail) if detail.is_empty() => writeln!(results, "[{elapsed:.1}] {line} -> ok"),
+                Ok(detail) => writeln!(results, "[{elapsed:.1}] {line} -> ok {detail}"),
+                Err(reason) => writeln!(results, "[{elapsed:.1}] {line} -> failed: {reason}"),
+            }
+            .ok();
+            failed |= outcome.is_err();
+            // Rewritten after every command so a crash still leaves the lines up to it.
+            if let Err(err) = std::fs::write(&result_path, &results) {
+                eprintln!("codey: {}: {err}", result_path.display());
+                failed = true;
+            }
+            if *command == Command::Quit {
+                break;
+            }
+        }
+        std::process::exit(if failed { 1 } else { 0 });
+    })
+    .detach();
+}
+
+async fn run(command: &Command, out_dir: &Path, window: AnyWindowHandle, cx: &mut AsyncApp) -> Result<String, String> {
+    match command {
+        Command::Wait(duration) => {
+            cx.background_executor().timer(*duration).await;
+            Ok(String::new())
+        }
+        Command::Key(keystroke) => {
+            let keystroke = keystroke.clone();
+            let handled = cx
+                .update_window(window, |_, window, cx| window.dispatch_keystroke(keystroke, cx))
+                .map_err(|e| e.to_string())?;
+            Ok(if handled { String::new() } else { "(not handled)".to_string() })
+        }
+        Command::Shot(name) => {
+            draw_frames(window, cx).await?;
+            let image = cx
+                .update_window(window, |_, window, _| window.render_to_image())
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            let path = out_dir.join(format!("{name}.png"));
+            image.save(&path).map_err(|e| e.to_string())?;
+            Ok(path.display().to_string())
+        }
+        Command::Quit => Ok(String::new()),
+    }
+}
+
+/// Draw frames until the window settles, so a screenshot shows the effect of
+/// the commands before it. The runner drives the frames itself because macOS
+/// stops delivering them to a window that is hidden or covered, which is the
+/// usual case when an agent launches the app.
+async fn draw_frames(window: AnyWindowHandle, cx: &mut AsyncApp) -> Result<(), String> {
+    for frame in 0..MAX_FRAMES {
+        // One update per frame, so effects queued by a frame run before the next.
+        let callbacks = cx
+            .update_window(window, |_, window, cx| {
+                let callbacks = window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+                callbacks
+            })
+            .map_err(|e| e.to_string())?;
+        // Layout from one frame can change the next (the editor learns its line
+        // height on the first), so always draw at least twice.
+        if callbacks == 0 && frame >= 1 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_each_command() {
+        let script = "# comment\n\nwait 0.5\nKEY cmd-f  # trailing\nshot find_open\nquit\n";
+        let commands: Vec<Command> = parse(script).unwrap().into_iter().map(|(_, c)| c).collect();
+        assert_eq!(
+            commands,
+            vec![
+                Command::Wait(Duration::from_millis(500)),
+                Command::Key(Keystroke::parse("cmd-f").unwrap()),
+                Command::Shot("find_open".into()),
+                Command::Quit,
+            ]
+        );
+    }
+
+    #[test]
+    fn bad_lines_name_their_line_number() {
+        assert!(parse("wait 1\nfrobnicate\n").unwrap_err().starts_with("line 2:"));
+        assert!(parse("wait soon").is_err());
+        assert!(parse("wait -1").is_err());
+        assert!(parse("shot ../escape").is_err());
+        assert!(parse("shot").is_err());
+        assert!(parse("quit now").is_err());
+    }
+}
