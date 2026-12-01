@@ -135,7 +135,8 @@ Above **10 MB or 500K lines**, show the file as plain text even if a language wa
 - **Initial size:** 1000×720 logical px, centered. Minimum 400×300.
 - **Content:** one full-window read-only code editor:
   - Line numbers in a gutter
-  - Monospace font (platform default: SF Mono / Cascadia Mono / DejaVu Sans Mono), 13 px
+  - Monospace font, 13 px: JetBrains Mono NL (JetBrains Mono without ligatures) if installed, otherwise the theme's monospace font (Menlo on macOS). Checked once at launch by resolving that one family (a few ms; listing all fonts takes about 50 ms). Only the code editors use it; the find box, headers and status bar keep the UI font.
+  - Block cursor: the character under the cursor is drawn inverted (caret colour behind it, background colour as its ink). The editor only draws a thin caret, which sits at the block's left edge in the same colour. At the end of a line, and on an empty line, there is no character to invert, so only the thin caret shows. The block shows only while that editor has focus (in diff mode, only on the focused side). It doesn't blink.
   - No soft wrap; horizontal scrolling for long lines
   - Tab width 4
   - The current-line highlight may stay off, since there's no cursor-driven workflow
@@ -255,9 +256,10 @@ The window stays hidden unless `CODEY_WALKTHROUGH_SHOW` is set. `tests/walkthrou
 15. Scrolling either side (trackpad, wheel, scrollbar, PgUp/PgDn) moves the other in step, vertically and horizontally. This includes scrolling the left side right after launch, with the pointer already over it and not moved.
 16. An untracked file shows an empty left side; a deleted file an empty right side.
 17. F7 steps down through a file's changes and then on into the next file at its first change; Shift+F7 steps back up and into the previous file at its last change. Both sides stay level, and F7 at the last change of the last file does nothing.
-18. h/j/k/l move the cursor; w/W jump by word; / opens find; ⌃E/⌃Y scroll one line, the cursor staying put until it reaches the top or bottom edge, then riding along; ⌃D/⌃U scroll half a page with the cursor. In the find box (⌘F), typing h/j/k/l enters the letters. In diff mode both sides stay level.
-19. With several changed files, Alt+F7 shows the next one (title, headers, status "file N of M", highlighting and bands all change, scrolled to its first change) and Shift+Alt+F7 goes back; binary files are passed over; Alt+F7 at the last file does nothing.
-20. `codey --diff` outside a repo prints "not a git repository" and exits 1; in a clean repo it prints "no changes" and exits 1.
+18. With JetBrains Mono NL installed, code is shown in it (otherwise in the theme's monospace font); the cursor is a block over the character under it.
+19. h/j/k/l move the cursor; w/W jump by word; / opens find; ⌃E/⌃Y scroll one line, the cursor staying put until it reaches the top or bottom edge, then riding along; ⌃D/⌃U scroll half a page with the cursor. In the find box (⌘F), typing h/j/k/l enters the letters. In diff mode both sides stay level.
+20. With several changed files, Alt+F7 shows the next one (title, headers, status "file N of M", highlighting and bands all change, scrolled to its first change) and Shift+Alt+F7 goes back; binary files are passed over; Alt+F7 at the last file does nothing.
+21. `codey --diff` outside a repo prints "not a git repository" and exits 1; in a clean repo it prints "no changes" and exits 1.
 
 ## Platforms
 

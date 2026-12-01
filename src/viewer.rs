@@ -8,7 +8,8 @@ use gpui_kit::component::{
     ActiveTheme, Theme,
     input::{
         Editor, EditorState, LineDecoration, LineDecorationCollection, LineDecorationProvider, MoveDown, MoveLeft,
-        MoveRight, MoveUp, Position, RopeExt as _, Search, Spacer, SpacerProvider, TabSize,
+        MoveRight, MoveUp, Position, RopeExt as _, Search, Spacer, SpacerProvider, TabSize, TextDecoration,
+        TextDecorationCollection,
     },
     status_bar::StatusBar,
     h_flex, v_flex,
@@ -83,6 +84,7 @@ fn launch<V: Render + 'static>(
 ) {
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
+        pick_code_font(cx);
         bind_keys(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         // Closing the only window ends the process (macOS keeps apps alive otherwise).
@@ -271,22 +273,108 @@ fn word_forward(editor: &Entity<EditorState>, big: bool, window: &mut Window, cx
     });
 }
 
+/// Preferred code font, used when installed: JetBrains Mono without ligatures.
+const PREFERRED_FONT: &str = "JetBrains Mono NL";
+
+/// The font family the code editors use.
+struct CodeFont(SharedString);
+
+impl Global for CodeFont {}
+
+/// Use `PREFERRED_FONT` if the system has it, else the theme's monospace font.
+/// Resolving one family is much cheaper than listing every installed font
+/// (about 50 ms), and the editor would resolve it anyway to draw.
+fn pick_code_font(cx: &mut App) {
+    let preferred = font(PREFERRED_FONT);
+    let text = cx.text_system();
+    // A font that fails to load resolves to a fallback, whose id maps back to
+    // a different font.
+    let installed = text.get_font_for_id(text.resolve_font(&preferred)).as_ref() == Some(&preferred);
+    let family = if installed { PREFERRED_FONT.into() } else { cx.theme().mono_font_family.clone() };
+    cx.set_global(CodeFont(family));
+}
+
+/// A block cursor. The editor only draws a thin caret, so the character under
+/// it is drawn inverted (caret colour behind, background colour as ink). The
+/// thin caret is the same colour and sits at the block's left edge, so it
+/// disappears into it. At the end of a line there is no character to invert
+/// and the thin caret shows alone. Shown only while the editor has focus,
+/// like the caret.
+struct BlockCursor {
+    editor: Entity<EditorState>,
+    decorations: TextDecorationCollection,
+    shown: Option<Range<usize>>,
+}
+
+impl BlockCursor {
+    fn new(editor: &Entity<EditorState>, cx: &mut App) -> Self {
+        let decorations = editor.update(cx, |state, cx| state.create_decorations_collection(Vec::new(), cx));
+        Self { editor: editor.clone(), decorations, shown: None }
+    }
+
+    /// Follow the cursor and focus. Cheap when nothing changed, so it can run
+    /// on every notification from the editor.
+    fn refresh(&mut self, window: &Window, cx: &mut App) {
+        let want = if self.editor.focus_handle(cx).is_focused(window) {
+            let state = self.editor.read(cx);
+            let at = state.cursor();
+            state.text().chars_at(at).next().filter(|&c| c != '\n').map(|c| at..at + c.len_utf8())
+        } else {
+            None
+        };
+        if want == self.shown {
+            return;
+        }
+        self.shown = want.clone();
+        match want {
+            Some(range) => {
+                let theme = cx.theme();
+                let style = HighlightStyle {
+                    color: Some(theme.background),
+                    background_color: Some(theme.caret),
+                    ..Default::default()
+                };
+                self.decorations.set(vec![TextDecoration::new(range, style)], cx);
+            }
+            None => self.decorations.clear(cx),
+        }
+    }
+
+    /// Keep `block` in step with its editor's cursor and focus.
+    fn subscribe<V: 'static>(
+        editor: &Entity<EditorState>,
+        window: &mut Window,
+        cx: &mut Context<V>,
+        block: impl Fn(&mut V) -> &mut BlockCursor + Copy + 'static,
+    ) -> Vec<Subscription> {
+        let focus = editor.focus_handle(cx);
+        vec![
+            cx.observe_in(editor, window, move |view, _, window, cx| block(view).refresh(window, cx)),
+            cx.on_focus(&focus, window, move |view, window, cx| block(view).refresh(window, cx)),
+            cx.on_blur(&focus, window, move |view, window, cx| block(view).refresh(window, cx)),
+        ]
+    }
+}
+
 /// The `Editor` element as codey shows it.
 fn editor_element(state: &Entity<EditorState>, cx: &App) -> Editor {
     let theme = cx.theme();
+    let font = cx.try_global::<CodeFont>().map_or_else(|| theme.mono_font_family.clone(), |f| f.0.clone());
     Editor::new(state)
         .readonly(true)
         .bordered(false)
         .p_0()
         .flex_1()
         .h(relative(1.))
-        .font_family(theme.mono_font_family.clone())
+        .font_family(font)
         .text_size(theme.mono_font_size)
 }
 
 pub struct CodeyView {
     editor: Entity<EditorState>,
+    block: BlockCursor,
     status: SharedString,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl CodeyView {
@@ -314,7 +402,9 @@ impl CodeyView {
             Self::scroll_to_line(editor.clone(), line.min(last), window, cx, 0);
         }
 
-        Self { editor, status: status.into() }
+        let block = BlockCursor::new(&editor, cx);
+        let subscriptions = BlockCursor::subscribe(&editor, window, cx, |this: &mut Self| &mut this.block);
+        Self { editor, block, status: status.into(), _subscriptions: subscriptions }
     }
 
     /// Put the cursor on `line` (1-based) and scroll it near the top.
@@ -448,6 +538,7 @@ pub struct DiffView {
     editors: [Entity<EditorState>; 2],
     /// Changed-line bands of each side; their providers change with the file.
     decorations: [LineDecorationCollection; 2],
+    blocks: [BlockCursor; 2],
     labels: [SharedString; 2],
     status: SharedString,
     /// The side whose scrolling the other follows.
@@ -475,7 +566,10 @@ impl DiffView {
             editor.update(cx, |state, cx| state.create_line_decorations_collection(empty, cx))
         });
 
+        let blocks = [BlockCursor::new(&old, cx), BlockCursor::new(&new, cx)];
         let mut subscriptions = Vec::new();
+        subscriptions.extend(BlockCursor::subscribe(&old, window, cx, |this: &mut Self| &mut this.blocks[0]));
+        subscriptions.extend(BlockCursor::subscribe(&new, window, cx, |this: &mut Self| &mut this.blocks[1]));
         for i in 0..2 {
             let editor = [&old, &new][i];
             subscriptions.push(cx.observe_in(editor, window, move |this, _, window, cx| {
@@ -490,6 +584,7 @@ impl DiffView {
         let mut view = Self {
             editors: [old, new],
             decorations,
+            blocks,
             labels: Default::default(),
             status: SharedString::default(),
             leader: 1,
