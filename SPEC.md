@@ -155,12 +155,14 @@ Above **10 MB or 500K lines**, show the file as plain text even if a language wa
 | Next / previous changed file (diff mode) | ⌥F7 / ⇧⌥F7 | Alt+F7 / Shift+Alt+F7 |
 | Scroll | trackpad / wheel / PgUp / PgDn / Home / End | same |
 | vi: cursor left / down / up / right | h / j / k / l | same |
-| vi: scroll one line down / up (cursor stays) | ⌃E / ⌃Y | Ctrl+E / Ctrl+Y |
+| vi: next word / next blank-separated word | w / W | same |
+| vi: find (same as ⌘F) | / | same |
+| vi: scroll one line down / up (cursor stays on screen) | ⌃E / ⌃Y | Ctrl+E / Ctrl+Y |
 | vi: half page down / up (cursor moves with it) | ⌃D / ⌃U | Ctrl+D / Ctrl+U |
 
 Typing, paste, cut, and undo do nothing.
 
-**vi keys.** h/j/k/l move the cursor like the arrow keys, and the view follows the cursor. ⌃E/⌃Y scroll by one line and leave the cursor where it is, even if that is off screen (unlike vi, which drags the cursor along). ⌃D/⌃U scroll by half the visible height and move the cursor down/up by the same number of lines, keeping its column where the line is long enough. The keys are bound only in the code editor's key context (`Input && mode == editor`), so typing in the find box is unaffected; they take precedence over the editor's own ⌃E (end of line) and ⌃Y (redo). There are no counts (`5j`), modes or other vi commands. In diff mode they act on the focused side, and the other side follows through the scroll sync; ⌃D/⌃U move the cursor by lines while padding rows count toward the scroll, so the cursor can drift slightly relative to the view.
+**vi keys.** h/j/k/l move the cursor like the arrow keys, and the view follows the cursor. w moves to the start of the next word: a run of letters, digits and `_`, or a run of other non-blank characters (so `()` is one word). W moves to the start of the next run of non-blank characters. Both cross lines, stop at empty lines, and with no next word go to the last character. / opens the editor's find, like ⌘F. ⌃E/⌃Y scroll by one line and leave the cursor where it is, unless it would go off screen; then, as in vi, it moves (keeping its column) to the first or last visible line. A line cut off at the edge counts as visible, and the editor scrolls it fully into view. ⌃D/⌃U scroll by half the visible height and move the cursor down/up by the same number of lines, keeping its column where the line is long enough. The keys are bound only in the code editor's key context (`Input && mode == editor`), so typing in the find box is unaffected; they take precedence over the editor's own ⌃E (end of line) and ⌃Y (redo). There are no counts (`5j`), modes or other vi commands (no b, e, n). In diff mode they act on the focused side, and the other side follows through the scroll sync; ⌃D/⌃U move the cursor by lines while padding rows count toward the scroll, so the cursor can drift slightly relative to the view.
 
 ## Diff mode
 
@@ -190,11 +192,12 @@ codey/
     ├── language.rs   # detect(path, first_line, override) -> Option<&'static str>; --lang names
     ├── git.rs        # changed files and both sides of one file, via the git CLI
     ├── diff.rs       # line diff → changed ranges and padding per side
+    ├── vi.rs         # vi motions (w, W) over chars
     ├── viewer.rs     # CodeyView (one editor) and DiffView (two linked editors); implement Render
     └── walkthrough.rs  # dev-only script runner (`walkthrough` feature): keystrokes in, screenshots out
 ```
 
-- `file.rs`, `language.rs`, `git.rs` and `diff.rs` have no GPUI dependency and are unit-tested.
+- `file.rs`, `language.rs`, `git.rs`, `diff.rs` and `vi.rs` have no GPUI dependency and are unit-tested.
 - `main.rs` does everything that can fail *before* calling into GPUI, so errors always reach the terminal.
 
 ## Cargo.toml
@@ -218,6 +221,7 @@ The optional `walkthrough` feature adds the `--script` and `--script-out` flags 
 - Large-file cutoff by size and by line count.
 - Diff alignment: insertions, deletions, replacements, new/deleted files, trailing-newline differences; unchanged lines land on the same row on both sides; each hunk row is the first row of a change.
 - Git: name-status parsing (including renames); a temporary repository with modified, deleted, untracked and binary files, including stepping forward and back past a binary file; a repository with no commits. These tests are skipped if git isn't installed.
+- vi motions: `w` and `W` over words, punctuation, empty and blank lines, Unicode, and the end of the text.
 - CLI: `--diff` with and without a path; `--diff --line` → exit 2.
 
 **Walkthrough (`cargo test --features walkthrough`):**
@@ -251,7 +255,7 @@ The window stays hidden unless `CODEY_WALKTHROUGH_SHOW` is set. `tests/walkthrou
 15. Scrolling either side (trackpad, wheel, scrollbar, PgUp/PgDn) moves the other in step, vertically and horizontally. This includes scrolling the left side right after launch, with the pointer already over it and not moved.
 16. An untracked file shows an empty left side; a deleted file an empty right side.
 17. F7 steps down through a file's changes and then on into the next file at its first change; Shift+F7 steps back up and into the previous file at its last change. Both sides stay level, and F7 at the last change of the last file does nothing.
-18. h/j/k/l move the cursor; ⌃E/⌃Y scroll one line without moving it; ⌃D/⌃U scroll half a page with the cursor. In the find box (⌘F), typing h/j/k/l enters the letters. In diff mode both sides stay level.
+18. h/j/k/l move the cursor; w/W jump by word; / opens find; ⌃E/⌃Y scroll one line, the cursor staying put until it reaches the top or bottom edge, then riding along; ⌃D/⌃U scroll half a page with the cursor. In the find box (⌘F), typing h/j/k/l enters the letters. In diff mode both sides stay level.
 19. With several changed files, Alt+F7 shows the next one (title, headers, status "file N of M", highlighting and bands all change, scrolled to its first change) and Shift+Alt+F7 goes back; binary files are passed over; Alt+F7 at the last file does nothing.
 20. `codey --diff` outside a repo prints "not a git repository" and exits 1; in a clean repo it prints "no changes" and exits 1.
 

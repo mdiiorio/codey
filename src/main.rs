@@ -2,6 +2,7 @@ mod diff;
 mod file;
 mod git;
 mod language;
+mod vi;
 mod viewer;
 #[cfg(feature = "walkthrough")]
 mod walkthrough;

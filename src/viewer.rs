@@ -8,7 +8,7 @@ use gpui_kit::component::{
     ActiveTheme, Theme,
     input::{
         Editor, EditorState, LineDecoration, LineDecorationCollection, LineDecorationProvider, MoveDown, MoveLeft,
-        MoveRight, MoveUp, Position, RopeExt as _, Spacer, SpacerProvider, TabSize,
+        MoveRight, MoveUp, Position, RopeExt as _, Search, Spacer, SpacerProvider, TabSize,
     },
     status_bar::StatusBar,
     h_flex, v_flex,
@@ -16,7 +16,7 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _;
 
-use crate::diff;
+use crate::{diff, vi};
 
 actions!(
     codey,
@@ -31,6 +31,8 @@ actions!(
         ScrollLineUp,
         HalfPageDown,
         HalfPageUp,
+        WordForward,
+        BigWordForward,
     ]
 );
 
@@ -144,6 +146,10 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-y", ScrollLineUp, Some(EDITOR_CONTEXT)),
         KeyBinding::new("ctrl-d", HalfPageDown, Some(EDITOR_CONTEXT)),
         KeyBinding::new("ctrl-u", HalfPageUp, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("w", WordForward, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("shift-w", BigWordForward, Some(EDITOR_CONTEXT)),
+        // The editor's own find, as ⌘F.
+        KeyBinding::new("/", Search, Some(EDITOR_CONTEXT)),
     ]);
     cx.bind_keys([
         KeyBinding::new("f7", NextChange, None),
@@ -188,7 +194,8 @@ fn new_editor<V>(
 /// A vi scroll command.
 #[derive(Clone, Copy)]
 enum ViScroll {
-    /// ctrl-e / ctrl-y: the view moves by one line; the cursor stays.
+    /// ctrl-e / ctrl-y: the view moves by one line; the cursor stays, unless
+    /// that would leave it off screen, when it moves to the top or bottom line.
     Line { down: bool },
     /// ctrl-d / ctrl-u: the view and the cursor move by half a page.
     HalfPage { down: bool },
@@ -209,13 +216,58 @@ fn vi_scroll(editor: &Entity<EditorState>, cmd: ViScroll, window: &mut Window, c
         let delta = f64::from(lines) * line_height;
         // Scroll offsets are negative going down.
         state.scroll_by_y_f64(if down { -delta } else { delta }, cx);
-        if move_cursor {
+        if !move_cursor {
+            pin_cursor_on_screen(state, line_height, window, cx);
+        } else {
             let pos = state.cursor_position();
             let last = state.text().lines_len().saturating_sub(1) as u32;
             let line = if down { (pos.line + lines).min(last) } else { pos.line.saturating_sub(lines) };
             // The column is clamped to the line's length.
             state.set_cursor_position(Position::new(line, pos.character), window, cx);
         }
+    });
+}
+
+/// After a scroll, move the cursor (keeping its column) onto the first or last
+/// visible line if it has gone off the top or bottom of the view. A line cut
+/// off at the edge counts as visible; the editor then scrolls it fully into
+/// view, which lines the rows up with that edge for the next press.
+fn pin_cursor_on_screen(state: &mut EditorState, line_height: f64, window: &mut Window, cx: &mut Context<EditorState>) {
+    let viewport = f64::from(f32::from(state.input_bounds().size.height));
+    let top = -state.scroll_y_f64();
+    let pos = state.cursor_position();
+    let last_line = state.text().lines_len().saturating_sub(1);
+    let map = state.display_map();
+    // Display rows count padding rows (diff mode); lines don't.
+    let last_row = map.buffer_line_to_display_row(last_line);
+    // Tolerate float noise when rows line up exactly with an edge.
+    const EPS: f64 = 1e-3;
+    let top_row = ((top / line_height + EPS).floor().max(0.0) as usize).min(last_row);
+    let bottom_row = (((top + viewport) / line_height - EPS).ceil().max(1.0) as usize - 1).max(top_row);
+    let row = map.buffer_line_to_display_row(pos.line as usize);
+    let line = if row < top_row {
+        // The first line starting at or below the top row.
+        let l = map.display_row_to_buffer_line(top_row);
+        if map.buffer_line_to_display_row(l) < top_row { l + 1 } else { l }
+    } else if row > bottom_row {
+        // The last line starting at or above the bottom row.
+        let l = map.display_row_to_buffer_line(bottom_row);
+        if map.buffer_line_to_display_row(l) > bottom_row { l.saturating_sub(1) } else { l }
+    } else {
+        return;
+    };
+    state.set_cursor_position(Position::new(line.min(last_line) as u32, pos.character), window, cx);
+}
+
+/// vi `w` / `W`: move the cursor to the start of the next word.
+fn word_forward(editor: &Entity<EditorState>, big: bool, window: &mut Window, cx: &mut App) {
+    editor.update(cx, |state, cx| {
+        let text = state.text();
+        let at = state.cursor();
+        let steps = vi::next_word_start(text.chars_at(at), big);
+        let to = at + text.chars_at(at).take(steps).map(char::len_utf8).sum::<usize>();
+        let pos = text.offset_to_position(to);
+        state.set_cursor_position(pos, window, cx);
     });
 }
 
@@ -299,6 +351,10 @@ impl CodeyView {
     fn vi(&mut self, cmd: ViScroll, window: &mut Window, cx: &mut Context<Self>) {
         vi_scroll(&self.editor, cmd, window, cx);
     }
+
+    fn word(&mut self, big: bool, window: &mut Window, cx: &mut Context<Self>) {
+        word_forward(&self.editor, big, window, cx);
+    }
 }
 
 impl Render for CodeyView {
@@ -310,6 +366,8 @@ impl Render for CodeyView {
             .on_action(cx.listener(|this, _: &ScrollLineUp, w, cx| this.vi(ViScroll::Line { down: false }, w, cx)))
             .on_action(cx.listener(|this, _: &HalfPageDown, w, cx| this.vi(ViScroll::HalfPage { down: true }, w, cx)))
             .on_action(cx.listener(|this, _: &HalfPageUp, w, cx| this.vi(ViScroll::HalfPage { down: false }, w, cx)))
+            .on_action(cx.listener(|this, _: &WordForward, w, cx| this.word(false, w, cx)))
+            .on_action(cx.listener(|this, _: &BigWordForward, w, cx| this.word(true, w, cx)))
             .child(editor_element(&self.editor, cx))
             .child(StatusBar::new().left(div().text_xs().child(self.status.clone())))
     }
@@ -625,6 +683,13 @@ impl DiffView {
         }
     }
 
+    fn word(&mut self, big: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = self.editors.iter().position(|e| e.focus_handle(cx).is_focused(window));
+        if let Some(i) = focused {
+            word_forward(&self.editors[i].clone(), big, window, cx);
+        }
+    }
+
     fn close_window(&mut self, _: &CloseWindow, window: &mut Window, _: &mut Context<Self>) {
         window.remove_window();
     }
@@ -694,6 +759,8 @@ impl Render for DiffView {
             .on_action(cx.listener(|this, _: &ScrollLineUp, w, cx| this.vi(ViScroll::Line { down: false }, w, cx)))
             .on_action(cx.listener(|this, _: &HalfPageDown, w, cx| this.vi(ViScroll::HalfPage { down: true }, w, cx)))
             .on_action(cx.listener(|this, _: &HalfPageUp, w, cx| this.vi(ViScroll::HalfPage { down: false }, w, cx)))
+            .on_action(cx.listener(|this, _: &WordForward, w, cx| this.word(false, w, cx)))
+            .on_action(cx.listener(|this, _: &BigWordForward, w, cx| this.word(true, w, cx)))
             .child(h_flex().flex_1().min_h_0().w_full().child(self.pane(0, cx)).child(self.pane(1, cx)))
             .child(StatusBar::new().left(div().text_xs().child(self.status.clone())))
     }
