@@ -1,4 +1,6 @@
+mod diff;
 mod file;
+mod git;
 mod language;
 mod viewer;
 
@@ -15,8 +17,14 @@ use crate::file::LoadedFile;
 #[command(name = "codey", version, about)]
 struct Args {
     /// File to show. Use `-` to read from stdin. `path:N` jumps to line N.
-    #[arg(value_name = "FILE")]
-    file: PathBuf,
+    /// With `--diff`, an optional path that limits which changes are shown.
+    #[arg(value_name = "FILE", required_unless_present = "diff")]
+    file: Option<PathBuf>,
+
+    /// Show the first changed file in the current git repository side by side
+    /// with its `HEAD` version.
+    #[arg(long, conflicts_with = "line")]
+    diff: bool,
 
     /// Override language detection (e.g. rust, python, plain).
     #[arg(long, value_name = "LANG", value_parser = parse_lang_arg)]
@@ -45,8 +53,12 @@ enum Target {
 
 fn main() -> ExitCode {
     let args = Args::parse_from(rewrite_plus_line(std::env::args_os()));
+    if args.diff {
+        return run_diff(&args);
+    }
+    let file = args.file.as_deref().expect("clap requires FILE without --diff");
 
-    let target = resolve_target(&args.file, |p| p.exists());
+    let target = resolve_target(file, |p| p.exists());
     let (loaded, path_line) = match &target {
         Target::Stdin => (file::load_reader(std::io::stdin().lock()), None),
         Target::Path { path, line } => {
@@ -83,6 +95,109 @@ fn main() -> ExitCode {
 
     viewer::run(config);
     ExitCode::SUCCESS
+}
+
+/// `codey --diff [PATH]`: everything that can fail happens here, before GPUI starts.
+fn run_diff(args: &Args) -> ExitCode {
+    let fail = |err: git::GitError| {
+        eprintln!("codey: {err}");
+        ExitCode::from(err.exit_code() as u8)
+    };
+    if args.file.as_deref().is_some_and(|f| f.as_os_str() == "-") {
+        eprintln!("codey: --diff can't read from stdin");
+        return ExitCode::from(2);
+    }
+    let cwd = match std::env::current_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("codey: current directory: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let root = match git::repo_root(&cwd) {
+        Ok(r) => r,
+        Err(e) => return fail(e),
+    };
+    let changes = match git::changed_files(&root, &cwd, args.file.as_deref()) {
+        Ok(c) => c,
+        Err(e) => return fail(e),
+    };
+    let (diff, index) = match git::first_showable(&root, &changes) {
+        Ok(d) => d,
+        Err(e) => return fail(e),
+    };
+
+    let alignment = diff::align(&diff.old_text, &diff.new_text);
+    let first_line = diff.new_text.lines().next().or(diff.old_text.lines().next()).unwrap_or("");
+    let detected = language::detect(Some(&diff.abs_path), first_line, args.lang.map(|l| l.0));
+    let lines = diff::line_count(&diff.old_text).max(diff::line_count(&diff.new_text));
+    let too_large = language::too_large_to_highlight(diff.old_text.len().max(diff.new_text.len()), lines);
+
+    let config = viewer::DiffConfig {
+        title: diff_title(&diff.abs_path, too_large),
+        status: diff_status(&diff, &alignment, detected, too_large, index, changes.len()),
+        old_label: diff_old_label(&diff.change),
+        new_label: diff_new_label(&diff.change),
+        language: if too_large { None } else { detected },
+        old_text: diff.old_text,
+        new_text: diff.new_text,
+        alignment,
+    };
+    viewer::run_diff(config);
+    ExitCode::SUCCESS
+}
+
+/// `main.rs — ~/src/codey/src — diff`, plus notes.
+fn diff_title(abs_path: &Path, too_large: bool) -> String {
+    let name = abs_path.file_name().map_or_else(|| abs_path.display().to_string(), |n| n.to_string_lossy().into_owned());
+    let mut title = match abs_path.parent() {
+        Some(parent) => format!("{name} — {} — diff", tildify(parent)),
+        None => format!("{name} — diff"),
+    };
+    if too_large {
+        title.push_str(" — (highlighting off: large file)");
+    }
+    title
+}
+
+/// `src/main.rs · Rust · −4 +12 · file 1 of 3 · UTF-8`.
+fn diff_status(
+    d: &git::FileDiff,
+    a: &diff::Alignment,
+    detected: Option<&'static str>,
+    too_large: bool,
+    index: usize,
+    total: usize,
+) -> String {
+    let mut s = format!(
+        "{} · {} · \u{2212}{} +{} · file {index} of {total}",
+        d.change.path().display(),
+        language::display_name(detected),
+        a.removed,
+        a.added,
+    );
+    s.push_str(if d.lossy { " · UTF-8 (lossy)" } else { " · UTF-8" });
+    if too_large && detected.is_some() {
+        s.push_str(" · highlighting off (large file)");
+    }
+    s
+}
+
+fn diff_old_label(c: &git::Change) -> String {
+    match &c.old_path {
+        None => "HEAD (no file)".into(),
+        Some(p) if c.kind == git::ChangeKind::Renamed => format!("HEAD: {}", p.display()),
+        Some(_) => "HEAD".into(),
+    }
+}
+
+fn diff_new_label(c: &git::Change) -> String {
+    match c.kind {
+        git::ChangeKind::Deleted => "Working tree (deleted)".into(),
+        git::ChangeKind::Untracked => "Working tree (untracked)".into(),
+        git::ChangeKind::Added => "Working tree (new)".into(),
+        _ => "Working tree".into(),
+    }
 }
 
 /// Turn `+N` into `--line=N` so clap can parse it.
@@ -220,7 +335,7 @@ mod tests {
         // main() uses `args.line.or(path_line)`; check the precedence directly.
         let a = parse(&["codey", "--line", "5", "src/main.rs:40"]).unwrap();
         let exists = |p: &Path| p == Path::new("src/main.rs");
-        let Target::Path { line: path_line, .. } = resolve_target(&a.file, exists) else { panic!() };
+        let Target::Path { line: path_line, .. } = resolve_target(a.file.as_deref().unwrap(), exists) else { panic!() };
         assert_eq!(a.line.or(path_line), Some(5));
     }
 
@@ -249,6 +364,26 @@ mod tests {
         assert_eq!(window_title(&f, false), "main.rs — ~/src/codey/src — (invalid UTF-8)");
         let stdin = LoadedFile { name: "stdin".into(), path: None, text: String::new(), lossy: false };
         assert_eq!(window_title(&stdin, false), "stdin");
+    }
+
+    #[test]
+    fn diff_flag() {
+        let a = parse(&["codey", "--diff"]).unwrap();
+        assert!(a.diff && a.file.is_none());
+        let a = parse(&["codey", "--diff", "src"]).unwrap();
+        assert_eq!(a.file.as_deref(), Some(Path::new("src")));
+        assert!(parse(&["codey", "--diff", "--lang", "rust"]).is_ok());
+        assert_eq!(parse(&["codey", "--diff", "--line", "3"]).unwrap_err().exit_code(), 2);
+    }
+
+    #[test]
+    fn diff_labels() {
+        use git::{Change, ChangeKind};
+        let renamed = Change { kind: ChangeKind::Renamed, old_path: Some("a.rs".into()), new_path: Some("b.rs".into()) };
+        assert_eq!(diff_old_label(&renamed), "HEAD: a.rs");
+        let added = Change { kind: ChangeKind::Untracked, old_path: None, new_path: Some("n.rs".into()) };
+        assert_eq!(diff_old_label(&added), "HEAD (no file)");
+        assert_eq!(diff_new_label(&added), "Working tree (untracked)");
     }
 
     #[test]

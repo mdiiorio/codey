@@ -22,6 +22,8 @@ codey src/main.rs:40         # open scrolled to line 40
 codey +40 src/main.rs        # same; also --line 40
 codey --lang rust notes.txt  # override language detection (or --lang plain)
 cat foo.py | codey -         # read from stdin
+codey --diff                 # first changed file in this git repo, side by side with HEAD
+codey --diff src/            # same, limited to changes under src/
 ```
 
 `codey` blocks until the window is closed, so it works as a `git difftool`- or `$EDITOR`-style command.
@@ -37,7 +39,7 @@ cat foo.py | codey -         # read from stdin
 | Code | Meaning |
 |---|---|
 | 0 | Window opened and closed normally |
-| 1 | File error (not found, directory, unreadable) |
+| 1 | File error (not found, directory, unreadable); with `--diff`, not a git repo or no changes |
 | 2 | Usage error |
 | 3 | Unsupported content (binary or too large) |
 

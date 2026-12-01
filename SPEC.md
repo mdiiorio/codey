@@ -4,6 +4,7 @@ A minimal native desktop viewer that opens a single source file in a window with
 
 ```
 codey <file>
+codey --diff [path]
 ```
 
 ## Goals
@@ -18,7 +19,7 @@ codey <file>
 - Editing or saving
 - Multiple files, tabs, or a file tree
 - LSP, diagnostics, go-to-definition
-- Diffing (planned for a later tool)
+- Diffing beyond the first changed file (see Diff mode and Future)
 - Settings UI
 - Live reload (see Future)
 - Single-instance / multiple windows in one process (see Decisions)
@@ -40,6 +41,7 @@ codey <file>
 ```
 codey [OPTIONS] <FILE>
 codey [OPTIONS] -              # read from stdin
+codey --diff [OPTIONS] [PATH]  # first changed file in the git repo, side by side
 codey --help
 codey --version
 ```
@@ -48,8 +50,9 @@ codey --version
 |---|---|
 | `--lang <LANG>` | Override language detection. `LANG` is a name from the language table (e.g. `rust`, `python`) or `plain`. An unknown name is a usage error (exit 2) that lists the valid names. |
 | `--line <N>`, `+N` | Scroll to line `N` (1-based) and put it near the top of the view. Clamp to the last line if `N` is past the end. |
+| `--diff` | Diff mode (see below). `FILE` becomes an optional git pathspec. Can't be combined with `--line` (exit 2) or `-` (exit 2). |
 
-- `FILE` is required. Relative paths resolve against the current working directory.
+- `FILE` is required, except with `--diff`. Relative paths resolve against the current working directory.
 - `-` reads the whole of stdin, then applies the same validation as a file (size limit, binary check, decoding). The title is `stdin`.
 - **`path:N` shorthand:** if `FILE` doesn't exist as given, but ends in `:N` (N all digits) and the part before the colon does exist, treat it as `--line N` on that path. This makes `grep -n` output pasteable while keeping filenames that contain colons, and Windows drive letters, working. If both `--line` and `:N` are given, `--line` wins.
 - The process **blocks** until the window closes, then exits `0`. This supports `git difftool` and `$EDITOR`-style use.
@@ -62,9 +65,9 @@ codey --version
 | Code | Meaning |
 |---|---|
 | 0 | Window opened and closed normally |
-| 1 | File error (not found, is a directory, permission denied, unreadable) |
+| 1 | File error (not found, is a directory, permission denied, unreadable). With `--diff`: not a git repository, git not found or failed, or no changes |
 | 2 | Usage error (from clap, including an unknown `--lang`) |
-| 3 | Unsupported content (binary file, or too large) |
+| 3 | Unsupported content (binary file, or too large). With `--diff`: every changed file is binary or too large |
 
 ## File loading
 
@@ -152,6 +155,21 @@ Above **10 MB or 500K lines**, show the file as plain text even if a language wa
 
 Typing, paste, cut, and undo do nothing.
 
+## Diff mode
+
+`codey --diff [PATH]` shows one changed file in a git repository: its `HEAD` version on the left, the working tree on the right.
+
+- **Changes** are the working tree against `HEAD`, staged and unstaged together (like `git diff HEAD`), plus untracked files that aren't ignored. In a repository with no commits, the base is empty. `PATH` is a pathspec relative to the current directory that limits which changes count.
+- **Which file:** changed paths are sorted (byte order, relative to the repository root) and the first one that can be shown opens. Binary files (NUL in the first 8 KB), files over 64 MB, submodules and unreadable files are skipped silently.
+- **Kinds:** a new or untracked file shows an empty left side; a deleted file an empty right side; a rename (git's rename detection) shows the old path in the left header. A symlink shows its target path.
+- **Loading** runs in `main` before GPUI starts, using the same decoding as `file.rs` (BOM strip, lossy UTF-8, CRLF → LF). Errors print `codey: <message>` and exit with the codes above.
+- **Layout:** two read-only editors with the same settings as the normal view, each under a header (`HEAD` / `Working tree`, with a note for new, untracked, deleted and renamed files). Removed lines have a red band on the left, added lines a green band on the right. The shorter side of each hunk is padded with blank rows (no line numbers) so unchanged lines stay level.
+- **Scrolling** is linked: the side that last got a scroll or click (by the event's position, so it works before the mouse has moved), or the focused side when scrolled from the keyboard, leads; the other follows vertically and horizontally.
+- **Initial position:** both sides scroll to the first change, with 3 lines of context above it. The working-tree side has focus.
+- **Language** is detected from the shown path (then the first line's shebang); `--lang` overrides it. The large-file cutoff applies to the larger side.
+- **Title:** `main.rs — ~/src/codey/src — diff`. **Status bar:** path relative to the repo root · language · `−removed +added` · `file N of M` · encoding.
+- The diff is line based (Myers, via the `similar` crate) and gives up looking for a minimal diff after 2 s.
+
 ## Code layout
 
 ```
@@ -161,10 +179,12 @@ codey/
     ├── main.rs       # clap args, path:N parsing, read file/stdin, start app, map errors → exit codes
     ├── file.rs       # LoadedFile { name, path: Option<PathBuf>, text, lossy: bool }; validates bytes
     ├── language.rs   # detect(path, first_line, override) -> Option<&'static str>; --lang names
-    └── viewer.rs     # CodeyView: owns the editor state, initial scroll line, implements Render
+    ├── git.rs        # changed files and both sides of one file, via the git CLI
+    ├── diff.rs       # line diff → changed ranges and padding per side
+    └── viewer.rs     # CodeyView (one editor) and DiffView (two linked editors); implement Render
 ```
 
-- `file.rs` and `language.rs` have no GPUI dependency and are unit-tested.
+- `file.rs`, `language.rs`, `git.rs` and `diff.rs` have no GPUI dependency and are unit-tested.
 - `main.rs` does everything that can fail *before* calling into GPUI, so errors always reach the terminal.
 
 ## Cargo.toml
@@ -184,6 +204,9 @@ codey/
 - File validation: missing, directory, empty file (allowed), NUL detection, size limit, invalid UTF-8 → lossy flag, CRLF normalized, BOM stripped.
 - CLI parsing: `path:N` when the path exists vs. doesn't; a real filename containing a colon; `--line` overriding `:N`; `+N`; unknown `--lang` → exit 2.
 - Large-file cutoff by size and by line count.
+- Diff alignment: insertions, deletions, replacements, new/deleted files, trailing-newline differences; unchanged lines land on the same row on both sides.
+- Git: name-status parsing (including renames); a temporary repository with modified, deleted, untracked and binary files; a repository with no commits. These tests are skipped if git isn't installed.
+- CLI: `--diff` with and without a path; `--diff --line` → exit 2.
 
 **Manual acceptance:**
 1. `codey src/main.rs` opens a highlighted Rust file with line numbers and comes to the front.
@@ -199,6 +222,10 @@ codey/
 11. `codey src/main.rs:40` and `codey --line 40 src/main.rs` open scrolled to line 40.
 12. Closing the window returns to the shell with exit 0 (`echo $?`).
 13. A 20 MB file opens as plain text with the large-file note.
+14. In a repo with an edited file, `codey --diff` opens it side by side, scrolled to the first change, with red/green bands and blank padding rows that keep unchanged lines level.
+15. Scrolling either side (trackpad, wheel, scrollbar, PgUp/PgDn) moves the other in step, vertically and horizontally. This includes scrolling the left side right after launch, with the pointer already over it and not moved.
+16. An untracked file shows an empty left side; a deleted file an empty right side.
+17. `codey --diff` outside a repo prints "not a git repository" and exits 1; in a clean repo it prints "no changes" and exits 1.
 
 ## Platforms
 
@@ -218,4 +245,4 @@ Resolved from the earlier open questions:
 ## Future
 
 - **v1.1:** live reload on disk changes (keep scroll position; show a note if the file is deleted); `--detach`.
-- This viewer is meant to grow into a diff viewer. Keep `file.rs` and `language.rs` independent of the UI so the diff tool can reuse them for loading both sides and highlighting full files before mapping highlights onto diff hunks.
+- Diff mode: keys to step to the next/previous changed file and hunk; word-level highlights inside changed lines; choosing the base (`--diff <rev>`, staged only).

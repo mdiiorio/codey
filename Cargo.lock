@@ -1043,6 +1043,7 @@ dependencies = [
  "anyhow",
  "clap",
  "gpui-kit",
+ "similar",
 ]
 
 [[package]]

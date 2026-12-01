@@ -1,12 +1,21 @@
-//! The GPUI window: one read-only code editor plus a status bar.
+//! The GPUI window: one read-only code editor plus a status bar, or two side
+//! by side for a diff.
+
+use std::ops::Range;
+use std::rc::Rc;
 
 use gpui_kit::component::{
     ActiveTheme, Theme,
-    input::{Editor, EditorState, Position, TabSize},
+    input::{
+        Editor, EditorState, LineDecoration, LineDecorationProvider, Position, Spacer, SpacerProvider, TabSize,
+    },
     status_bar::StatusBar,
-    v_flex,
+    h_flex, v_flex,
 };
 use gpui_kit::*;
+use gpui_kit::prelude::FluentBuilder as _;
+
+use crate::diff;
 
 actions!(codey, [CloseWindow, Quit]);
 
@@ -29,6 +38,21 @@ pub struct ViewerConfig {
 
 /// Open the window and block until it closes.
 pub fn run(config: ViewerConfig) {
+    let title = config.title.clone();
+    launch(title, size(px(1000.), px(720.)), move |window, cx| CodeyView::new(config, window, cx));
+}
+
+/// Open a diff window and block until it closes.
+pub fn run_diff(config: DiffConfig) {
+    let title = config.title.clone();
+    launch(title, size(px(1400.), px(800.)), move |window, cx| DiffView::new(config, window, cx));
+}
+
+fn launch<V: Render + 'static>(
+    title: String,
+    window_size: Size<Pixels>,
+    build: impl FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
+) {
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
         bind_keys(cx);
@@ -37,12 +61,12 @@ pub fn run(config: ViewerConfig) {
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         cx.activate(true);
 
-        let bounds = Bounds::centered(None, size(px(1000.), px(720.)), cx);
+        let bounds = Bounds::centered(None, window_size, cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(400.), px(300.))),
             titlebar: Some(TitlebarOptions {
-                title: Some(config.title.clone().into()),
+                title: Some(title.into()),
                 ..Default::default()
             }),
             ..Default::default()
@@ -50,7 +74,7 @@ pub fn run(config: ViewerConfig) {
 
         let result = gpui_kit::open_window(options, cx, |window, cx| {
             Theme::sync_system_appearance(Some(window), cx);
-            cx.new(|cx| CodeyView::new(config, window, cx))
+            cx.new(|cx| build(window, cx))
         });
         if let Err(err) = result {
             eprintln!("codey: failed to open window: {err}");
@@ -73,6 +97,40 @@ fn bind_keys(cx: &mut App) {
     ]);
 }
 
+/// A read-only editor state with codey's settings.
+fn new_editor<V>(
+    text: String,
+    language: Option<&'static str>,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) -> Entity<EditorState> {
+    cx.new(|cx| {
+        let mut state = EditorState::new(window, cx)
+            .line_number(true)
+            .soft_wrap(false)
+            .folding(false)
+            .scroll_bounce(false)
+            .tab_size(TabSize { tab_size: 4, hard_tabs: false });
+        if let Some(lang) = language {
+            state = state.language(lang);
+        }
+        state.default_value(text)
+    })
+}
+
+/// The `Editor` element as codey shows it.
+fn editor_element(state: &Entity<EditorState>, cx: &App) -> Editor {
+    let theme = cx.theme();
+    Editor::new(state)
+        .readonly(true)
+        .bordered(false)
+        .p_0()
+        .flex_1()
+        .h(relative(1.))
+        .font_family(theme.mono_font_family.clone())
+        .text_size(theme.mono_font_size)
+}
+
 pub struct CodeyView {
     editor: Entity<EditorState>,
     status: SharedString,
@@ -83,17 +141,7 @@ impl CodeyView {
         let ViewerConfig { text, language, language_display, line_count, lossy, highlighting_off, initial_line, .. } =
             config;
 
-        let editor = cx.new(|cx| {
-            let mut state = EditorState::new(window, cx)
-                .line_number(true)
-                .soft_wrap(false)
-                .folding(false)
-                .tab_size(TabSize { tab_size: 4, hard_tabs: false });
-            if let Some(lang) = language {
-                state = state.language(lang);
-            }
-            state.default_value(text)
-        });
+        let editor = new_editor(text, language, window, cx);
 
         let mut status = format!(
             "{language_display} · {line_count} {}",
@@ -150,20 +198,248 @@ impl CodeyView {
 
 impl Render for CodeyView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
         v_flex()
             .size_full()
             .on_action(cx.listener(Self::close_window))
+            .child(editor_element(&self.editor, cx))
+            .child(StatusBar::new().left(div().text_xs().child(self.status.clone())))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Diff view
+
+pub struct DiffConfig {
+    pub title: String,
+    pub status: String,
+    /// Header above each side.
+    pub old_label: String,
+    pub new_label: String,
+    /// Highlighter id; `None` is plain text.
+    pub language: Option<&'static str>,
+    pub old_text: String,
+    pub new_text: String,
+    pub alignment: diff::Alignment,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Removed,
+    Added,
+}
+
+/// Paints the changed lines of one side and supplies its padding.
+struct SideDecorations {
+    side: diff::Side,
+    kind: Kind,
+}
+
+impl LineDecorationProvider for SideDecorations {
+    fn line_decorations(&self, rows: Range<usize>, cx: &App) -> Vec<LineDecoration> {
+        let theme = cx.theme();
+        let base = if self.kind == Kind::Removed { theme.danger } else { theme.success };
+        let color = base.alpha(if theme.is_dark() { 0.22 } else { 0.16 });
+        let first = self.side.changed.partition_point(|r| r.end <= rows.start);
+        self.side.changed[first..]
+            .iter()
+            .take_while(|r| r.start < rows.end)
+            .flat_map(|r| r.start.max(rows.start)..r.end.min(rows.end))
+            .map(|row| LineDecoration::new(row).with_background(color))
+            .collect()
+    }
+}
+
+impl SpacerProvider for SideDecorations {
+    fn spacers(&self, lines: Range<usize>, cx: &App) -> Vec<Spacer> {
+        let color = cx.theme().muted.alpha(0.5);
+        self.side
+            .pads
+            .iter()
+            .filter(|p| lines.contains(&p.line))
+            .map(|p| {
+                let s = if p.above { Spacer::above(p.line, p.rows) } else { Spacer::below(p.line, p.rows) };
+                s.with_background(color)
+            })
+            .collect()
+    }
+}
+
+pub struct DiffView {
+    /// Old (`HEAD`) on the left, new (working tree) on the right.
+    editors: [Entity<EditorState>; 2],
+    labels: [SharedString; 2],
+    status: SharedString,
+    /// The side whose scrolling the other follows.
+    leader: usize,
+    /// Each side's vertical offset when last seen, to tell real scrolls from
+    /// other notifications (and from the offset we just copied in).
+    last_y: [f64; 2],
+    last_x: [f32; 2],
+    _subscriptions: Vec<Subscription>,
+}
+
+impl DiffView {
+    fn new(config: DiffConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let DiffConfig { status, old_label, new_label, language, old_text, new_text, alignment, .. } = config;
+        let first_row = alignment.first_change_row;
+
+        let old = new_editor(old_text, language, window, cx);
+        let new = new_editor(new_text, language, window, cx);
+        for (editor, side, kind) in [(&old, alignment.old, Kind::Removed), (&new, alignment.new, Kind::Added)] {
+            let provider = Rc::new(SideDecorations { side, kind });
+            editor.update(cx, |state, cx| {
+                state.create_line_decorations_collection(provider.clone(), cx);
+                state.set_spacer_provider(Some(provider), cx);
+            });
+        }
+
+        let mut subscriptions = Vec::new();
+        for i in 0..2 {
+            let editor = [&old, &new][i];
+            subscriptions.push(cx.observe_in(editor, window, move |this, _, window, cx| {
+                this.on_editor_notified(i, window, cx);
+            }));
+        }
+
+        // Focus the working-tree side so selection, copy and find work immediately.
+        let focus = new.focus_handle(cx);
+        window.defer(cx, move |window, cx| focus.focus(window, cx));
+
+        if let Some(row) = first_row {
+            Self::scroll_to_row([old.clone(), new.clone()], row, window, cx, 0);
+        }
+
+        Self {
+            editors: [old, new],
+            labels: [old_label.into(), new_label.into()],
+            status: status.into(),
+            leader: 1,
+            last_y: [0.0; 2],
+            last_x: [0.0; 2],
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// Keep the two sides scrolled together. The leader is the side that last
+    /// got a scroll or click, or the focused side when it scrolls (keyboard).
+    fn on_editor_notified(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.editors[i].read(cx);
+        let y = state.scroll_y_f64();
+        let x = f32::from(state.scroll_offset().x);
+        let y_moved = (y - self.last_y[i]).abs() >= 0.5;
+        let x_moved = (x - self.last_x[i]).abs() >= 0.5;
+        if !y_moved && !x_moved {
+            return;
+        }
+        self.last_y[i] = y;
+        self.last_x[i] = x;
+        if i != self.leader {
+            // Only a vertical move hands over the lead: a follower's horizontal
+            // offset lags behind until its next layout, which isn't a scroll.
+            if !y_moved || !self.editors[i].focus_handle(cx).is_focused(window) {
+                return;
+            }
+            self.leader = i;
+        }
+        let other = 1 - i;
+        self.last_y[other] = y;
+        self.last_x[other] = x;
+        let x = px(x);
+        self.editors[other].update(cx, |state, cx| {
+            // Vertical: immediately, so the next notification already reads the
+            // new offset. Horizontal: applied at the next layout.
+            state.scroll_by_y_f64(y - state.scroll_y_f64(), cx);
+            state.set_scroll_offset(point(x, px(y as f32)), cx);
+        });
+    }
+
+    /// Scroll both sides so `row` (0-based display row) is near the top. The
+    /// line height is only known after the first layout, so retry for a few
+    /// frames until it is.
+    fn scroll_to_row(
+        editors: [Entity<EditorState>; 2],
+        row: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        attempt: u32,
+    ) {
+        let Some(line_height) = editors[1].read(cx).line_height() else {
+            if attempt < 30 {
+                cx.on_next_frame(window, move |_, window, cx| {
+                    Self::scroll_to_row(editors, row, window, cx, attempt + 1);
+                });
+            }
+            return;
+        };
+        let top = row.saturating_sub(LINE_CONTEXT_ABOVE as usize) as f64;
+        let y = -top * f64::from(f32::from(line_height));
+        for editor in &editors {
+            editor.update(cx, |state, cx| state.set_scroll_y_f64(y, cx));
+        }
+    }
+
+    fn close_window(&mut self, _: &CloseWindow, window: &mut Window, _: &mut Context<Self>) {
+        window.remove_window();
+    }
+
+    fn pane(&self, i: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let view = cx.entity().downgrade();
+        v_flex()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .when(i == 1, |d| d.border_l_1().border_color(theme.border))
+            // The editor claims wheel events for itself, so watch them in the
+            // capture phase. Take the event's position, not hover state: the
+            // mouse may already be over a pane at launch without having moved.
             .child(
-                Editor::new(&self.editor)
-                    .readonly(true)
-                    .bordered(false)
-                    .p_0()
-                    .flex_1()
-                    .h(relative(1.))
-                    .font_family(theme.mono_font_family.clone())
-                    .text_size(theme.mono_font_size),
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let make_leader = move |position: Point<Pixels>, cx: &mut App| {
+                            if bounds.contains(&position) {
+                                let _ = view.update(cx, |this, _| this.leader = i);
+                            }
+                        };
+                        let on_scroll = make_leader.clone();
+                        window.on_mouse_event(move |e: &ScrollEvent, phase, _, cx| {
+                            if phase.capture() {
+                                on_scroll(e.position, cx);
+                            }
+                        });
+                        window.on_mouse_event(move |e: &MouseDownEvent, phase, _, cx| {
+                            if phase.capture() {
+                                make_leader(e.position, cx);
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_full(),
             )
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .bg(theme.title_bar)
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(self.labels[i].clone()),
+            )
+            .child(editor_element(&self.editors[i], cx))
+    }
+}
+
+impl Render for DiffView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .size_full()
+            .on_action(cx.listener(Self::close_window))
+            .child(h_flex().flex_1().min_h_0().w_full().child(self.pane(0, cx)).child(self.pane(1, cx)))
             .child(StatusBar::new().left(div().text_xs().child(self.status.clone())))
     }
 }
