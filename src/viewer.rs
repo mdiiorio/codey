@@ -18,7 +18,7 @@ use gpui_kit::component::{
     tree::{TreeItem, TreeState, tree},
     h_flex, v_flex, Icon, IconName, Sizable as _,
 };
-use gpui_kit::base::actions::{SelectDown, SelectLeft, SelectRight, SelectUp};
+use gpui_kit::base::actions::{SelectLeft, SelectRight};
 use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _;
 
@@ -42,6 +42,8 @@ actions!(
         ShowAllFiles,
         ShowChangedFiles,
         FocusFile,
+        TreeDown,
+        TreeUp,
         TreeOpen,
         TreePreview,
         TreeParent,
@@ -201,8 +203,11 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-f7", NextFile, None),
         KeyBinding::new("shift-alt-f7", PreviousFile, None),
         // The tree binds only the arrow keys itself. The rest follow vi and NERDTree.
-        KeyBinding::new("j", SelectDown, Some(TREE_CONTEXT)),
-        KeyBinding::new("k", SelectUp, Some(TREE_CONTEXT)),
+        // Up and down replace the tree's own, which wrap around at the ends.
+        KeyBinding::new("down", TreeDown, Some(TREE_CONTEXT)),
+        KeyBinding::new("up", TreeUp, Some(TREE_CONTEXT)),
+        KeyBinding::new("j", TreeDown, Some(TREE_CONTEXT)),
+        KeyBinding::new("k", TreeUp, Some(TREE_CONTEXT)),
         KeyBinding::new("h", SelectLeft, Some(TREE_CONTEXT)),
         KeyBinding::new("l", SelectRight, Some(TREE_CONTEXT)),
         KeyBinding::new("enter", TreeOpen, Some(TREE_CONTEXT)),
@@ -1124,6 +1129,29 @@ impl DirView {
         });
     }
 
+    /// Move the selection one row down or up, stopping at the last and first rows.
+    fn move_selection(&mut self, down: bool, cx: &mut Context<Self>) {
+        self.trees[self.mode].update(cx, |tree, cx| {
+            let Some(last) = row_count(tree).checked_sub(1) else { return };
+            let ix = match tree.selected_index() {
+                Some(ix) if down => (ix + 1).min(last),
+                Some(ix) => ix.saturating_sub(1),
+                None => 0,
+            };
+            tree.set_selected_index(Some(ix), cx);
+            // Scroll only as far as it takes to show the row, as the tree's own keys do.
+            tree.scroll_to_item(ix, if down { ScrollStrategy::Bottom } else { ScrollStrategy::Top });
+        });
+    }
+
+    fn tree_down(&mut self, _: &TreeDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_selection(true, cx);
+    }
+
+    fn tree_up(&mut self, _: &TreeUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_selection(false, cx);
+    }
+
     /// `o` / Enter: expand or collapse a directory; open a file and go to it.
     fn tree_open(&mut self, _: &TreeOpen, window: &mut Window, cx: &mut Context<Self>) {
         self.open_selected(true, window, cx);
@@ -1345,6 +1373,8 @@ impl Render for DirView {
             .on_action(cx.listener(Self::show_all_files))
             .on_action(cx.listener(Self::show_changed_files))
             .on_action(cx.listener(Self::focus_file))
+            .on_action(cx.listener(Self::tree_down))
+            .on_action(cx.listener(Self::tree_up))
             .on_action(cx.listener(Self::tree_open))
             .on_action(cx.listener(Self::tree_preview))
             .on_action(cx.listener(Self::tree_parent))

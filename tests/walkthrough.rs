@@ -87,6 +87,11 @@ fn directory_shows_a_tree_and_opens_files() {
     let shot = |name: &str| image::open(out.join(format!("{name}.png"))).unwrap().to_rgba8();
     let (start, nested, rust, collapsed) = (shot("start"), shot("nested"), shot("rust"), shot("collapsed"));
 
+    // The selection stops at the first and last rows instead of wrapping around.
+    assert!(shot("top_again") == start, "k or up on the first row moved the selection");
+    assert!(shot("last") != start, "G didn't move the selection");
+    assert!(shot("last_again") == shot("last"), "j or down on the last row moved the selection");
+
     // Moving the selection opens nothing; g o and a click do.
     let moved = shot("moved");
     assert!(moved != start, "j didn't move the selection");

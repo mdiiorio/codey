@@ -2,6 +2,16 @@
 # Rows sit under the tab bar: the first is centred at y 48, then every 24.
 wait 0.5
 shot start          # the first row, docs, is selected; no file yet
+key k               # already on the first row: stays there
+key up
+shot top_again
+key shift-g         # the last row, alpha.rs
+shot last
+key j               # already on the last row: stays there
+key down
+shot last_again
+key g
+key g               # back to the first row
 key enter           # expand docs
 key j               # select docs/guide.md: moving opens nothing
 shot moved
