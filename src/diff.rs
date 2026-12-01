@@ -4,12 +4,23 @@
 //! leaves an empty last line, as in the editor.
 
 use std::ops::Range;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use similar::{Algorithm, DiffOp, TextDiff};
+use similar::{Algorithm, DiffOp, TextDiff, capture_diff_slices_deadline};
 
 /// Give up looking for a minimal diff after this long and take a coarser one.
 const DIFF_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// A change with more text than this on either side gets no inline highlights.
+const INLINE_MAX_BYTES: usize = 16 * 1024;
+
+/// The inline diffs of one file together stop after this long; later changes
+/// get none.
+const INLINE_BUDGET: Duration = Duration::from_millis(200);
+
+/// A change whose unchanged share (ignoring whitespace) is below this was
+/// mostly rewritten, and highlighting its differences would only be noise.
+const INLINE_MIN_SIMILARITY: f64 = 0.3;
 
 /// Blank rows shown beside a line, so that the two sides stay level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +39,9 @@ pub struct Side {
     pub changed: Vec<Range<usize>>,
     /// Sorted by line; at most one per line and position.
     pub pads: Vec<Pad>,
+    /// Byte ranges within changed lines that differ from the other side, by
+    /// word. Only for changes with lines on both sides; never spans a newline.
+    pub inline: Vec<Range<usize>>,
 }
 
 impl Side {
@@ -116,6 +130,23 @@ pub fn align(old: &str, new: &str) -> Alignment {
     merge(&mut a.old.changed);
     merge(&mut a.new.changed);
 
+    let (old_starts, new_starts) = (line_starts(old), line_starts(new));
+    let deadline = Instant::now() + INLINE_BUDGET;
+    for (old_lines, new_lines) in hunks(diff.ops()) {
+        if old_lines.is_empty() || new_lines.is_empty() || Instant::now() >= deadline {
+            continue;
+        }
+        let old_bytes = old_starts[old_lines.start]..old_starts[old_lines.end];
+        let new_bytes = new_starts[new_lines.start]..new_starts[new_lines.end];
+        if old_bytes.len() > INLINE_MAX_BYTES || new_bytes.len() > INLINE_MAX_BYTES {
+            continue;
+        }
+        if let Some((o, n)) = inline_changes(old, old_bytes, new, new_bytes, deadline) {
+            a.old.inline.extend(o);
+            a.new.inline.extend(n);
+        }
+    }
+
     // A change starts at its old line, after every padding row above that
     // line. Padding at the line itself belongs to this change.
     let mut pads = a.old.pads.iter().peekable();
@@ -158,10 +189,7 @@ pub fn gutter_marks(old: &str, new: &str) -> Vec<Mark> {
         .diff_lines(old, new);
 
     // Byte offset of each line start in `new`, plus the end of the text.
-    let mut starts: Vec<usize> = std::iter::once(0).chain(new.match_indices('\n').map(|(i, _)| i + 1)).collect();
-    if starts.last() != Some(&new.len()) {
-        starts.push(new.len());
-    }
+    let starts = line_starts(new);
     let offset = |line: usize| starts.get(line).copied().unwrap_or(new.len());
 
     let mut marks = Vec::new();
@@ -194,6 +222,146 @@ pub fn gutter_marks(old: &str, new: &str) -> Vec<Mark> {
     }
     flush(&mut removed, &mut added, diff.new_slices().len());
     marks
+}
+
+/// Byte offset of each line start in `text`, plus the end of the text.
+fn line_starts(text: &str) -> Vec<usize> {
+    let mut starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
+    if starts.last() != Some(&text.len()) {
+        starts.push(text.len());
+    }
+    starts
+}
+
+/// The changes of a line diff: runs of removed and/or added lines between
+/// unchanged ones, as line ranges on the old and the new side.
+fn hunks(ops: &[DiffOp]) -> Vec<(Range<usize>, Range<usize>)> {
+    let mut out: Vec<(Range<usize>, Range<usize>)> = Vec::new();
+    let mut after_equal = true;
+    for op in ops {
+        if matches!(op, DiffOp::Equal { .. }) {
+            after_equal = true;
+            continue;
+        }
+        let (o, n) = (op.old_range(), op.new_range());
+        match out.last_mut() {
+            Some(last) if !after_equal => {
+                last.0.end = o.end;
+                last.1.end = n.end;
+            }
+            _ => out.push((o, n)),
+        }
+        after_equal = false;
+    }
+    out
+}
+
+/// Split `text` into tokens for the inline diff, with their byte offsets: runs
+/// of letters, digits and `_`, runs of spaces and tabs, and any other single
+/// character (a newline included).
+fn tokens(text: &str) -> Vec<(usize, &str)> {
+    #[derive(PartialEq)]
+    enum Kind {
+        Word,
+        Space,
+        Other,
+    }
+    let kind = |c: char| match c {
+        c if c.is_alphanumeric() || c == '_' => Kind::Word,
+        ' ' | '\t' => Kind::Space,
+        _ => Kind::Other,
+    };
+    let mut out = Vec::new();
+    let mut chars = text.char_indices().peekable();
+    while let Some((start, c)) = chars.next() {
+        let k = kind(c);
+        let mut end = start + c.len_utf8();
+        if k != Kind::Other {
+            while let Some(&(i, next)) = chars.peek() {
+                if kind(next) != k {
+                    break;
+                }
+                end = i + next.len_utf8();
+                chars.next();
+            }
+        }
+        out.push((start, &text[start..end]));
+    }
+    out
+}
+
+/// The byte ranges that differ between `old[old_bytes]` and `new[new_bytes]`,
+/// by token, split at newlines. `None` when the two were mostly rewritten.
+fn inline_changes(
+    old: &str,
+    old_bytes: Range<usize>,
+    new: &str,
+    new_bytes: Range<usize>,
+    deadline: Instant,
+) -> Option<(Vec<Range<usize>>, Vec<Range<usize>>)> {
+    let (ot, nt) = (tokens(&old[old_bytes.clone()]), tokens(&new[new_bytes.clone()]));
+    let (ow, nw): (Vec<&str>, Vec<&str>) = (ot.iter().map(|t| t.1).collect(), nt.iter().map(|t| t.1).collect());
+    let ops = capture_diff_slices_deadline(Algorithm::Myers, &ow, &nw, Some(deadline));
+
+    let solid = |t: &str| t.chars().filter(|c| !c.is_whitespace()).count();
+    let total: usize = ow.iter().chain(&nw).map(|t| solid(t)).sum();
+    let mut same = 0;
+    let (mut old_out, mut new_out) = (Vec::new(), Vec::new());
+    // The byte range of a run of tokens, offset into the whole text.
+    let span = |toks: &[(usize, &str)], base: usize, r: Range<usize>| {
+        let start = toks[r.start].0;
+        let last = toks[r.end - 1];
+        base + start..base + last.0 + last.1.len()
+    };
+    for op in &ops {
+        let (o, n) = (op.old_range(), op.new_range());
+        if matches!(op, DiffOp::Equal { .. }) {
+            same += 2 * ow[o].iter().map(|t| solid(t)).sum::<usize>();
+            continue;
+        }
+        if !o.is_empty() {
+            old_out.push(span(&ot, old_bytes.start, o));
+        }
+        if !n.is_empty() {
+            new_out.push(span(&nt, new_bytes.start, n));
+        }
+    }
+    if total == 0 || (same as f64) < INLINE_MIN_SIMILARITY * total as f64 {
+        return None;
+    }
+    Some((split_lines(old, old_out), split_lines(new, new_out)))
+}
+
+/// Join touching ranges, then split them at newlines, leaving the newlines out.
+/// Each piece loses the spaces at its ends (such as indentation) unless it is
+/// nothing but spaces, so that a whitespace-only edit still shows.
+fn split_lines(text: &str, mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    merge(&mut ranges);
+    let mut out = Vec::new();
+    let mut push = |r: Range<usize>| {
+        let s = &text[r.clone()];
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            out.push(r);
+        } else {
+            let start = r.start + (s.len() - s.trim_start().len());
+            out.push(start..start + trimmed.len());
+        }
+    };
+    for r in ranges {
+        let mut start = r.start;
+        for (i, _) in text[r.clone()].match_indices('\n') {
+            let nl = r.start + i;
+            if nl > start {
+                push(start..nl);
+            }
+            start = nl + 1;
+        }
+        if r.end > start {
+            push(start..r.end);
+        }
+    }
+    out
 }
 
 /// Add `rows` blank rows before `line`, or after the last line if `line` is past it.
@@ -405,9 +573,72 @@ mod tests {
         assert_eq!(marks(old, new), vec![(Modified, 2..5), (Deleted, 7..7), (Added, 9..11)]);
     }
 
+    /// The inline ranges of each side, as the text they cover.
+    fn inline<'a>(old: &'a str, new: &'a str) -> (Vec<&'a str>, Vec<&'a str>) {
+        let a = align(old, new);
+        (a.old.inline.iter().map(|r| &old[r.clone()]).collect(), a.new.inline.iter().map(|r| &new[r.clone()]).collect())
+    }
+
+    #[test]
+    fn inline_marks_the_changed_words() {
+        let (o, n) = inline("a\nlet x = foo(1);\nb\n", "a\nlet x = bar(1);\nb\n");
+        assert_eq!((o, n), (vec!["foo"], vec!["bar"]));
+        // An insertion within a line marks only the new side.
+        let (o, n) = inline("call(a, b);\n", "call(a, x, b);\n");
+        assert!(o.is_empty());
+        assert_eq!(n, vec!["x,"]);
+    }
+
+    #[test]
+    fn inline_spans_lines_of_one_change() {
+        // One line becomes two; the edits are found across the whole change,
+        // and each range stays on its line, without the newline.
+        let old = "x\ncall(alpha, beta, gamma);\ny\n";
+        let new = "x\ncall(alpha, beta,\n     delta);\ny\n";
+        let (o, n) = inline(old, new);
+        assert_eq!((o, n), (vec!["gamma"], vec!["delta"]));
+    }
+
+    #[test]
+    fn inline_skips_rewrites_and_pure_adds() {
+        // Nothing in common: no inline marks, only the line bands.
+        let (o, n) = inline("a\nalpha beta gamma\nb\n", "a\nquite different words\nb\n");
+        assert!(o.is_empty() && n.is_empty());
+        // Added and removed lines alone have no inline marks.
+        assert_eq!(inline("a\nb\n", "a\nx\nb\n"), (vec![], vec![]));
+        assert_eq!(inline("a\nx\nb\n", "a\nb\n"), (vec![], vec![]));
+    }
+
+    #[test]
+    fn inline_ranges_stay_inside_changed_lines() {
+        let old = "1\nlet two = 2;\n3\nlet four = 4;\n5\n";
+        let new = "1\nlet TWO = 2;\n3\nlet FOUR = 4;\n5\n";
+        let a = align(old, new);
+        for (text, side) in [(old, &a.old), (new, &a.new)] {
+            assert_eq!(side.inline.len(), 2);
+            for r in &side.inline {
+                let line = text[..r.start].matches('\n').count();
+                assert!(side.is_changed(line), "{r:?} outside a changed line");
+                assert!(!text[r.clone()].contains('\n'));
+            }
+        }
+    }
+
+    #[test]
+    fn inline_keeps_whitespace_only_edits() {
+        let (o, n) = inline("a\nlet x = some_value(1, 2);\nb\n", "a\nlet x = some_value(1,  2);\nb\n");
+        assert_eq!((o, n), (vec![" "], vec!["  "]));
+    }
+
+    #[test]
+    fn tokens_split_words_spaces_and_punctuation() {
+        let t: Vec<&str> = tokens("let  x_1=é(\n").into_iter().map(|t| t.1).collect();
+        assert_eq!(t, vec!["let", "  ", "x_1", "=", "é", "(", "\n"]);
+    }
+
     #[test]
     fn is_changed_lookup() {
-        let s = Side { changed: vec![2..4, 7..8], pads: vec![] };
+        let s = Side { changed: vec![2..4, 7..8], pads: vec![], inline: vec![] };
         let hits: Vec<_> = (0..10).filter(|&l| s.is_changed(l)).collect();
         assert_eq!(hits, vec![2, 3, 7]);
     }

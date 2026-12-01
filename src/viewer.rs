@@ -765,11 +765,24 @@ struct SideDecorations {
     kind: Kind,
 }
 
+impl Kind {
+    /// The band behind a changed line, or with `strong`, behind the words
+    /// that changed within it.
+    fn color(self, strong: bool, theme: &Theme) -> Hsla {
+        let base = if self == Kind::Removed { theme.danger } else { theme.success };
+        let alpha = match (strong, theme.is_dark()) {
+            (false, false) => 0.16,
+            (false, true) => 0.22,
+            (true, false) => 0.32,
+            (true, true) => 0.42,
+        };
+        base.alpha(alpha)
+    }
+}
+
 impl LineDecorationProvider for SideDecorations {
     fn line_decorations(&self, rows: Range<usize>, cx: &App) -> Vec<LineDecoration> {
-        let theme = cx.theme();
-        let base = if self.kind == Kind::Removed { theme.danger } else { theme.success };
-        let color = base.alpha(if theme.is_dark() { 0.22 } else { 0.16 });
+        let color = self.kind.color(false, cx.theme());
         let first = self.side.changed.partition_point(|r| r.end <= rows.start);
         self.side.changed[first..]
             .iter()
@@ -800,6 +813,8 @@ pub struct DiffView {
     editors: [Entity<EditorState>; 2],
     /// Changed-line bands of each side; their providers change with the file.
     decorations: [LineDecorationCollection; 2],
+    /// The changed words within those lines, darker.
+    inline: [RangeDecorationCollection; 2],
     blocks: [BlockCursor; 2],
     labels: [SharedString; 2],
     status: SharedString,
@@ -832,6 +847,8 @@ impl DiffView {
             editor.update(cx, |state, cx| state.create_line_decorations_collection(empty, cx))
         });
 
+        let inline = [&old, &new]
+            .map(|editor| editor.update(cx, |state, cx| state.create_range_decorations_collection(Vec::new(), cx)));
         let blocks = [BlockCursor::new(&old, cx), BlockCursor::new(&new, cx)];
         let mut subscriptions = Vec::new();
         subscriptions.extend(BlockCursor::subscribe(&old, window, cx, |this: &mut Self| &mut this.blocks[0]));
@@ -850,6 +867,7 @@ impl DiffView {
         let mut view = Self {
             editors: [old, new],
             decorations,
+            inline,
             blocks,
             labels: Default::default(),
             status: SharedString::default(),
@@ -886,7 +904,12 @@ impl DiffView {
         self.hunk_lines = alignment.hunk_lines;
 
         let sides = [(old_text, alignment.old, Kind::Removed), (new_text, alignment.new, Kind::Added)];
-        for (i, (text, side, kind)) in sides.into_iter().enumerate() {
+        for (i, (text, mut side, kind)) in sides.into_iter().enumerate() {
+            let color = kind.color(true, cx.theme());
+            let words: Vec<_> = std::mem::take(&mut side.inline)
+                .into_iter()
+                .map(|r| RangeDecoration::new(r).with_style(RangeDecorationStyle::Fill).with_color(color))
+                .collect();
             let provider = Rc::new(SideDecorations { side, kind });
             self.editors[i].update(cx, |state, cx| {
                 // An empty name is the editor's plain text.
@@ -895,6 +918,8 @@ impl DiffView {
                 state.set_spacer_provider(Some(provider.clone()), cx);
             });
             self.decorations[i].set_provider(provider, cx);
+            // After `set_value`, so the ranges are offsets into the new text.
+            self.inline[i].set(words, cx);
         }
 
         // `set_value` scrolls back to the top.

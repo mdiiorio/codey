@@ -313,6 +313,22 @@ fn diff_sides_stay_level_when_the_cursor_moves() {
             "{name}: sides out of step; left band at y={top}, right bands {right:?}"
         );
     }
+
+    // "4.0" became "40.0": within the changed line, the changed word has a
+    // darker band than the line (light red about 28 redder than green, dark
+    // about 55; green likewise). Sampled at the row's top edge, above the
+    // glyphs, so text colours don't count.
+    let image = image::open(out.join("open.png")).unwrap().to_rgba8();
+    let w = image.width();
+    let top = inner_bands_at(&image, w * 45 / 100)[0].0 + 1;
+    let tint = |x: u32, red: bool| {
+        let [r, g, _, _] = image.get_pixel(x, top).0;
+        if red { r as i32 - g as i32 } else { g as i32 - r as i32 }
+    };
+    let strong = |xs: std::ops::Range<u32>, red: bool| xs.filter(|&x| tint(x, red) > 40).count();
+    assert!(tint(w * 45 / 100, true) < 40, "the line band itself should be light");
+    assert!(strong(0..w * 45 / 100, true) >= 5, "no darker removed word on the left");
+    assert!(strong(w / 2..w * 95 / 100, false) >= 5, "no darker added word on the right");
 }
 
 /// The rows of the gutter (left of `x_max`) that hold a pixel `matches`
