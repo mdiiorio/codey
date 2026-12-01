@@ -1,23 +1,26 @@
 # Browse tests/walkthrough/tree. Run by tests/walkthrough.rs.
+# Rows sit under the tab bar: the first at y 47, then every 31.
 wait 0.5
 shot start          # the first row, docs, is selected; no file yet
 key enter           # expand docs
-key down            # docs/guide.md
+key j               # select docs/guide.md: moving opens nothing
+shot moved
+key g
+key o               # g o: open it, the tree keeps the keys
 wait 1
 shot nested
-key down            # alpha.rs
+key j               # select alpha.rs; guide.md stays shown
+shot moved_again
+click 60 109        # click alpha.rs: it opens
 wait 1.5            # let highlighting finish
 shot rust
 key escape          # focus the file
 key j               # the cursor moves down a line
 shot in_file
 key cmd-1           # focus the tree (the all-files list)
-key up              # the selection moves to docs/guide.md, which opens
-wait 1
+key k               # up: selects docs/guide.md
 shot back_in_tree
-key down            # alpha.rs again
-wait 1
-click 40 47         # collapse docs (the first row, under the tabs); alpha.rs stays shown
+click 40 47         # collapse docs (the first row); alpha.rs stays shown
 shot collapsed
 key cmd-0           # the changed-files list
 shot changed
@@ -28,4 +31,27 @@ shot all_again
 key cmd-0
 key cmd-1           # back to all files by key
 shot all_by_key
+key shift-g         # last row (alpha.rs, already selected)
+key g
+key g               # first row: docs
+key l               # expand docs
+shot expanded_l
+key j               # docs/guide.md
+key p               # the parent, docs
+shot parent         # the same picture as expanded_l
+key j
+key x               # collapse docs and select it
+shot closed
+key shift-r         # read the list again: nothing moved
+shot refreshed
+key l
+key h               # expand and collapse again
+shot collapsed_h
+key o               # on a directory: expand
+key j               # docs/guide.md
+shot before_open
+key o               # on a file: open it and go to it
+wait 1
+key j               # so this moves the file's cursor
+shot after_open
 quit

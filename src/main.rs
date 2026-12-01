@@ -144,6 +144,15 @@ fn run_dir(path: &Path, args: &Args, script: viewer::Script) -> ExitCode {
     let status = dir_status(&listing);
     let lang = args.lang.map(|l| l.0);
     // Read again each time the changed-files tab is shown.
+    // `R` in the tree lists the directory again.
+    let reload_root = root.clone();
+    let reload = move || match dir::list(&reload_root) {
+        Ok(listing) => {
+            let status = dir_status(&listing);
+            Ok((listing.nodes, status))
+        }
+        Err(err) => Err(err.to_string()),
+    };
     let changed_root = root.clone();
     let changed = move || dir::changed(&changed_root).map_err(|e| e.to_string());
     let load = move |rel: &str| -> Result<viewer::ViewerConfig, String> {
@@ -155,6 +164,7 @@ fn run_dir(path: &Path, args: &Args, script: viewer::Script) -> ExitCode {
         status,
         nodes: listing.nodes,
         load: Box::new(load),
+        reload: Box::new(reload),
         changed: Box::new(changed),
     };
     viewer::run_dir(config, script);

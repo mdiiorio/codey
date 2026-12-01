@@ -18,6 +18,7 @@ use gpui_kit::component::{
     tree::{TreeItem, TreeState, tree},
     h_flex, v_flex, Icon, IconName, Sizable as _,
 };
+use gpui_kit::base::actions::{SelectDown, SelectLeft, SelectRight, SelectUp};
 use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _;
 
@@ -41,8 +42,18 @@ actions!(
         ShowAllFiles,
         ShowChangedFiles,
         FocusFile,
+        TreeOpen,
+        TreePreview,
+        TreeParent,
+        TreeCloseParent,
+        TreeFirst,
+        TreeLast,
+        TreeRefresh,
     ]
 );
+
+/// The file tree of directory mode (`gpui_base`'s tree key context).
+const TREE_CONTEXT: &str = gpui_kit::base::tree_key_context();
 
 /// The code editor itself, not the find box or other inputs inside it.
 const EDITOR_CONTEXT: &str = "Input && mode == editor";
@@ -189,14 +200,21 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-f7", PreviousChange, None),
         KeyBinding::new("alt-f7", NextFile, None),
         KeyBinding::new("shift-alt-f7", PreviousFile, None),
-        // The tree binds the arrow keys itself but leaves Enter (expand / collapse) unbound.
-        KeyBinding::new(
-            "enter",
-            gpui_kit::base::actions::Confirm { secondary: false },
-            Some(gpui_kit::base::tree_key_context()),
-        ),
+        // The tree binds only the arrow keys itself. The rest follow vi and NERDTree.
+        KeyBinding::new("j", SelectDown, Some(TREE_CONTEXT)),
+        KeyBinding::new("k", SelectUp, Some(TREE_CONTEXT)),
+        KeyBinding::new("h", SelectLeft, Some(TREE_CONTEXT)),
+        KeyBinding::new("l", SelectRight, Some(TREE_CONTEXT)),
+        KeyBinding::new("enter", TreeOpen, Some(TREE_CONTEXT)),
+        KeyBinding::new("o", TreeOpen, Some(TREE_CONTEXT)),
+        KeyBinding::new("g o", TreePreview, Some(TREE_CONTEXT)),
+        KeyBinding::new("p", TreeParent, Some(TREE_CONTEXT)),
+        KeyBinding::new("x", TreeCloseParent, Some(TREE_CONTEXT)),
+        KeyBinding::new("g g", TreeFirst, Some(TREE_CONTEXT)),
+        KeyBinding::new("shift-g", TreeLast, Some(TREE_CONTEXT)),
+        KeyBinding::new("shift-r", TreeRefresh, Some(TREE_CONTEXT)),
         // Only in the tree, so Escape in the editor still closes find.
-        KeyBinding::new("escape", FocusFile, Some(gpui_kit::base::tree_key_context())),
+        KeyBinding::new("escape", FocusFile, Some(TREE_CONTEXT)),
     ]);
     #[cfg(target_os = "macos")]
     cx.bind_keys([
@@ -954,6 +972,9 @@ fn capitalize(s: &str) -> String {
 /// Loads a file by its path relative to the directory.
 pub type LoadFile = Box<dyn Fn(&str) -> Result<ViewerConfig, String>>;
 
+/// Lists the directory again: its tree and status bar text.
+pub type ReloadDir = Box<dyn Fn() -> Result<(Vec<dir::Node>, String), String>>;
+
 /// Lists the changed files under the directory, or says why it can't.
 pub type LoadChanged = Box<dyn Fn() -> Result<dir::Changed, String>>;
 
@@ -964,6 +985,7 @@ pub struct DirConfig {
     pub status: String,
     pub nodes: Vec<dir::Node>,
     pub load: LoadFile,
+    pub reload: ReloadDir,
     pub changed: LoadChanged,
 }
 
@@ -975,9 +997,21 @@ const TREE_INDENT: Pixels = px(14.);
 const ALL_FILES: usize = 0;
 const CHANGED_FILES: usize = 1;
 
-fn tree_item(node: dir::Node, expanded: bool) -> TreeItem {
+/// A tree row for `node`; `expanded` says which directory paths start open.
+fn tree_item(node: dir::Node, expanded: &dyn Fn(&str) -> bool) -> TreeItem {
+    let open = expanded(&node.path);
     let children: Vec<TreeItem> = node.children.into_iter().map(|n| tree_item(n, expanded)).collect();
-    TreeItem::new(node.path, node.name).children(children).expanded(expanded)
+    TreeItem::new(node.path, node.name).children(children).expanded(open)
+}
+
+/// The row of the directory that holds row `ix`.
+fn parent_row(tree: &TreeState, ix: usize) -> Option<usize> {
+    let depth = tree.entry(ix)?.depth();
+    (0..ix).rev().find(|&i| tree.entry(i).is_some_and(|e| e.depth() < depth))
+}
+
+fn row_count(tree: &TreeState) -> usize {
+    (0..).find(|&i| tree.entry(i).is_none()).unwrap_or(0)
 }
 
 pub struct DirView {
@@ -990,7 +1024,7 @@ pub struct DirView {
     /// Shown in place of the changed list when it's empty or git failed.
     changed_note: Option<SharedString>,
     editor: Entity<EditorState>,
-    /// Relative path of the selected file, shown or not.
+    /// Relative path of the opened file, whether it could be shown or not.
     open: Option<SharedString>,
     /// Shown in place of the editor: a hint before a file is picked, or why
     /// the selected one can't be shown.
@@ -999,23 +1033,20 @@ pub struct DirView {
     dir_status: SharedString,
     status: SharedString,
     load: LoadFile,
+    reload: ReloadDir,
     load_changed: LoadChanged,
-    _subscriptions: [Subscription; 2],
 }
 
 impl DirView {
     fn new(config: DirConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let DirConfig { title, status, nodes, load, changed } = config;
+        let DirConfig { title, status, nodes, load, reload, changed } = config;
         let message = if nodes.is_empty() { "No files" } else { "Select a file" };
 
-        let items: Vec<TreeItem> = nodes.into_iter().map(|n| tree_item(n, false)).collect();
+        let items: Vec<TreeItem> = nodes.into_iter().map(|n| tree_item(n, &|_| false)).collect();
         let all = cx.new(|cx| TreeState::new(cx).items(items));
         let changed_tree = cx.new(|cx| TreeState::new(cx));
         let trees = [all, changed_tree];
         let editor = new_editor(String::new(), None, window, cx);
-        let subscriptions =
-            [0, 1].map(|i| cx.observe_in(&trees[i], window, |this, _, window, cx| this.show_selected(window, cx)));
-
         // Arrow keys work immediately, starting from the first row.
         trees[ALL_FILES].update(cx, |tree, cx| tree.set_selected_index(Some(0), cx));
         let focus = trees[ALL_FILES].focus_handle(cx);
@@ -1034,8 +1065,8 @@ impl DirView {
             status: dir_status.clone(),
             dir_status,
             load,
+            reload,
             load_changed: changed,
-            _subscriptions: subscriptions,
         }
     }
 
@@ -1046,7 +1077,7 @@ impl DirView {
             let (items, marks, note) = match (self.load_changed)() {
                 Ok(changed) if changed.nodes.is_empty() => (Vec::new(), Default::default(), Some("No changes".into())),
                 // Changed lists are short, so every directory starts open.
-                Ok(changed) => (changed.nodes.into_iter().map(|n| tree_item(n, true)).collect(), changed.marks, None),
+                Ok(changed) => (changed.nodes.into_iter().map(|n| tree_item(n, &|_| true)).collect(), changed.marks, None),
                 Err(err) => (Vec::new(), Default::default(), Some(capitalize(&err))),
             };
             self.marks = Rc::new(marks);
@@ -1070,6 +1101,106 @@ impl DirView {
         cx.notify();
     }
 
+    /// Select row `ix` of the shown list and scroll it into view.
+    fn select_row(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.trees[self.mode].update(cx, |tree, cx| {
+            tree.set_selected_index(Some(ix), cx);
+            tree.scroll_to_item(ix, ScrollStrategy::Center);
+        });
+    }
+
+    /// `o` / Enter: expand or collapse a directory; open a file and go to it.
+    fn tree_open(&mut self, _: &TreeOpen, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_selected(true, window, cx);
+    }
+
+    /// `g o`: like `o`, but the tree keeps the keyboard.
+    fn tree_preview(&mut self, _: &TreePreview, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_selected(false, window, cx);
+    }
+
+    fn open_selected(&mut self, go_to_file: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.selected_file(cx) {
+            self.show_file(id, window, cx);
+            // A file that can't be shown has no editor to go to.
+            if go_to_file && self.message.is_none() {
+                self.editor.focus_handle(cx).focus(window, cx);
+            }
+            return;
+        }
+        let expanded = self.trees[self.mode].read(cx).selected_entry().map(|e| e.is_expanded());
+        // The tree only expands and collapses through its own arrow-key actions.
+        match expanded {
+            Some(true) => window.dispatch_action(Box::new(SelectLeft), cx),
+            Some(false) => window.dispatch_action(Box::new(SelectRight), cx),
+            None => {}
+        }
+    }
+
+    /// `p`: select the directory holding the selected row.
+    fn tree_parent(&mut self, _: &TreeParent, _: &mut Window, cx: &mut Context<Self>) {
+        let tree = self.trees[self.mode].read(cx);
+        if let Some(parent) = tree.selected_index().and_then(|ix| parent_row(tree, ix)) {
+            self.select_row(parent, cx);
+        }
+    }
+
+    /// `x`: select the directory holding the selected row and collapse it.
+    fn tree_close_parent(&mut self, _: &TreeCloseParent, window: &mut Window, cx: &mut Context<Self>) {
+        let tree = self.trees[self.mode].read(cx);
+        if let Some(parent) = tree.selected_index().and_then(|ix| parent_row(tree, ix)) {
+            self.select_row(parent, cx);
+            window.dispatch_action(Box::new(SelectLeft), cx);
+        }
+    }
+
+    fn tree_first(&mut self, _: &TreeFirst, _: &mut Window, cx: &mut Context<Self>) {
+        if row_count(self.trees[self.mode].read(cx)) > 0 {
+            self.select_row(0, cx);
+        }
+    }
+
+    fn tree_last(&mut self, _: &TreeLast, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(last) = row_count(self.trees[self.mode].read(cx)).checked_sub(1) {
+            self.select_row(last, cx);
+        }
+    }
+
+    /// `R`: read the shown list again. The all-files list keeps its open
+    /// directories and its selection where they still exist.
+    fn tree_refresh(&mut self, _: &TreeRefresh, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode == CHANGED_FILES {
+            return self.set_mode(CHANGED_FILES, window, cx);
+        }
+        let (nodes, status) = match (self.reload)() {
+            Ok(listing) => listing,
+            Err(err) => {
+                self.status = format!("codey: {err}").into();
+                return cx.notify();
+            }
+        };
+        let tree = self.trees[ALL_FILES].read(cx);
+        let open: std::collections::HashSet<SharedString> = (0..row_count(tree))
+            .filter_map(|i| tree.entry(i))
+            .filter(|e| e.is_folder() && e.is_expanded())
+            .map(|e| e.item().id.clone())
+            .collect();
+        let selected = tree.selected_entry().map(|e| e.item().id.clone());
+        let items: Vec<TreeItem> = nodes.into_iter().map(|n| tree_item(n, &|path| open.contains(path))).collect();
+        self.trees[ALL_FILES].update(cx, |tree, cx| {
+            tree.set_items(items, cx);
+            let ix = selected.and_then(|id| tree.index_of(&id)).unwrap_or(0);
+            tree.set_selected_index(Some(ix), cx);
+        });
+        // The status bar shows the file count only while no file is shown.
+        let status: SharedString = status.into();
+        if self.status == self.dir_status {
+            self.status = status.clone();
+        }
+        self.dir_status = status;
+        cx.notify();
+    }
+
     fn show_all_files(&mut self, _: &ShowAllFiles, window: &mut Window, cx: &mut Context<Self>) {
         self.set_mode(ALL_FILES, window, cx);
     }
@@ -1079,13 +1210,15 @@ impl DirView {
         self.set_mode(CHANGED_FILES, window, cx);
     }
 
-    /// Show the file selected in the tree, unless it's already the one shown.
-    /// Selecting a directory leaves the current file up.
-    fn show_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.trees[self.mode].read(cx).selected_entry().filter(|e| !e.is_folder()).map(|e| e.item().id.clone())
-        else {
-            return;
-        };
+    /// The path of the selected row, if it is a file.
+    fn selected_file(&self, cx: &App) -> Option<SharedString> {
+        self.trees[self.mode].read(cx).selected_entry().filter(|e| !e.is_folder()).map(|e| e.item().id.clone())
+    }
+
+    /// Open the file at `id` (relative to the directory), unless it's already
+    /// the one open. Moving the selection never opens a file; `o`, Enter, `g o`
+    /// and a click do.
+    fn show_file(&mut self, id: SharedString, window: &mut Window, cx: &mut Context<Self>) {
         if self.open.as_ref() == Some(&id) {
             return;
         }
@@ -1133,6 +1266,7 @@ impl Render for DirView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let marks = if self.mode == CHANGED_FILES { self.marks.clone() } else { Rc::default() };
+        let view = cx.entity().downgrade();
         let rows = tree(&self.trees[self.mode], move |ix, entry, _, _, cx| {
             let marker = if entry.is_folder() {
                 let icon = if entry.is_expanded() { IconName::ChevronDown } else { IconName::ChevronRight };
@@ -1143,14 +1277,22 @@ impl Render for DirView {
             let mark = marks.get(entry.item().id.as_ref()).map(|mark| {
                 div().flex_none().pr_2().text_xs().text_color(cx.theme().muted_foreground).child(mark.to_string())
             });
-            ListItem::new(ix).pl(px(6.) + TREE_INDENT * entry.depth() as f32).child(
+            let row = ListItem::new(ix).pl(px(6.) + TREE_INDENT * entry.depth() as f32).child(
                 h_flex()
                     .gap_1()
                     .text_sm()
                     .child(marker)
                     .child(div().flex_1().min_w_0().truncate().child(entry.item().label.clone()))
                     .children(mark),
-            )
+            );
+            if entry.is_folder() {
+                return row;
+            }
+            // Clicking a file opens it. The tree itself selects the row and keeps the keyboard.
+            let (view, id) = (view.clone(), entry.item().id.clone());
+            row.on_click(move |_, window, cx| {
+                let _ = view.update(cx, |this, cx| this.show_file(id.clone(), window, cx));
+            })
         })
         .scroll_bounce(false);
 
@@ -1187,6 +1329,13 @@ impl Render for DirView {
             .on_action(cx.listener(Self::show_all_files))
             .on_action(cx.listener(Self::show_changed_files))
             .on_action(cx.listener(Self::focus_file))
+            .on_action(cx.listener(Self::tree_open))
+            .on_action(cx.listener(Self::tree_preview))
+            .on_action(cx.listener(Self::tree_parent))
+            .on_action(cx.listener(Self::tree_close_parent))
+            .on_action(cx.listener(Self::tree_first))
+            .on_action(cx.listener(Self::tree_last))
+            .on_action(cx.listener(Self::tree_refresh))
             .on_action(cx.listener(|this, _: &ScrollLineDown, w, cx| this.vi(ViScroll::Line { down: true }, w, cx)))
             .on_action(cx.listener(|this, _: &ScrollLineUp, w, cx| this.vi(ViScroll::Line { down: false }, w, cx)))
             .on_action(cx.listener(|this, _: &HalfPageDown, w, cx| this.vi(ViScroll::HalfPage { down: true }, w, cx)))

@@ -21,6 +21,11 @@ fn out_dir(name: &str) -> PathBuf {
     dir
 }
 
+/// The file pane of a directory window: everything right of the tree.
+fn pane(image: &RgbaImage) -> RgbaImage {
+    image::imageops::crop_imm(image, 270, 0, image.width() - 270, image.height()).to_image()
+}
+
 /// A blank or single-colour frame means nothing was drawn.
 fn distinct_colours(image: &RgbaImage) -> usize {
     let mut colours: Vec<[u8; 4]> = image.pixels().map(|p| p.0).collect();
@@ -81,19 +86,36 @@ fn directory_shows_a_tree_and_opens_files() {
 
     let shot = |name: &str| image::open(out.join(format!("{name}.png"))).unwrap().to_rgba8();
     let (start, nested, rust, collapsed) = (shot("start"), shot("nested"), shot("rust"), shot("collapsed"));
+
+    // Moving the selection opens nothing; g o and a click do.
+    let moved = shot("moved");
+    assert!(moved != start, "j didn't move the selection");
+    assert!(distinct_colours(&moved) < distinct_colours(&nested), "moving onto docs/guide.md opened it");
+    assert!(pane(&shot("moved_again")) == pane(&nested), "moving onto alpha.rs changed the shown file");
+    assert!(pane(&rust) != pane(&nested), "clicking alpha.rs didn't open it");
     // Only the tree and a hint at first; the Rust file brings highlighting colours.
     assert!(distinct_colours(&rust) > distinct_colours(&start) + 50, "alpha.rs looks unhighlighted");
-    assert!(start != nested, "opening docs/guide.md changed nothing");
-    assert!(nested != rust, "opening alpha.rs changed nothing");
-    assert!(rust != collapsed, "clicking docs changed nothing");
-    // cmd-0 swaps the list for the changed files; the All tab swaps it back.
+
+    // Escape hands the keys to the file, and cmd-1 hands them back to the tree.
+    assert!(pane(&shot("in_file")) != pane(&rust), "j after Escape didn't move the file's cursor");
+    assert!(pane(&shot("back_in_tree")) == pane(&shot("in_file")), "k after cmd-1 went to the file");
+    assert!(shot("back_in_tree") != shot("in_file"), "k after cmd-1 didn't move the tree selection");
+    assert!(collapsed != shot("back_in_tree"), "clicking docs changed nothing");
+
+    // cmd-0 swaps the list for the changed files; cmd-1 and the All tab swap it back.
     assert!(shot("changed") != collapsed, "cmd-0 changed nothing");
     assert!(shot("changed_again") == shot("changed"), "a second cmd-0 toggled back");
     assert!(shot("all_again") != shot("changed"), "clicking the All tab changed nothing");
     assert!(shot("all_by_key") == shot("all_again"), "cmd-1 didn't return to the all-files list");
-    // Escape hands the keys to the file, and cmd-1 hands them back to the tree.
-    assert!(shot("in_file") != rust, "j after Escape didn't move the file's cursor");
-    assert!(shot("back_in_tree") == nested, "up after cmd-1 didn't select docs/guide.md");
+
+    // The vi / NERDTree keys.
+    assert!(shot("expanded_l") != shot("all_by_key"), "g g and l didn't expand docs");
+    assert!(shot("parent") == shot("expanded_l"), "p didn't go back to docs");
+    assert!(shot("closed") != shot("parent"), "x didn't collapse docs");
+    assert!(shot("refreshed") == shot("closed"), "R moved something in an unchanged directory");
+    assert!(shot("collapsed_h") == shot("closed"), "l then h didn't end collapsed");
+    assert!(pane(&shot("before_open")) == pane(&shot("closed")), "o on a directory changed the shown file");
+    assert!(pane(&shot("after_open")) != pane(&shot("before_open")), "o on a file didn't open it");
 }
 
 #[test]
