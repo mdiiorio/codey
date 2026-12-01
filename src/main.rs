@@ -1,0 +1,258 @@
+mod file;
+mod language;
+mod viewer;
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use clap::Parser;
+
+use crate::file::LoadedFile;
+
+/// A minimal native read-only source viewer.
+#[derive(Parser, Debug)]
+#[command(name = "codey", version, about)]
+struct Args {
+    /// File to show. Use `-` to read from stdin. `path:N` jumps to line N.
+    #[arg(value_name = "FILE")]
+    file: PathBuf,
+
+    /// Override language detection (e.g. rust, python, plain).
+    #[arg(long, value_name = "LANG", value_parser = parse_lang_arg)]
+    lang: Option<LangArg>,
+
+    /// Scroll to line N (1-based). Also accepted as `+N`.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    line: Option<u32>,
+}
+
+/// A validated `--lang` value; `LangArg(None)` is `plain`.
+/// (A newtype, because clap treats `Option<Option<T>>` as an optional value.)
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LangArg(Option<&'static str>);
+
+fn parse_lang_arg(s: &str) -> Result<LangArg, String> {
+    language::parse_lang(s).map(LangArg)
+}
+
+/// What to open, after applying the `path:N` rule.
+#[derive(Debug, PartialEq)]
+enum Target {
+    Stdin,
+    Path { path: PathBuf, line: Option<u32> },
+}
+
+fn main() -> ExitCode {
+    let args = Args::parse_from(rewrite_plus_line(std::env::args_os()));
+
+    let target = resolve_target(&args.file, |p| p.exists());
+    let (loaded, path_line) = match &target {
+        Target::Stdin => (file::load_reader(std::io::stdin().lock()), None),
+        Target::Path { path, line } => {
+            // Messages show the path as typed (minus any `:N` suffix).
+            (file::load_path(path, &path.to_string_lossy()), *line)
+        }
+    };
+    let loaded = match loaded {
+        Ok(f) => f,
+        Err(err) => {
+            let name = match &target {
+                Target::Stdin => "stdin".to_string(),
+                Target::Path { path, .. } => path.to_string_lossy().into_owned(),
+            };
+            eprintln!("codey: {name}: {err}");
+            return ExitCode::from(err.exit_code() as u8);
+        }
+    };
+
+    let detected = language::detect(loaded.path.as_deref(), loaded.first_line(), args.lang.map(|l| l.0));
+    let line_count = loaded.line_count();
+    let too_large = language::too_large_to_highlight(loaded.text.len(), line_count);
+
+    let config = viewer::ViewerConfig {
+        title: window_title(&loaded, too_large),
+        language: if too_large { None } else { detected },
+        language_display: language::display_name(detected),
+        line_count,
+        lossy: loaded.lossy,
+        highlighting_off: too_large && detected.is_some(),
+        initial_line: args.line.or(path_line),
+        text: loaded.text,
+    };
+
+    viewer::run(config);
+    ExitCode::SUCCESS
+}
+
+/// Turn `+N` into `--line=N` so clap can parse it.
+fn rewrite_plus_line(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    args.into_iter()
+        .enumerate()
+        .map(|(i, a)| match a.to_str() {
+            Some(s) if i > 0 && s.len() > 1 && s.starts_with('+') && s[1..].bytes().all(|b| b.is_ascii_digit()) => {
+                OsString::from(format!("--line={}", &s[1..]))
+            }
+            _ => a,
+        })
+        .collect()
+}
+
+/// Apply the `-` and `path:N` rules. `path:N` only applies when the whole
+/// argument doesn't exist but the part before the colon does.
+fn resolve_target(arg: &Path, exists: impl Fn(&Path) -> bool) -> Target {
+    if arg.as_os_str() == "-" {
+        return Target::Stdin;
+    }
+    if !exists(arg) {
+        if let Some(s) = arg.to_str() {
+            if let Some((head, tail)) = s.rsplit_once(':') {
+                if !head.is_empty() && !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(n) = tail.parse::<u32>() {
+                        if n > 0 && exists(Path::new(head)) {
+                            return Target::Path { path: PathBuf::from(head), line: Some(n) };
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Target::Path { path: arg.to_path_buf(), line: None }
+}
+
+/// `main.rs — ~/src/codey/src`, plus notes.
+fn window_title(f: &LoadedFile, too_large: bool) -> String {
+    let mut title = match &f.path {
+        None => f.name.clone(),
+        Some(path) => {
+            let name = path.file_name().map_or_else(|| f.name.clone(), |n| n.to_string_lossy().into_owned());
+            match path.parent() {
+                Some(parent) => format!("{name} — {}", tildify(parent)),
+                None => name,
+            }
+        }
+    };
+    if f.lossy {
+        title.push_str(" — (invalid UTF-8)");
+    }
+    if too_large {
+        title.push_str(" — (highlighting off: large file)");
+    }
+    title
+}
+
+fn tildify(path: &Path) -> String {
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        if let Ok(rest) = path.strip_prefix(&home) {
+            return if rest.as_os_str().is_empty() {
+                "~".into()
+            } else {
+                format!("~/{}", rest.display())
+            };
+        }
+    }
+    path.display().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os(v: &[&str]) -> Vec<OsString> {
+        v.iter().map(OsString::from).collect()
+    }
+
+    fn parse(v: &[&str]) -> Result<Args, clap::Error> {
+        Args::try_parse_from(rewrite_plus_line(os(v)))
+    }
+
+    #[test]
+    fn path_line_when_only_prefix_exists() {
+        let exists = |p: &Path| p == Path::new("src/main.rs");
+        assert_eq!(
+            resolve_target(Path::new("src/main.rs:40"), exists),
+            Target::Path { path: "src/main.rs".into(), line: Some(40) }
+        );
+    }
+
+    #[test]
+    fn path_line_not_applied_when_prefix_missing() {
+        assert_eq!(
+            resolve_target(Path::new("nope.rs:40"), |_| false),
+            Target::Path { path: "nope.rs:40".into(), line: None }
+        );
+    }
+
+    #[test]
+    fn real_filename_with_colon_wins() {
+        let exists = |p: &Path| p == Path::new("weird:12") || p == Path::new("weird");
+        assert_eq!(
+            resolve_target(Path::new("weird:12"), exists),
+            Target::Path { path: "weird:12".into(), line: None }
+        );
+    }
+
+    #[test]
+    fn non_numeric_suffix_is_a_path() {
+        let exists = |p: &Path| p == Path::new("C");
+        assert_eq!(
+            resolve_target(Path::new("C:foo"), exists),
+            Target::Path { path: "C:foo".into(), line: None }
+        );
+    }
+
+    #[test]
+    fn dash_is_stdin() {
+        assert_eq!(resolve_target(Path::new("-"), |_| false), Target::Stdin);
+    }
+
+    #[test]
+    fn plus_n_and_line_flag() {
+        let a = parse(&["codey", "+42", "x.rs"]).unwrap();
+        assert_eq!(a.line, Some(42));
+        let a = parse(&["codey", "--line", "7", "x.rs"]).unwrap();
+        assert_eq!(a.line, Some(7));
+        assert!(parse(&["codey", "--line", "0", "x.rs"]).is_err());
+    }
+
+    #[test]
+    fn line_flag_overrides_path_suffix() {
+        // main() uses `args.line.or(path_line)`; check the precedence directly.
+        let a = parse(&["codey", "--line", "5", "src/main.rs:40"]).unwrap();
+        let exists = |p: &Path| p == Path::new("src/main.rs");
+        let Target::Path { line: path_line, .. } = resolve_target(&a.file, exists) else { panic!() };
+        assert_eq!(a.line.or(path_line), Some(5));
+    }
+
+    #[test]
+    fn lang_flag() {
+        assert_eq!(parse(&["codey", "--lang", "rust", "x"]).unwrap().lang, Some(LangArg(Some("rust"))));
+        assert_eq!(parse(&["codey", "--lang", "plain", "x"]).unwrap().lang, Some(LangArg(None)));
+        let err = parse(&["codey", "--lang", "cobol", "x"]).unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+    }
+
+    #[test]
+    fn file_is_required() {
+        assert_eq!(parse(&["codey"]).unwrap_err().exit_code(), 2);
+    }
+
+    #[test]
+    fn title_format() {
+        let home = std::env::var("HOME").unwrap();
+        let f = LoadedFile {
+            name: "main.rs".into(),
+            path: Some(PathBuf::from(format!("{home}/src/codey/src/main.rs"))),
+            text: String::new(),
+            lossy: true,
+        };
+        assert_eq!(window_title(&f, false), "main.rs — ~/src/codey/src — (invalid UTF-8)");
+        let stdin = LoadedFile { name: "stdin".into(), path: None, text: String::new(), lossy: false };
+        assert_eq!(window_title(&stdin, false), "stdin");
+    }
+
+    #[test]
+    fn lang_flag_requires_a_value() {
+        assert_eq!(parse(&["codey", "x", "--lang"]).unwrap_err().exit_code(), 2);
+    }
+}
