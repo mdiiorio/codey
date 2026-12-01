@@ -3,12 +3,12 @@
 //! In a git repository the files come from git, so ignored files are left
 //! out. Anywhere else the directory is walked, skipping `.git`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::io;
 use std::path::Path;
 
-use crate::git;
+use crate::git::{self, ChangeKind, GitError};
 
 /// Most files a listing holds; the rest are dropped and `truncated` is set.
 pub const MAX_FILES: usize = 20_000;
@@ -61,6 +61,39 @@ pub fn list(dir: &Path) -> Result<Listing, DirError> {
     let truncated = paths.len() > MAX_FILES;
     paths.truncate(MAX_FILES);
     Ok(Listing { file_count: paths.len(), nodes: build(&paths), truncated, from_git })
+}
+
+/// The changed files under a directory, as a tree.
+#[derive(Debug, Default)]
+pub struct Changed {
+    pub nodes: Vec<Node>,
+    /// One letter per file path: `M` modified, `A` added, `R` renamed, `U` untracked.
+    pub marks: HashMap<String, char>,
+}
+
+/// The files under `dir` that differ from `HEAD`, plus untracked files that
+/// aren't ignored. Deleted files are left out: there is nothing to show.
+pub fn changed(dir: &Path) -> Result<Changed, GitError> {
+    // git reports paths from the repository root, which it gives without symlinks.
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let root = git::repo_root(&dir)?;
+    let mut marks = HashMap::new();
+    for change in git::changed_files(&root, &dir, Some(Path::new(".")))? {
+        let mark = match change.kind {
+            ChangeKind::Deleted => continue,
+            ChangeKind::Modified => 'M',
+            ChangeKind::Added => 'A',
+            ChangeKind::Renamed => 'R',
+            ChangeKind::Untracked => 'U',
+        };
+        let abs = root.join(change.path());
+        let Ok(rel) = abs.strip_prefix(&dir) else { continue };
+        let rel: Vec<_> = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect();
+        marks.insert(rel.join("/"), mark);
+    }
+    let mut paths: Vec<String> = marks.keys().cloned().collect();
+    paths.sort();
+    Ok(Changed { nodes: build(&paths), marks })
 }
 
 /// Drop what git lists but can't be opened as a file: deleted files and submodules.
@@ -197,6 +230,16 @@ mod tests {
     }
 
     #[test]
+    fn changed_outside_a_repository_is_an_error() {
+        let root = temp_dir("norepo");
+        // A temp dir could sit inside a repository on some machines; only check when it doesn't.
+        if git::repo_root(&root).is_err() {
+            assert!(changed(&root).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn missing_directory_is_an_error() {
         let err = list(Path::new("/no/such/codey/dir")).unwrap_err();
         assert_eq!(err.to_string(), "No such file or directory");
@@ -234,6 +277,21 @@ mod tests {
         // A subdirectory lists only its own files, relative to itself.
         let sub = list(&root.join("src")).unwrap();
         assert_eq!(outline(&sub.nodes), ["main.rs"]);
+
+        // Changed: the untracked file, a modified one and a staged new one; not the deleted one.
+        std::fs::write(root.join("src/main.rs"), "changed\n").unwrap();
+        // Not the deleted file's content, or git calls it a rename.
+        std::fs::write(root.join("src/new.rs"), "brand new\n").unwrap();
+        assert!(git(&["add", "src/new.rs"]));
+        let changed = changed(&root).unwrap();
+        assert_eq!(outline(&changed.nodes), ["src/", "src/main.rs", "src/new.rs", "untracked.rs"]);
+        assert_eq!(changed.marks["src/main.rs"], 'M');
+        assert_eq!(changed.marks["src/new.rs"], 'A');
+        assert_eq!(changed.marks["untracked.rs"], 'U');
+        assert_eq!(changed.marks.len(), 3);
+        // From a subdirectory, paths are relative to it and limited to it.
+        let sub = super::changed(&root.join("src")).unwrap();
+        assert_eq!(outline(&sub.nodes), ["main.rs", "new.rs"]);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

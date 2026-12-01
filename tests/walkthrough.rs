@@ -76,6 +76,9 @@ fn directory_shows_a_tree_and_opens_files() {
         assert!(line.contains("-> ok"), "{results}");
     }
 
+    // A key nothing handled means the keyboard focus was lost, as it once was on an empty changed list.
+    assert!(!results.contains("(not handled)"), "{results}");
+
     let shot = |name: &str| image::open(out.join(format!("{name}.png"))).unwrap().to_rgba8();
     let (start, nested, rust, collapsed) = (shot("start"), shot("nested"), shot("rust"), shot("collapsed"));
     // Only the tree and a hint at first; the Rust file brings highlighting colours.
@@ -83,6 +86,11 @@ fn directory_shows_a_tree_and_opens_files() {
     assert!(start != nested, "opening docs/guide.md changed nothing");
     assert!(nested != rust, "opening alpha.rs changed nothing");
     assert!(rust != collapsed, "clicking docs changed nothing");
+    // cmd-0 swaps the list for the changed files; the All tab swaps it back.
+    assert!(shot("changed") != collapsed, "cmd-0 changed nothing");
+    assert!(shot("changed_again") == shot("changed"), "a second cmd-0 toggled back");
+    assert!(shot("all_again") != shot("changed"), "clicking the All tab changed nothing");
+    assert!(shot("all_by_key") == shot("all_again"), "cmd-1 didn't return to the all-files list");
     // Escape hands the keys to the file, and cmd-1 hands them back to the tree.
     assert!(shot("in_file") != rust, "j after Escape didn't move the file's cursor");
     assert!(shot("back_in_tree") == nested, "up after cmd-1 didn't select docs/guide.md");

@@ -143,11 +143,21 @@ fn run_dir(path: &Path, args: &Args, script: viewer::Script) -> ExitCode {
     let title = dir_title(&root);
     let status = dir_status(&listing);
     let lang = args.lang.map(|l| l.0);
+    // Read again each time the changed-files tab is shown.
+    let changed_root = root.clone();
+    let changed = move || dir::changed(&changed_root).map_err(|e| e.to_string());
     let load = move |rel: &str| -> Result<viewer::ViewerConfig, String> {
         let loaded = file::load_path(&root.join(rel), rel).map_err(|e| e.to_string())?;
         Ok(viewer_config(loaded, lang, None))
     };
-    viewer::run_dir(viewer::DirConfig { title, status, nodes: listing.nodes, load: Box::new(load) }, script);
+    let config = viewer::DirConfig {
+        title,
+        status,
+        nodes: listing.nodes,
+        load: Box::new(load),
+        changed: Box::new(changed),
+    };
+    viewer::run_dir(config, script);
     ExitCode::SUCCESS
 }
 

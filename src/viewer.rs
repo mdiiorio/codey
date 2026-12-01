@@ -14,6 +14,7 @@ use gpui_kit::component::{
     list::ListItem,
     resizable::{h_resizable, resizable_panel},
     status_bar::StatusBar,
+    tab::{Tab, TabBar},
     tree::{TreeItem, TreeState, tree},
     h_flex, v_flex, Icon, IconName, Sizable as _,
 };
@@ -37,7 +38,8 @@ actions!(
         HalfPageUp,
         WordForward,
         BigWordForward,
-        FocusTree,
+        ShowAllFiles,
+        ShowChangedFiles,
         FocusFile,
     ]
 );
@@ -198,13 +200,15 @@ fn bind_keys(cx: &mut App) {
     ]);
     #[cfg(target_os = "macos")]
     cx.bind_keys([
-        KeyBinding::new("cmd-1", FocusTree, None),
+        KeyBinding::new("cmd-0", ShowChangedFiles, None),
+        KeyBinding::new("cmd-1", ShowAllFiles, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-q", Quit, None),
     ]);
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([
-        KeyBinding::new("ctrl-1", FocusTree, None),
+        KeyBinding::new("ctrl-0", ShowChangedFiles, None),
+        KeyBinding::new("ctrl-1", ShowAllFiles, None),
         KeyBinding::new("ctrl-w", CloseWindow, None),
         KeyBinding::new("ctrl-q", Quit, None),
         KeyBinding::new("alt-f4", CloseWindow, None),
@@ -938,8 +942,20 @@ impl Render for DiffView {
 // ---------------------------------------------------------------------------
 // Directory view
 
+/// `not a git repository` → `Not a git repository`.
+fn capitalize(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
 /// Loads a file by its path relative to the directory.
 pub type LoadFile = Box<dyn Fn(&str) -> Result<ViewerConfig, String>>;
+
+/// Lists the changed files under the directory, or says why it can't.
+pub type LoadChanged = Box<dyn Fn() -> Result<dir::Changed, String>>;
 
 pub struct DirConfig {
     /// Window title while no file is shown.
@@ -948,18 +964,31 @@ pub struct DirConfig {
     pub status: String,
     pub nodes: Vec<dir::Node>,
     pub load: LoadFile,
+    pub changed: LoadChanged,
 }
 
 /// Width the tree starts at, and each level's indent.
 const TREE_WIDTH: Pixels = px(260.);
 const TREE_INDENT: Pixels = px(14.);
 
-fn tree_item(node: dir::Node) -> TreeItem {
-    TreeItem::new(node.path, node.name).children(node.children.into_iter().map(tree_item))
+/// The tree's two lists, in tab order.
+const ALL_FILES: usize = 0;
+const CHANGED_FILES: usize = 1;
+
+fn tree_item(node: dir::Node, expanded: bool) -> TreeItem {
+    let children: Vec<TreeItem> = node.children.into_iter().map(|n| tree_item(n, expanded)).collect();
+    TreeItem::new(node.path, node.name).children(children).expanded(expanded)
 }
 
 pub struct DirView {
-    tree: Entity<TreeState>,
+    /// One tree per list, so each keeps its own selection and open directories.
+    trees: [Entity<TreeState>; 2],
+    /// Which list is shown: `ALL_FILES` or `CHANGED_FILES`.
+    mode: usize,
+    /// The change letter of each path in the changed list.
+    marks: Rc<std::collections::HashMap<String, char>>,
+    /// Shown in place of the changed list when it's empty or git failed.
+    changed_note: Option<SharedString>,
     editor: Entity<EditorState>,
     /// Relative path of the selected file, shown or not.
     open: Option<SharedString>,
@@ -970,27 +999,34 @@ pub struct DirView {
     dir_status: SharedString,
     status: SharedString,
     load: LoadFile,
-    _subscription: Subscription,
+    load_changed: LoadChanged,
+    _subscriptions: [Subscription; 2],
 }
 
 impl DirView {
     fn new(config: DirConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let DirConfig { title, status, nodes, load } = config;
+        let DirConfig { title, status, nodes, load, changed } = config;
         let message = if nodes.is_empty() { "No files" } else { "Select a file" };
 
-        let items: Vec<TreeItem> = nodes.into_iter().map(tree_item).collect();
-        let tree = cx.new(|cx| TreeState::new(cx).items(items));
+        let items: Vec<TreeItem> = nodes.into_iter().map(|n| tree_item(n, false)).collect();
+        let all = cx.new(|cx| TreeState::new(cx).items(items));
+        let changed_tree = cx.new(|cx| TreeState::new(cx));
+        let trees = [all, changed_tree];
         let editor = new_editor(String::new(), None, window, cx);
-        let subscription = cx.observe_in(&tree, window, |this, _, window, cx| this.show_selected(window, cx));
+        let subscriptions =
+            [0, 1].map(|i| cx.observe_in(&trees[i], window, |this, _, window, cx| this.show_selected(window, cx)));
 
         // Arrow keys work immediately, starting from the first row.
-        tree.update(cx, |tree, cx| tree.set_selected_index(Some(0), cx));
-        let focus = tree.focus_handle(cx);
+        trees[ALL_FILES].update(cx, |tree, cx| tree.set_selected_index(Some(0), cx));
+        let focus = trees[ALL_FILES].focus_handle(cx);
         window.defer(cx, move |window, cx| focus.focus(window, cx));
 
         let dir_status: SharedString = status.into();
         Self {
-            tree,
+            trees,
+            mode: ALL_FILES,
+            marks: Rc::default(),
+            changed_note: None,
             editor,
             open: None,
             message: Some(message.into()),
@@ -998,14 +1034,55 @@ impl DirView {
             status: dir_status.clone(),
             dir_status,
             load,
-            _subscription: subscription,
+            load_changed: changed,
+            _subscriptions: subscriptions,
         }
+    }
+
+    /// Show one of the two lists and give it the keyboard. The changed list is
+    /// read again every time it is shown.
+    fn set_mode(&mut self, mode: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if mode == CHANGED_FILES {
+            let (items, marks, note) = match (self.load_changed)() {
+                Ok(changed) if changed.nodes.is_empty() => (Vec::new(), Default::default(), Some("No changes".into())),
+                // Changed lists are short, so every directory starts open.
+                Ok(changed) => (changed.nodes.into_iter().map(|n| tree_item(n, true)).collect(), changed.marks, None),
+                Err(err) => (Vec::new(), Default::default(), Some(capitalize(&err))),
+            };
+            self.marks = Rc::new(marks);
+            self.changed_note = note.map(SharedString::from);
+            self.trees[CHANGED_FILES].update(cx, |tree, cx| {
+                tree.set_items(items, cx);
+                tree.set_selected_index(Some(0), cx);
+            });
+        }
+        self.mode = mode;
+        // Keep the shown file selected where the new list has it.
+        if let Some(open) = self.open.clone() {
+            self.trees[mode].update(cx, |tree, cx| {
+                tree.reveal_item(&open, ScrollStrategy::Center, cx);
+                if let Some(ix) = tree.index_of(&open) {
+                    tree.set_selected_index(Some(ix), cx);
+                }
+            });
+        }
+        self.trees[mode].update(cx, |tree, cx| tree.focus(window, cx));
+        cx.notify();
+    }
+
+    fn show_all_files(&mut self, _: &ShowAllFiles, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_mode(ALL_FILES, window, cx);
+    }
+
+    /// Pressed again while the changed list is up, this refreshes it.
+    fn show_changed_files(&mut self, _: &ShowChangedFiles, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_mode(CHANGED_FILES, window, cx);
     }
 
     /// Show the file selected in the tree, unless it's already the one shown.
     /// Selecting a directory leaves the current file up.
     fn show_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.tree.read(cx).selected_entry().filter(|e| !e.is_folder()).map(|e| e.item().id.clone())
+        let Some(id) = self.trees[self.mode].read(cx).selected_entry().filter(|e| !e.is_folder()).map(|e| e.item().id.clone())
         else {
             return;
         };
@@ -1033,10 +1110,6 @@ impl DirView {
         cx.notify();
     }
 
-    fn focus_tree(&mut self, _: &FocusTree, window: &mut Window, cx: &mut Context<Self>) {
-        self.tree.update(cx, |tree, cx| tree.focus(window, cx));
-    }
-
     fn focus_file(&mut self, _: &FocusFile, window: &mut Window, cx: &mut Context<Self>) {
         if self.message.is_none() {
             self.editor.focus_handle(cx).focus(window, cx);
@@ -1059,18 +1132,41 @@ impl DirView {
 impl Render for DirView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let rows = tree(&self.tree, |ix, entry, _, _, cx| {
+        let marks = if self.mode == CHANGED_FILES { self.marks.clone() } else { Rc::default() };
+        let rows = tree(&self.trees[self.mode], move |ix, entry, _, _, cx| {
             let marker = if entry.is_folder() {
                 let icon = if entry.is_expanded() { IconName::ChevronDown } else { IconName::ChevronRight };
                 Icon::new(icon).small().text_color(cx.theme().muted_foreground).into_any_element()
             } else {
                 div().size_4().into_any_element()
             };
+            let mark = marks.get(entry.item().id.as_ref()).map(|mark| {
+                div().flex_none().pr_2().text_xs().text_color(cx.theme().muted_foreground).child(mark.to_string())
+            });
             ListItem::new(ix).pl(px(6.) + TREE_INDENT * entry.depth() as f32).child(
-                h_flex().gap_1().text_sm().child(marker).child(div().truncate().child(entry.item().label.clone())),
+                h_flex()
+                    .gap_1()
+                    .text_sm()
+                    .child(marker)
+                    .child(div().flex_1().min_w_0().truncate().child(entry.item().label.clone()))
+                    .children(mark),
             )
         })
         .scroll_bounce(false);
+
+        let tabs = TabBar::new("tree-mode")
+            .segmented()
+            .small()
+            .selected_index(self.mode)
+            .on_click(cx.listener(|this, mode: &usize, window, cx| this.set_mode(*mode, window, cx)))
+            .child(Tab::new().label("All"))
+            .child(Tab::new().label("Changed"));
+        // The tree is drawn even when a note stands in for an empty list: it holds
+        // the keyboard focus, and keys reach this view only through a drawn element.
+        let note = self.changed_note.clone().filter(|_| self.mode == CHANGED_FILES).map(|note| {
+            div().flex_none().p_3().text_sm().text_color(theme.muted_foreground).child(note)
+        });
+        let list = v_flex().size_full().children(note).child(div().flex_1().min_h_0().child(rows));
 
         let file = match &self.message {
             Some(message) => div()
@@ -1088,7 +1184,8 @@ impl Render for DirView {
         v_flex()
             .size_full()
             .on_action(cx.listener(Self::close_window))
-            .on_action(cx.listener(Self::focus_tree))
+            .on_action(cx.listener(Self::show_all_files))
+            .on_action(cx.listener(Self::show_changed_files))
             .on_action(cx.listener(Self::focus_file))
             .on_action(cx.listener(|this, _: &ScrollLineDown, w, cx| this.vi(ViScroll::Line { down: true }, w, cx)))
             .on_action(cx.listener(|this, _: &ScrollLineUp, w, cx| this.vi(ViScroll::Line { down: false }, w, cx)))
@@ -1104,7 +1201,13 @@ impl Render for DirView {
                                 .size(TREE_WIDTH)
                                 .size_range(px(140.)..px(600.))
                                 .fixed()
-                                .child(div().size_full().py_1().bg(theme.sidebar).child(rows)),
+                                .child(
+                                    v_flex()
+                                        .size_full()
+                                        .bg(theme.sidebar)
+                                        .child(div().flex_none().p_1().child(tabs))
+                                        .child(div().flex_1().min_h_0().child(list)),
+                                ),
                         )
                         .child(resizable_panel().child(v_flex().size_full().child(file))),
                 ),

@@ -11,12 +11,21 @@ shot rust
 key escape          # focus the file
 key j               # the cursor moves down a line
 shot in_file
-key cmd-1           # focus the tree
+key cmd-1           # focus the tree (the all-files list)
 key up              # the selection moves to docs/guide.md, which opens
 wait 1
 shot back_in_tree
 key down            # alpha.rs again
 wait 1
-click 40 20         # collapse docs; alpha.rs stays shown
+click 40 47         # collapse docs (the first row, under the tabs); alpha.rs stays shown
 shot collapsed
+key cmd-0           # the changed-files list
+shot changed
+key cmd-0           # again: stays on the changed list
+shot changed_again
+click 25 16         # the All tab
+shot all_again
+key cmd-0
+key cmd-1           # back to all files by key
+shot all_by_key
 quit
