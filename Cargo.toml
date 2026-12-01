@@ -34,3 +34,6 @@ image = { version = "0.25", default-features = false, features = ["png"], option
 [features]
 # Dev-only script runner with screenshots (src/walkthrough.rs). Not for release builds.
 walkthrough = ["gpui-kit/test-support", "dep:image"]
+
+[profile.release]
+lto = "thin"
