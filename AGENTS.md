@@ -44,7 +44,7 @@ cargo build --features walkthrough
 - Output: `<out>/<name>.png` and `<out>/result.txt` with one `ok` or `failed:` line per command. Exit 0 if all succeeded, 1 if any failed, 2 if the script doesn't parse.
 - Read the PNGs to check the result. The window stays hidden and renders at 1x; set `CODEY_WALKTHROUGH_SHOW=1` to show it.
 - Highlighting finishes in the background and there is no signal for it, so start a script with a `wait`.
-- Screenshots are not pixel-identical between runs. Don't compare them byte for byte.
+- A scripted run turns on GPUI's reduced motion, so fades snap and repeat runs give identical PNGs on one machine. Wall-clock state can still differ if a `shot` lands on a boundary: the scrollbar hides 2 seconds after the last scroll. Whether PNGs match across machines is untested, so there are no stored reference images.
 - There is no mouse, scroll wheel or text input yet. Add a command in `src/walkthrough.rs` if you need one.
 - `walkthrough` turns on GPUI's `test-support` feature. Never enable it for a release build.
 

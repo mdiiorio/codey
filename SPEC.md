@@ -226,7 +226,7 @@ A build with the `walkthrough` feature accepts `--script <file>` and `--script-o
 | `shot <name>` | Draw the window and save it as `<name>.png`. |
 | `quit` | End the run. A script also ends after its last line. |
 
-The window stays hidden unless `CODEY_WALKTHROUGH_SHOW` is set. `tests/walkthrough.rs` runs `tests/walkthrough/smoke.txt` against a fixture and checks that every command succeeds, that each screenshot is highlighted (many distinct colours), and that page down and find each change the picture. Screenshots vary slightly between runs, so they are not compared to stored images.
+The window stays hidden unless `CODEY_WALKTHROUGH_SHOW` is set. `tests/walkthrough.rs` runs `tests/walkthrough/smoke.txt` against a fixture and checks that every command succeeds, that each screenshot is highlighted (many distinct colours), and that page down and find each change the picture. A scripted run turns on reduced motion so that fades (such as the scrollbar's) snap; without it a screenshot taken mid-fade differs from run to run. Repeat runs on one machine give identical screenshots. They are not compared to stored images, because that is untested across machines.
 
 **Manual acceptance:**
 1. `codey src/main.rs` opens a highlighted Rust file with line numbers and comes to the front.

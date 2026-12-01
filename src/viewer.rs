@@ -99,7 +99,12 @@ fn launch<V: Render + 'static>(
         };
         match script {
             #[cfg(feature = "walkthrough")]
-            Some(script) => crate::walkthrough::start(script, window, cx),
+            Some(script) => {
+                // Fades run on the wall clock, so a screenshot taken mid-fade differs
+                // from run to run. Reduced motion makes them snap.
+                cx.set_reduce_motion(true);
+                crate::walkthrough::start(script, window, cx);
+            }
             #[cfg(not(feature = "walkthrough"))]
             Some(never) => match never {},
             None => {

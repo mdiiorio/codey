@@ -54,8 +54,8 @@ fn smoke_script_takes_screenshots() {
         // Highlighted code has many colours; plain text would have few, a blank frame one.
         assert!(distinct_colours(image) > 50, "{name} looks blank or unhighlighted");
     }
-    // Each command must change what is drawn. Exact pixels are not compared:
-    // they vary slightly between runs.
+    // Each command must change what is drawn. There are no stored reference
+    // images: screenshots repeat exactly on one machine, but that is untested across machines.
     assert!(open != paged, "pagedown changed nothing");
     assert!(paged != find, "cmd-f changed nothing");
 }
