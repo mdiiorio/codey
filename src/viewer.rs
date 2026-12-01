@@ -8,8 +8,8 @@ use gpui_kit::component::{
     ActiveTheme, Theme,
     input::{
         GutterStyle,
-        Editor, EditorState, GutterColumn, GutterDecoration, GutterDecorationCollection, LineDecoration, LineDecorationCollection, LineDecorationProvider, MoveDown, MoveLeft,
-        MoveRight, MoveUp, OverviewRulerDecoration, OverviewRulerDecorationCollection, OverviewRulerLane, Position, RopeExt as _, Search, Spacer, SpacerProvider, TabSize, TextDecoration,
+        Editor, EditorState, GutterColumn, GutterDecoration, GutterDecorationCollection, LineDecoration, LineDecorationCollection, LineDecorationProvider, MoveLeft,
+        MoveRight, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, OverviewRulerDecoration, OverviewRulerDecorationCollection, OverviewRulerLane, Position, RopeExt as _, Search, Spacer, SpacerProvider, TabSize, TextDecoration,
         TextDecorationCollection,
     },
     list::ListItem,
@@ -40,6 +40,8 @@ actions!(
         HalfPageUp,
         WordForward,
         BigWordForward,
+        CursorDown,
+        CursorUp,
         ShowAllFiles,
         ShowChangedFiles,
         FocusFile,
@@ -190,8 +192,13 @@ fn bind_keys(cx: &mut App) {
     // editor's own ctrl-e (end of line) and ctrl-y (redo).
     cx.bind_keys([
         KeyBinding::new("h", MoveLeft, Some(EDITOR_CONTEXT)),
-        KeyBinding::new("j", MoveDown, Some(EDITOR_CONTEXT)),
-        KeyBinding::new("k", MoveUp, Some(EDITOR_CONTEXT)),
+        // Up and down keep a column of their own, so that the cursor can rest
+        // on a line's last character (see `BlockCursor`) and still return to
+        // its column on a longer line.
+        KeyBinding::new("j", CursorDown, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("k", CursorUp, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("down", CursorDown, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("up", CursorUp, Some(EDITOR_CONTEXT)),
         KeyBinding::new("l", MoveRight, Some(EDITOR_CONTEXT)),
         KeyBinding::new("ctrl-e", ScrollLineDown, Some(EDITOR_CONTEXT)),
         KeyBinding::new("ctrl-y", ScrollLineUp, Some(EDITOR_CONTEXT)),
@@ -462,22 +469,41 @@ fn pick_fonts(cx: &mut App) {
 struct BlockCursor {
     editor: Entity<EditorState>,
     decorations: TextDecorationCollection,
-    shown: Option<Range<usize>>,
+    /// The block at the end of a line, where there's no character to invert.
+    line_end: RangeDecorationCollection,
+    /// The character under the cursor, and whether it is a line's newline.
+    shown: Option<(Range<usize>, bool)>,
+    /// The character column up and down aim for, kept while they move the
+    /// cursor through shorter lines.
+    goal: Option<usize>,
+    /// Where the last up or down left the cursor. Any other move forgets `goal`.
+    moved_to: Option<usize>,
 }
 
 impl BlockCursor {
     fn new(editor: &Entity<EditorState>, cx: &mut App) -> Self {
-        let decorations = editor.update(cx, |state, cx| state.create_decorations_collection(Vec::new(), cx));
-        Self { editor: editor.clone(), decorations, shown: None }
+        let (decorations, line_end) = editor.update(cx, |state, cx| {
+            (state.create_decorations_collection(Vec::new(), cx), state.create_range_decorations_collection(Vec::new(), cx))
+        });
+        Self { editor: editor.clone(), decorations, line_end, shown: None, goal: None, moved_to: None }
     }
 
     /// Follow the cursor and focus. Cheap when nothing changed, so it can run
     /// on every notification from the editor.
     fn refresh(&mut self, window: &Window, cx: &mut App) {
-        let want = if self.editor.focus_handle(cx).is_focused(window) {
+        let focused = self.editor.focus_handle(cx).is_focused(window);
+        if focused && self.rest_on_line(cx) {
+            // Moving the cursor notifies again, and that refresh draws it.
+            return;
+        }
+        if self.moved_to != Some(self.editor.read(cx).cursor()) {
+            self.goal = None;
+            self.moved_to = None;
+        }
+        let want = if focused {
             let state = self.editor.read(cx);
             let at = state.cursor();
-            state.text().chars_at(at).next().filter(|&c| c != '\n').map(|c| at..at + c.len_utf8())
+            state.text().chars_at(at).next().map(|c| (at..at + c.len_utf8(), c == '\n'))
         } else {
             None
         };
@@ -486,7 +512,14 @@ impl BlockCursor {
         }
         self.shown = want.clone();
         match want {
-            Some(range) => {
+            // A newline has no glyph to invert: fill its cell instead.
+            Some((range, true)) => {
+                self.decorations.clear(cx);
+                let fill = RangeDecoration::new(range).with_style(RangeDecorationStyle::Fill).with_color(cx.theme().caret);
+                self.line_end.set(vec![fill], cx);
+            }
+            Some((range, false)) => {
+                self.line_end.clear(cx);
                 let theme = cx.theme();
                 let style = HighlightStyle {
                     color: Some(editor_background(theme)),
@@ -495,8 +528,62 @@ impl BlockCursor {
                 };
                 self.decorations.set(vec![TextDecoration::new(range, style)], cx);
             }
-            None => self.decorations.clear(cx),
+            None => {
+                self.decorations.clear(cx);
+                self.line_end.clear(cx);
+            }
         }
+    }
+
+    /// As in vi's normal mode, keep the cursor on its line's last character
+    /// rather than past it. Leaves a selection alone. Returns whether it moved.
+    fn rest_on_line(&mut self, cx: &mut App) -> bool {
+        let state = self.editor.read(cx);
+        if !state.selected_range().is_empty() {
+            return false;
+        }
+        let text = state.text();
+        let start = state.cursor();
+        let mut at = start;
+        loop {
+            let prev = previous_char(text, at);
+            if !vi::past_line_end(prev.map(|(_, c)| c), text.chars_at(at).next()) {
+                break;
+            }
+            at = prev.expect("past_line_end needs a character before").0;
+        }
+        if at == start {
+            return false;
+        }
+        // Keep up and down's column if they landed past the end.
+        if self.moved_to == Some(start) {
+            self.moved_to = Some(at);
+        }
+        self.editor.update(cx, |state, cx| state.set_selected_range(at..at, cx));
+        true
+    }
+
+    /// Move the cursor one line down or up, aiming for the column it had
+    /// before the run of up and down moves began. Stops at the first and last
+    /// lines (not counting the empty line after a final newline).
+    fn vertical(&mut self, down: bool, cx: &mut App) {
+        let state = self.editor.read(cx);
+        let text = state.text();
+        let here = text.offset_to_position(state.cursor());
+        let goal = self.goal.unwrap_or(here.character as usize);
+        let mut last = text.lines_len().saturating_sub(1);
+        if last > 0 && text.line_start_offset(last) == text.len() {
+            last -= 1;
+        }
+        let line = here.line as usize;
+        let line = if down { (line + 1).min(last) } else { line.saturating_sub(1) };
+        let start = text.line_start_offset(line);
+        let len = text.chars_at(start).take_while(|&c| c != '\n').count();
+        let column = vi::vertical_column(goal, len);
+        let to = start + text.chars_at(start).take(column).map(char::len_utf8).sum::<usize>();
+        self.goal = Some(goal);
+        self.moved_to = Some(to);
+        self.editor.update(cx, |state, cx| state.set_selected_range(to..to, cx));
     }
 
     /// Keep `block` in step with its editor's cursor and focus.
@@ -513,6 +600,20 @@ impl BlockCursor {
             cx.on_blur(&focus, window, move |view, window, cx| block(view).refresh(window, cx)),
         ]
     }
+}
+
+/// The character before `at` in `text`, with its offset.
+fn previous_char(text: &gpui_kit::base::input::Rope, at: usize) -> Option<(usize, char)> {
+    if at == 0 {
+        return None;
+    }
+    let pos = text.offset_to_position(at);
+    let from = if pos.character > 0 {
+        text.position_to_offset(&Position::new(pos.line, pos.character - 1))
+    } else {
+        at - 1 // the previous line's newline
+    };
+    text.chars_at(from).next().map(|c| (from, c))
 }
 
 /// The `Editor` element as codey shows it.
@@ -600,6 +701,10 @@ impl CodeyView {
     fn word(&mut self, big: bool, window: &mut Window, cx: &mut Context<Self>) {
         word_forward(&self.editor, big, window, cx);
     }
+
+    fn vertical(&mut self, down: bool, _: &mut Window, cx: &mut Context<Self>) {
+        self.block.vertical(down, cx);
+    }
 }
 
 impl Render for CodeyView {
@@ -613,6 +718,8 @@ impl Render for CodeyView {
             .on_action(cx.listener(|this, _: &HalfPageUp, w, cx| this.vi(ViScroll::HalfPage { down: false }, w, cx)))
             .on_action(cx.listener(|this, _: &WordForward, w, cx| this.word(false, w, cx)))
             .on_action(cx.listener(|this, _: &BigWordForward, w, cx| this.word(true, w, cx)))
+            .on_action(cx.listener(|this, _: &CursorDown, w, cx| this.vertical(true, w, cx)))
+            .on_action(cx.listener(|this, _: &CursorUp, w, cx| this.vertical(false, w, cx)))
             .child(editor_element(&self.editor, cx))
             .child(StatusBar::new().left(div().text_xs().child(self.status.clone())))
     }
@@ -984,6 +1091,13 @@ impl DiffView {
         }
     }
 
+    fn vertical(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = self.editors.iter().position(|e| e.focus_handle(cx).is_focused(window));
+        if let Some(i) = focused {
+            self.blocks[i].vertical(down, cx);
+        }
+    }
+
     fn close_window(&mut self, _: &CloseWindow, window: &mut Window, _: &mut Context<Self>) {
         window.remove_window();
     }
@@ -1055,6 +1169,8 @@ impl Render for DiffView {
             .on_action(cx.listener(|this, _: &HalfPageUp, w, cx| this.vi(ViScroll::HalfPage { down: false }, w, cx)))
             .on_action(cx.listener(|this, _: &WordForward, w, cx| this.word(false, w, cx)))
             .on_action(cx.listener(|this, _: &BigWordForward, w, cx| this.word(true, w, cx)))
+            .on_action(cx.listener(|this, _: &CursorDown, w, cx| this.vertical(true, w, cx)))
+            .on_action(cx.listener(|this, _: &CursorUp, w, cx| this.vertical(false, w, cx)))
             .child(h_flex().flex_1().min_h_0().w_full().child(self.pane(0, cx)).child(self.pane(1, cx)))
             .child(StatusBar::new().left(div().text_xs().child(self.status.clone())))
     }
@@ -1144,6 +1260,8 @@ pub struct DirView {
     load: LoadFile,
     reload: ReloadDir,
     load_changed: LoadChanged,
+    block: BlockCursor,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl DirView {
@@ -1156,6 +1274,8 @@ impl DirView {
         let changed_tree = cx.new(|cx| TreeState::new(cx));
         let trees = [all, changed_tree];
         let editor = new_editor(String::new(), None, window, cx);
+        let block = BlockCursor::new(&editor, cx);
+        let subscriptions = BlockCursor::subscribe(&editor, window, cx, |this: &mut Self| &mut this.block);
         // Arrow keys work immediately, starting from the first row.
         trees[ALL_FILES].update(cx, |tree, cx| tree.set_selected_index(Some(0), cx));
         let focus = trees[ALL_FILES].focus_handle(cx);
@@ -1177,6 +1297,8 @@ impl DirView {
             load,
             reload,
             load_changed: changed,
+            block,
+            _subscriptions: subscriptions,
         }
     }
 
@@ -1395,6 +1517,10 @@ impl DirView {
     fn word(&mut self, big: bool, window: &mut Window, cx: &mut Context<Self>) {
         word_forward(&self.editor, big, window, cx);
     }
+
+    fn vertical(&mut self, down: bool, _: &mut Window, cx: &mut Context<Self>) {
+        self.block.vertical(down, cx);
+    }
 }
 
 impl Render for DirView {
@@ -1480,6 +1606,8 @@ impl Render for DirView {
             .on_action(cx.listener(|this, _: &HalfPageUp, w, cx| this.vi(ViScroll::HalfPage { down: false }, w, cx)))
             .on_action(cx.listener(|this, _: &WordForward, w, cx| this.word(false, w, cx)))
             .on_action(cx.listener(|this, _: &BigWordForward, w, cx| this.word(true, w, cx)))
+            .on_action(cx.listener(|this, _: &CursorDown, w, cx| this.vertical(true, w, cx)))
+            .on_action(cx.listener(|this, _: &CursorUp, w, cx| this.vertical(false, w, cx)))
             .child(
                 div().flex_1().min_h_0().w_full().child(
                     h_resizable("dir-split")

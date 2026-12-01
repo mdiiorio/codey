@@ -58,6 +58,27 @@ pub fn next_word_start(chars: impl IntoIterator<Item = char>, big: bool) -> usiz
     last
 }
 
+/// Whether a cursor between `prev` and `at` (the characters before and under
+/// it; `None` at either end of the text) is past the end of its line and
+/// should step back one character. As in vi's normal mode, the cursor rests on
+/// a line's last character, never after it. An empty line keeps it on its
+/// newline. Apply repeatedly: from the empty line after a final newline the
+/// cursor steps onto that newline, then onto the last character before it.
+pub fn past_line_end(prev: Option<char>, at: Option<char>) -> bool {
+    match (prev, at) {
+        (Some(_), None) => true,
+        (Some(p), Some('\n')) => p != '\n',
+        _ => false,
+    }
+}
+
+/// The character column vertical movement lands on in a line of `len`
+/// characters (newline excluded), aiming for `goal`: as close as the line
+/// allows without going past its last character.
+pub fn vertical_column(goal: usize, len: usize) -> usize {
+    goal.min(len.saturating_sub(1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,5 +149,44 @@ mod tests {
     #[test]
     fn underscores_and_unicode_are_word_chars() {
         assert_eq!(stops("snake_case ünï-x", false), vec![11, 14, 15]);
+    }
+
+    /// Where the cursor comes to rest, stepping back from `at` in `text`.
+    fn rest(text: &str, mut at: usize) -> usize {
+        loop {
+            let prev = text[..at].chars().next_back();
+            if !past_line_end(prev, text[at..].chars().next()) {
+                return at;
+            }
+            at -= prev.unwrap().len_utf8();
+        }
+    }
+
+    #[test]
+    fn cursor_rests_on_the_last_character() {
+        // Mid-line and on a line's last character: stays.
+        assert_eq!(rest("abc\n", 1), 1);
+        assert_eq!(rest("abc\n", 2), 2);
+        // On the newline after "abc": back onto "c".
+        assert_eq!(rest("abc\ndef", 3), 2);
+        // Past the end without a final newline.
+        assert_eq!(rest("abc", 3), 2);
+        // The empty line after a final newline: back onto "c".
+        assert_eq!(rest("abc\n", 4), 2);
+        // Empty lines keep the cursor on their newline.
+        assert_eq!(rest("a\n\nb", 2), 2);
+        assert_eq!(rest("\nb", 0), 0);
+        assert_eq!(rest("a\n\n", 3), 2);
+        // Multibyte characters step back whole.
+        assert_eq!(rest("aé\n", 3), 1);
+        assert_eq!(rest("", 0), 0);
+    }
+
+    #[test]
+    fn vertical_moves_keep_within_the_line() {
+        assert_eq!(vertical_column(5, 10), 5);
+        assert_eq!(vertical_column(5, 3), 2);
+        assert_eq!(vertical_column(5, 0), 0);
+        assert_eq!(vertical_column(0, 0), 0);
     }
 }
