@@ -1,5 +1,5 @@
 # Browse tests/walkthrough/tree. Run by tests/walkthrough.rs.
-# Rows sit under the tab bar: the first at y 47, then every 31.
+# Rows sit under the tab bar: the first is centred at y 44, then every 24.
 wait 0.5
 shot start          # the first row, docs, is selected; no file yet
 key enter           # expand docs
@@ -11,7 +11,7 @@ wait 1
 shot nested
 key j               # select alpha.rs; guide.md stays shown
 shot moved_again
-click 60 109        # click alpha.rs: it opens
+click 60 92         # click alpha.rs (the third row): it opens
 wait 1.5            # let highlighting finish
 shot rust
 key escape          # focus the file
@@ -20,7 +20,7 @@ shot in_file
 key cmd-1           # focus the tree (the all-files list)
 key k               # up: selects docs/guide.md
 shot back_in_tree
-click 40 47         # collapse docs (the first row); alpha.rs stays shown
+click 40 44         # collapse docs (the first row); alpha.rs stays shown
 shot collapsed
 key cmd-0           # the changed-files list
 shot changed

@@ -137,7 +137,8 @@ Above **10 MB or 500K lines**, show the file as plain text even if a language wa
 - **Initial size:** 1000×720 logical px, centered. Minimum 400×300.
 - **Content:** one full-window read-only code editor:
   - Line numbers in a gutter
-  - Monospace font, 13 px: JetBrains Mono NL (JetBrains Mono without ligatures) if installed, otherwise the theme's monospace font (Menlo on macOS). Checked once at launch by resolving that one family (a few ms; listing all fonts takes about 50 ms). Only the code editors use it; the find box, headers and status bar keep the UI font.
+  - Monospace font, 13 px: JetBrains Mono NL (JetBrains Mono without ligatures) if installed, otherwise the theme's monospace font (Menlo on macOS). Checked once at launch by resolving that one family (a few ms; listing all fonts takes about 50 ms). Only the code editors use it.
+  - UI font (tree, tabs, find box, headers, status bar): Inter if installed, checked the same way; otherwise the theme's UI font (the system font).
   - Block cursor: the character under the cursor is drawn inverted (caret colour behind it, background colour as its ink). The editor only draws a thin caret, which sits at the block's left edge in the same colour. At the end of a line, and on an empty line, there is no character to invert, so only the thin caret shows. The block shows only while that editor has focus (in diff mode, only on the focused side). It doesn't blink.
   - No soft wrap; horizontal scrolling for long lines
   - Tab width 4
@@ -189,7 +190,7 @@ Typing, paste, cut, and undo do nothing.
 - **Tree keys** follow vi and NERDTree, and work only while the tree has the keyboard: j / k move down / up; l / h expand / collapse the selected directory; o or Enter toggles a directory or opens a file (above); g o opens a file without leaving the tree; p selects the parent directory and x selects and collapses it (both do nothing on a top-level row); g g and G select the first and last row; R reads the shown list again.
 - **Refresh:** R on the All list lists the directory again, keeping open directories and the selection where they still exist, and updates the file count. A failure shows `codey: <message>` in the status bar and keeps the old list. R on the Changed list reads it from git again, as ⌘0 does. The shown file is not re-read.
 - **At launch** the first row is selected, the tree has focus and no file is open: the right side says `Select a file` (or `No files` for an empty listing).
-- **Layout:** the tree is 260 px wide and keeps its width when the window resizes; drag the divider to resize it (140 to 600 px).
+- **Layout:** the tree is 260 px wide and keeps its width when the window resizes; drag the divider to resize it (140 to 600 px). Rows are compact, after JetBrains' project tree: 24 px high, 13 px text in the UI font, 19 px of indent per level, a chevron before each directory, and file names lined up with the names of the directories beside them.
 - **Language** is detected per file as usual; `--lang` applies to every file opened.
 - **Title:** `codey — ~/src` until a file is shown, then that file's normal title. **Status bar:** `18 files · ignored files hidden` (the note only when the list came from git) until a file is shown, then that file's normal status.
 
@@ -288,7 +289,7 @@ The window stays hidden unless `CODEY_WALKTHROUGH_SHOW` is set. `tests/walkthrou
 15. Scrolling either side (trackpad, wheel, scrollbar, PgUp/PgDn) moves the other in step, vertically and horizontally. This includes scrolling the left side right after launch, with the pointer already over it and not moved.
 16. An untracked file shows an empty left side; a deleted file an empty right side.
 17. F7 steps down through a file's changes and then on into the next file at its first change; Shift+F7 steps back up and into the previous file at its last change. Both sides stay level, and F7 at the last change of the last file does nothing.
-18. With JetBrains Mono NL installed, code is shown in it (otherwise in the theme's monospace font); the cursor is a block over the character under it.
+18. With JetBrains Mono NL installed, code is shown in it (otherwise in the theme's monospace font), and with Inter installed the tree, tabs and status bar are shown in it; the cursor is a block over the character under it.
 19. h/j/k/l move the cursor; w/W jump by word; / opens find; ⌃E/⌃Y scroll one line, the cursor staying put until it reaches the top or bottom edge, then riding along; ⌃D/⌃U scroll half a page with the cursor. In the find box (⌘F), typing h/j/k/l enters the letters. In diff mode both sides stay level.
 20. With several changed files, Alt+F7 shows the next one (title, headers, status "file N of M", highlighting and bands all change, scrolled to its first change) and Shift+Alt+F7 goes back; binary files are passed over; Alt+F7 at the last file does nothing.
 21. `codey --diff` outside a repo prints "not a git repository" and exits 1; in a clean repo it prints "no changes" and exits 1.

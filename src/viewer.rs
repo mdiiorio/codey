@@ -126,7 +126,7 @@ fn launch<V: Render + 'static>(
     // Without the bundled assets every icon (tree chevrons, the find bar's buttons) draws blank.
     gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
-        pick_code_font(cx);
+        pick_fonts(cx);
         bind_keys(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         // Closing the only window ends the process (macOS keeps apps alive otherwise).
@@ -337,22 +337,32 @@ fn word_forward(editor: &Entity<EditorState>, big: bool, window: &mut Window, cx
 /// Preferred code font, used when installed: JetBrains Mono without ligatures.
 const PREFERRED_FONT: &str = "JetBrains Mono NL";
 
+/// Preferred font for everything but code (tree, tabs, find box, headers,
+/// status bar), used when installed.
+const PREFERRED_UI_FONT: &str = "Inter";
+
 /// The font family the code editors use.
 struct CodeFont(SharedString);
 
 impl Global for CodeFont {}
 
-/// Use `PREFERRED_FONT` if the system has it, else the theme's monospace font.
-/// Resolving one family is much cheaper than listing every installed font
-/// (about 50 ms), and the editor would resolve it anyway to draw.
-fn pick_code_font(cx: &mut App) {
-    let preferred = font(PREFERRED_FONT);
+/// Whether the system has the font family `family`. Resolving one family is
+/// much cheaper than listing every installed font (about 50 ms).
+fn font_installed(family: &'static str, cx: &App) -> bool {
+    let wanted = font(family);
     let text = cx.text_system();
     // A font that fails to load resolves to a fallback, whose id maps back to
     // a different font.
-    let installed = text.get_font_for_id(text.resolve_font(&preferred)).as_ref() == Some(&preferred);
-    let family = if installed { PREFERRED_FONT.into() } else { cx.theme().mono_font_family.clone() };
-    cx.set_global(CodeFont(family));
+    text.get_font_for_id(text.resolve_font(&wanted)).as_ref() == Some(&wanted)
+}
+
+/// Use the preferred code and UI fonts where the system has them, else the theme's.
+fn pick_fonts(cx: &mut App) {
+    let code = if font_installed(PREFERRED_FONT, cx) { PREFERRED_FONT.into() } else { cx.theme().mono_font_family.clone() };
+    cx.set_global(CodeFont(code));
+    if font_installed(PREFERRED_UI_FONT, cx) {
+        Theme::global_mut(cx).font_family = PREFERRED_UI_FONT.into();
+    }
 }
 
 /// A block cursor. The editor only draws a thin caret, so the character under
@@ -989,9 +999,14 @@ pub struct DirConfig {
     pub changed: LoadChanged,
 }
 
-/// Width the tree starts at, and each level's indent.
+/// Width the tree starts at.
 const TREE_WIDTH: Pixels = px(260.);
-const TREE_INDENT: Pixels = px(14.);
+/// Tree row metrics, after JetBrains' project tree: compact rows, small text
+/// and a wide indent per level.
+const TREE_ROW_HEIGHT: Pixels = px(24.);
+const TREE_FONT_SIZE: Pixels = px(13.);
+const TREE_INDENT: Pixels = px(19.);
+const TREE_PADDING_LEFT: Pixels = px(12.);
 
 /// The tree's two lists, in tab order.
 const ALL_FILES: usize = 0;
@@ -1268,19 +1283,18 @@ impl Render for DirView {
         let marks = if self.mode == CHANGED_FILES { self.marks.clone() } else { Rc::default() };
         let view = cx.entity().downgrade();
         let rows = tree(&self.trees[self.mode], move |ix, entry, _, _, cx| {
-            let marker = if entry.is_folder() {
+            // The same box for both, so a file's name lines up with its sibling directories'.
+            let marker = div().flex_none().size_4().flex().items_center().justify_center().when(entry.is_folder(), |d| {
                 let icon = if entry.is_expanded() { IconName::ChevronDown } else { IconName::ChevronRight };
-                Icon::new(icon).small().text_color(cx.theme().muted_foreground).into_any_element()
-            } else {
-                div().size_4().into_any_element()
-            };
+                d.child(Icon::new(icon).small().text_color(cx.theme().muted_foreground))
+            });
             let mark = marks.get(entry.item().id.as_ref()).map(|mark| {
                 div().flex_none().pr_2().text_xs().text_color(cx.theme().muted_foreground).child(mark.to_string())
             });
-            let row = ListItem::new(ix).pl(px(6.) + TREE_INDENT * entry.depth() as f32).child(
+            let row = ListItem::new(ix).h(TREE_ROW_HEIGHT).py_0().pl(TREE_PADDING_LEFT + TREE_INDENT * entry.depth() as f32).child(
                 h_flex()
-                    .gap_1()
-                    .text_sm()
+                    .gap_1p5()
+                    .text_size(TREE_FONT_SIZE)
                     .child(marker)
                     .child(div().flex_1().min_w_0().truncate().child(entry.item().label.clone()))
                     .children(mark),
