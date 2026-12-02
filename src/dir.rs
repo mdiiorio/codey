@@ -71,6 +71,20 @@ pub struct Changed {
     pub marks: HashMap<String, char>,
 }
 
+/// The files of a tree in the order it lists them, for stepping from one
+/// file to the next. A node without children is a file.
+pub fn file_paths(nodes: &[Node]) -> Vec<String> {
+    let mut out = Vec::new();
+    for node in nodes {
+        if node.children.is_empty() {
+            out.push(node.path.clone());
+        } else {
+            out.extend(file_paths(&node.children));
+        }
+    }
+    out
+}
+
 /// The files under `dir` that differ from `HEAD`, plus untracked files that
 /// aren't ignored. Deleted files are left out: there is nothing to show.
 pub fn changed(dir: &Path) -> Result<Changed, GitError> {
@@ -212,6 +226,12 @@ mod tests {
             ["Docs/", "Docs/x.md", "src/", "src/a/", "src/a/deep.rs", "src/main.rs", "a.rs", "b.rs", "Zed.md"]
         );
         assert_eq!(tree[1].children[1].name, "main.rs");
+    }
+
+    #[test]
+    fn file_paths_follow_the_listed_order() {
+        let tree = build(&paths(&["b.rs", "src/main.rs", "Docs/x.md", "src/a/deep.rs"]));
+        assert_eq!(file_paths(&tree), ["Docs/x.md", "src/a/deep.rs", "src/main.rs", "b.rs"]);
     }
 
     #[test]

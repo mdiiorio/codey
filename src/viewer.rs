@@ -285,12 +285,17 @@ const GUTTER_GAP: f32 = 10.;
 /// scrollbar track. The strip appears with the first file that has marks
 /// (one in git) and then stays, so the text doesn't shift between files.
 #[derive(Default)]
-struct ChangeMarks(Option<(GutterDecorationCollection, OverviewRulerDecorationCollection)>);
+struct ChangeMarks {
+    shown: Option<(GutterDecorationCollection, OverviewRulerDecorationCollection)>,
+    /// Where each change starts, in byte offsets, for F7 / Shift+F7.
+    starts: Vec<usize>,
+}
 
 impl ChangeMarks {
     fn show(&mut self, editor: &Entity<EditorState>, marks: Option<&[diff::Mark]>, cx: &mut App) {
         let marks = marks.unwrap_or_default();
-        if self.0.is_none() && marks.is_empty() {
+        self.starts = marks.iter().map(|m| m.bytes.start).collect();
+        if self.shown.is_none() && marks.is_empty() {
             return;
         }
         let theme = cx.theme();
@@ -310,13 +315,13 @@ impl ChangeMarks {
             .iter()
             .map(|(r, c)| OverviewRulerDecoration::new(r.clone()).with_color(*c).with_lane(OverviewRulerLane::Left))
             .collect();
-        match &self.0 {
+        match &self.shown {
             Some((g, o)) => {
                 g.set(gutter, cx);
                 o.set(ruler, cx);
             }
             None => {
-                self.0 = Some(editor.update(cx, |state, cx| {
+                self.shown = Some(editor.update(cx, |state, cx| {
                     (
                         state.create_gutter_decorations_collection(gutter, cx),
                         state.create_overview_ruler_decorations_collection(ruler, cx),
@@ -325,6 +330,46 @@ impl ChangeMarks {
             }
         }
     }
+}
+
+/// The 0-based line each change starts on. The empty line after a final
+/// newline can't hold the cursor, so a removal at the end of the text is on
+/// the line above.
+fn change_lines(editor: &Entity<EditorState>, marks: &ChangeMarks, cx: &App) -> Vec<usize> {
+    let text = editor.read(cx).text();
+    let mut last = text.lines_len().saturating_sub(1);
+    if last > 0 && text.line_start_offset(last) == text.len() {
+        last -= 1;
+    }
+    marks.starts.iter().map(|&at| (text.offset_to_position(at).line as usize).min(last)).collect()
+}
+
+/// F7 / Shift+F7 outside diff mode: put the cursor on the first line of the
+/// next or previous change after or before the cursor's line. Returns false,
+/// doing nothing, past the last change (or before the first).
+fn jump_to_change(editor: &Entity<EditorState>, marks: &ChangeMarks, down: bool, window: &mut Window, cx: &mut App) -> bool {
+    let lines = change_lines(editor, marks, cx);
+    let here = editor.read(cx).cursor_position().line as usize;
+    match diff::step(&lines, here, down) {
+        Some(row) => {
+            place_line(editor, row as u32, window, cx);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Put the cursor on `row` (0-based), placed near the top like a `--line`
+/// target.
+fn place_line(editor: &Entity<EditorState>, row: u32, window: &mut Window, cx: &mut App) {
+    let Some(line_height) = editor.read(cx).line_height() else {
+        return;
+    };
+    editor.update(cx, |state, cx| {
+        state.set_cursor_position(Position::new(row, 0), window, cx);
+        let top = row.saturating_sub(LINE_CONTEXT_ABOVE) as f64;
+        state.set_scroll_y_f64(-top * f64::from(f32::from(line_height)), cx);
+    });
 }
 
 /// A vi scroll command.
@@ -720,7 +765,7 @@ fn editor_style_without_caret(cx: &App) -> InputEditorStyle {
 
 pub struct CodeyView {
     editor: Entity<EditorState>,
-    _marks: ChangeMarks,
+    marks: ChangeMarks,
     block: BlockCursor,
     status: SharedString,
     _subscriptions: Vec<Subscription>,
@@ -746,7 +791,7 @@ impl CodeyView {
 
         let block = BlockCursor::new(&editor, cx);
         let subscriptions = BlockCursor::subscribe(&editor, window, cx, |this: &mut Self| &mut this.block);
-        Self { editor, _marks: change_marks, block, status: status.into(), _subscriptions: subscriptions }
+        Self { editor, marks: change_marks, block, status: status.into(), _subscriptions: subscriptions }
     }
 
     /// Put the cursor on `line` (1-based) and scroll it near the top.
@@ -791,6 +836,10 @@ impl CodeyView {
     fn vertical(&mut self, down: bool, _: &mut Window, cx: &mut Context<Self>) {
         self.block.vertical(down, cx);
     }
+
+    fn change(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
+        jump_to_change(&self.editor, &self.marks, down, window, cx);
+    }
 }
 
 impl Render for CodeyView {
@@ -806,6 +855,8 @@ impl Render for CodeyView {
             .on_action(cx.listener(|this, _: &BigWordForward, w, cx| this.word(true, w, cx)))
             .on_action(cx.listener(|this, _: &CursorDown, w, cx| this.vertical(true, w, cx)))
             .on_action(cx.listener(|this, _: &CursorUp, w, cx| this.vertical(false, w, cx)))
+            .on_action(cx.listener(|this, _: &NextChange, w, cx| this.change(true, w, cx)))
+            .on_action(cx.listener(|this, _: &PreviousChange, w, cx| this.change(false, w, cx)))
             .child(editor_element(&self.editor, cx))
             .child(StatusBar::new().left(div().text_xs().child(self.status.clone())))
     }
@@ -1588,7 +1639,13 @@ impl DirView {
         if self.open.as_ref() == Some(&id) {
             return;
         }
-        match (self.load)(&id) {
+        let loaded = (self.load)(&id);
+        self.show_loaded(id, loaded, window, cx);
+    }
+
+    /// Show a file `load` has read, or why it couldn't.
+    fn show_loaded(&mut self, id: SharedString, loaded: Result<ViewerConfig, String>, window: &mut Window, cx: &mut Context<Self>) {
+        match loaded {
             Ok(config) => {
                 window.set_window_title(&config.title);
                 self.status = config.status().into();
@@ -1609,6 +1666,53 @@ impl DirView {
         }
         self.open = Some(id);
         cx.notify();
+    }
+
+    /// F7 / Shift+F7: the next or previous change in the open file, else the
+    /// first change of the next changed file (or the last of the previous
+    /// one). Also gives the file the keys, so the cursor shows where it went.
+    fn change(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let showing = self.open.is_some() && self.message.is_none();
+        if showing && jump_to_change(&self.editor, &self.change_marks, down, window, cx) {
+            self.editor.focus_handle(cx).focus(window, cx);
+            return;
+        }
+        // Read the list again, as showing it does, so it's current. This runs
+        // git, but only on a key press at the end of a file.
+        let Ok(changed) = (self.load_changed)() else {
+            return;
+        };
+        let files = dir::file_paths(&changed.nodes);
+        let here = self.open.as_ref().and_then(|open| files.iter().position(|f| f.as_str() == open.as_ref()));
+        let order: Vec<&String> = match (here, down) {
+            (Some(i), true) => files[i + 1..].iter().collect(),
+            (Some(i), false) => files[..i].iter().rev().collect(),
+            (None, true) => files.iter().collect(),
+            (None, false) => files.iter().rev().collect(),
+        };
+        // Pass over files that can't be shown or have no marks (binary, too
+        // large, or changed back since the list was read).
+        for path in order {
+            let Ok(config) = (self.load)(path) else { continue };
+            if config.marks.as_ref().is_none_or(|m| m.is_empty()) {
+                continue;
+            }
+            let id = SharedString::from(path.clone());
+            self.show_loaded(id.clone(), Ok(config), window, cx);
+            let lines = change_lines(&self.editor, &self.change_marks, cx);
+            let row = if down { lines.first() } else { lines.last() };
+            if let Some(&row) = row {
+                place_line(&self.editor, row as u32, window, cx);
+            }
+            self.trees[self.mode].update(cx, |tree, cx| {
+                tree.reveal_item(&id, ScrollStrategy::Center, cx);
+                if let Some(ix) = tree.index_of(&id) {
+                    tree.set_selected_index(Some(ix), cx);
+                }
+            });
+            self.editor.focus_handle(cx).focus(window, cx);
+            return;
+        }
     }
 
     fn focus_file(&mut self, _: &FocusFile, window: &mut Window, cx: &mut Context<Self>) {
@@ -1719,6 +1823,8 @@ impl Render for DirView {
             .on_action(cx.listener(|this, _: &BigWordForward, w, cx| this.word(true, w, cx)))
             .on_action(cx.listener(|this, _: &CursorDown, w, cx| this.vertical(true, w, cx)))
             .on_action(cx.listener(|this, _: &CursorUp, w, cx| this.vertical(false, w, cx)))
+            .on_action(cx.listener(|this, _: &NextChange, w, cx| this.change(true, w, cx)))
+            .on_action(cx.listener(|this, _: &PreviousChange, w, cx| this.change(false, w, cx)))
             .child(
                 div().flex_1().min_h_0().w_full().child(
                     h_resizable("dir-split")

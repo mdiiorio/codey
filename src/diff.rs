@@ -179,6 +179,12 @@ pub struct Mark {
     pub bytes: Range<usize>,
 }
 
+/// F7 / Shift+F7 over gutter marks: the first of `lines` (sorted, the line
+/// each change starts on) after `from`, or the last one before it.
+pub fn step(lines: &[usize], from: usize, down: bool) -> Option<usize> {
+    if down { lines.iter().copied().find(|&l| l > from) } else { lines.iter().rev().copied().find(|&l| l < from) }
+}
+
 /// The changes from `old` to `new` as gutter marks on `new`: lines added,
 /// lines modified (a change with lines on both sides), and places where lines
 /// were removed.
@@ -563,6 +569,19 @@ mod tests {
         assert_eq!(marks("a\n", ""), vec![(Deleted, 0..0)]);
         // An added empty line still covers its newline, so it isn't a boundary.
         assert_eq!(marks("a\nb\n", "a\n\nb\n"), vec![(Added, 2..3)]);
+    }
+
+    #[test]
+    fn step_moves_to_the_next_or_previous_change() {
+        let lines = [2, 5, 5, 9];
+        assert_eq!(step(&lines, 0, true), Some(2));
+        assert_eq!(step(&lines, 2, true), Some(5));
+        // From inside a change, down goes to the next one, up to its start.
+        assert_eq!(step(&lines, 6, true), Some(9));
+        assert_eq!(step(&lines, 6, false), Some(5));
+        assert_eq!(step(&lines, 9, true), None);
+        assert_eq!(step(&lines, 2, false), None);
+        assert_eq!(step(&[], 3, true), None);
     }
 
     #[test]
