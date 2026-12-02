@@ -203,22 +203,13 @@ fn window_bounds(memory: &Memory, kind: &str, default: Size<Pixels>, cx: &App) -
     }
 }
 
-/// Open the window and block until it closes. With `diff`, the diff pane
-/// is shown in place of the editor.
-pub fn run(config: ViewerConfig, diff: bool, memory: Memory, script: Script) {
-    let (title, kind, window_size) = if diff {
-        (config.diff_title.clone(), "diff", DIFF_WINDOW)
-    } else {
-        (config.title.clone(), "file", size(px(1000.), px(720.)))
-    };
-    launch(title, kind, window_size, memory, script, move |window, cx| CodeyView::new(config, diff, window, cx));
-}
-
 /// Open a directory window and block until it closes.
 pub fn run_dir(config: DirConfig, memory: Memory, script: Script) {
+    let dir_window = size(px(1280.), px(800.));
     let (title, kind, window_size) = match &config.start {
-        Some((_, file)) => (file.diff_title.clone(), "diff", DIFF_WINDOW),
-        None => (config.title.clone(), "dir", size(px(1280.), px(800.))),
+        Some(Start { file, diff: true, .. }) => (file.diff_title.clone(), "diff", DIFF_WINDOW),
+        Some(Start { file, .. }) => (file.title.clone(), "dir", dir_window),
+        None => (config.title.clone(), "dir", dir_window),
     };
     launch(title, kind, window_size, memory, script, move |window, cx| DirView::new(config, window, cx));
 }
@@ -1136,95 +1127,6 @@ fn diff_page(file: &ViewerConfig, base: &str, text: String) -> DiffPage {
     }
 }
 
-pub struct CodeyView {
-    pane: FilePane,
-    _subscriptions: Vec<Subscription>,
-}
-
-impl CodeyView {
-    fn new(config: ViewerConfig, diff_on: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (mut pane, subscriptions) = FilePane::new(window, cx, |this: &mut Self| &mut this.pane);
-        let initial_line = config.initial_line;
-        let line_count = config.line_count;
-        pane.diff_on = diff_on;
-        pane.load(config, false, window, cx);
-
-        // Focus the editor so selection, copy and find work immediately.
-        let focus = pane.focus_handle(cx);
-        window.defer(cx, move |window, cx| focus.focus(window, cx));
-
-        if let Some(line) = initial_line {
-            let last = line_count.max(1) as u32;
-            Self::scroll_to_line(pane.editor.clone(), line.min(last), window, cx, 0);
-        }
-        Self { pane, _subscriptions: subscriptions }
-    }
-
-    /// Put the cursor on `line` (1-based) and scroll it near the top.
-    /// The line height is only known after the first layout, so retry for a
-    /// few frames until it is.
-    fn scroll_to_line(
-        editor: Entity<EditorState>,
-        line: u32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        attempt: u32,
-    ) {
-        let line_height = editor.read(cx).line_height();
-        let Some(line_height) = line_height else {
-            if attempt < 30 {
-                cx.on_next_frame(window, move |_, window, cx| {
-                    Self::scroll_to_line(editor, line, window, cx, attempt + 1);
-                });
-            }
-            return;
-        };
-        let row = line - 1;
-        editor.update(cx, |state, cx| {
-            state.set_cursor_position(Position::new(row, 0), window, cx);
-            let top = row.saturating_sub(LINE_CONTEXT_ABOVE) as f64;
-            state.set_scroll_y_f64(-top * f64::from(f32::from(line_height)), cx);
-        });
-    }
-
-    fn close_window(&mut self, _: &CloseWindow, window: &mut Window, _: &mut Context<Self>) {
-        window.remove_window();
-    }
-
-    fn toggle_diff(&mut self, _: &ToggleDiff, window: &mut Window, cx: &mut Context<Self>) {
-        self.pane.toggle(window, cx);
-        if let Some(title) = self.pane.title() {
-            window.set_window_title(title);
-        }
-        cx.notify();
-    }
-}
-
-impl Render for CodeyView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .size_full()
-            .on_action(cx.listener(Self::close_window))
-            .on_action(cx.listener(Self::toggle_diff))
-            .on_action(cx.listener(|this, _: &ScrollLineDown, w, cx| this.pane.vi(ViScroll::Line { down: true }, w, cx)))
-            .on_action(cx.listener(|this, _: &ScrollLineUp, w, cx| this.pane.vi(ViScroll::Line { down: false }, w, cx)))
-            .on_action(cx.listener(|this, _: &HalfPageDown, w, cx| this.pane.vi(ViScroll::HalfPage { down: true }, w, cx)))
-            .on_action(cx.listener(|this, _: &HalfPageUp, w, cx| this.pane.vi(ViScroll::HalfPage { down: false }, w, cx)))
-            .on_action(cx.listener(|this, _: &WordForward, w, cx| this.pane.word(false, w, cx)))
-            .on_action(cx.listener(|this, _: &BigWordForward, w, cx| this.pane.word(true, w, cx)))
-            .on_action(cx.listener(|this, _: &CursorDown, w, cx| this.pane.vertical(true, w, cx)))
-            .on_action(cx.listener(|this, _: &CursorUp, w, cx| this.pane.vertical(false, w, cx)))
-            .on_action(cx.listener(|this, _: &NextChange, w, cx| {
-                this.pane.change(true, w, cx);
-            }))
-            .on_action(cx.listener(|this, _: &PreviousChange, w, cx| {
-                this.pane.change(false, w, cx);
-            }))
-            .child(self.pane.element(cx))
-            .child(StatusBar::new().left(div().text_xs().child(self.pane.status(cx).unwrap_or_default())))
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Diff pane
 
@@ -1665,9 +1567,17 @@ pub struct DirConfig {
     pub load: LoadFile,
     pub reload: ReloadDir,
     pub changed: LoadChanged,
-    /// `--diff`: a file (relative path, loaded) to open at launch with the
-    /// diff pane shown.
-    pub start: Option<(String, ViewerConfig)>,
+    /// A file to open at launch: `codey FILE`, or `--diff`.
+    pub start: Option<Start>,
+}
+
+/// A file, already loaded, to open and select at launch.
+pub struct Start {
+    /// Relative to the directory, with `/` separators.
+    pub path: String,
+    pub file: ViewerConfig,
+    /// Show it in the diff pane, at its first change.
+    pub diff: bool,
 }
 
 /// Width the tree starts at.
@@ -1764,13 +1674,19 @@ impl DirView {
             tree_width,
             _subscriptions: subscriptions,
         };
-        // `--diff`: the first changed file, its diff shown and selected in the tree.
+        // `codey FILE` or `--diff`: the file shown (as a diff with `--diff`),
+        // at its `--line` if any, selected in the tree and given the keys.
         let focus = match start {
-            Some((path, file)) => {
-                view.pane.diff_on = true;
+            Some(Start { path, file, diff }) => {
+                view.pane.diff_on = diff;
+                let line = file.initial_line.map(|line| line.min(file.line_count.max(1) as u32));
                 let id = SharedString::from(path);
                 view.show_loaded(id.clone(), Ok(file), false, window, cx);
                 view.select_in_tree(&id, cx);
+                if let Some(line) = line {
+                    let editor = view.pane.editor.clone();
+                    place_at(editor, line as usize - 1, 0, LINE_CONTEXT_ABOVE as f64, window, cx, 0);
+                }
                 view.pane.focus_handle(cx)
             }
             None => view.trees[ALL_FILES].focus_handle(cx),

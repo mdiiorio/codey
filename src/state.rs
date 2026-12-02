@@ -51,7 +51,7 @@ pub struct Frame {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
-    /// By kind of window: `file`, `dir`, `diff`.
+    /// By kind of window: `dir`, `diff` (and `file`, from older versions).
     pub windows: BTreeMap<String, Frame>,
     pub tree_width: Option<f32>,
 }

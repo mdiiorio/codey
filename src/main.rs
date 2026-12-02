@@ -21,8 +21,8 @@ use crate::file::LoadedFile;
 #[derive(Parser, Debug)]
 #[command(name = "codey", version, about)]
 struct Args {
-    /// File to show, or a directory to browse. Use `-` to read from stdin.
-    /// `path:N` jumps to line N.
+    /// File to show, or a directory to browse. A file opens in the tree of
+    /// its git repository (or its directory). `path:N` jumps to line N.
     /// With `--diff`, optional (default: the current directory).
     #[arg(value_name = "FILE", required_unless_present = "diff")]
     file: Option<PathBuf>,
@@ -62,9 +62,9 @@ fn parse_lang_arg(s: &str) -> Result<LangArg, String> {
 
 /// What to open, after applying the `path:N` rule.
 #[derive(Debug, PartialEq)]
-enum Target {
-    Stdin,
-    Path { path: PathBuf, line: Option<u32> },
+struct Target {
+    path: PathBuf,
+    line: Option<u32>,
 }
 
 fn main() -> ExitCode {
@@ -79,35 +79,43 @@ fn main() -> ExitCode {
     }
     let file = args.file.as_deref().expect("clap requires FILE without --diff");
 
-    let target = resolve_target(file, |p| p.exists());
-    if let Target::Path { path, .. } = &target {
-        if path.is_dir() {
-            return run_dir(path, &args, script);
+    let Target { path, line: path_line } = resolve_target(file, |p| p.exists());
+    if path.is_dir() {
+        if args.line.is_some() {
+            eprintln!("codey: --line needs a file, not a directory");
+            return ExitCode::from(2);
         }
+        return run_dir(&path, &args, script, None);
     }
-    let (loaded, path_line) = match &target {
-        Target::Stdin => (file::load_reader(std::io::stdin().lock()), None),
-        Target::Path { path, line } => {
-            // Messages show the path as typed (minus any `:N` suffix).
-            (file::load_path(path, &path.to_string_lossy()), *line)
-        }
-    };
-    let loaded = match loaded {
+    // Messages show the path as typed (minus any `:N` suffix).
+    let loaded = match file::load_path(&path, &path.to_string_lossy()) {
         Ok(f) => f,
         Err(err) => {
-            let name = match &target {
-                Target::Stdin => "stdin".to_string(),
-                Target::Path { path, .. } => path.to_string_lossy().into_owned(),
-            };
-            eprintln!("codey: {name}: {err}");
+            eprintln!("codey: {}: {err}", path.display());
             return ExitCode::from(err.exit_code() as u8);
         }
     };
-
+    let canonical = loaded.path.clone();
     let config = viewer_config(loaded, args.lang.map(|l| l.0), args.line.or(path_line));
-    let memory = memory(&script);
-    viewer::run(config, false, memory, script);
-    ExitCode::SUCCESS
+    run_file(&canonical, config, false, &args, script)
+}
+
+/// `codey FILE`: directory mode at the file's git repository (or, outside
+/// one, its directory), with the file open and selected in the tree.
+/// `path` is the file's canonical path.
+fn run_file(path: &Path, file: viewer::ViewerConfig, diff: bool, args: &Args, script: viewer::Script) -> ExitCode {
+    let (root, rel) = file_root(path);
+    run_dir(&root, args, script, Some(viewer::Start { path: rel, file, diff }))
+}
+
+/// The directory to list for the file at `path` (canonical), and the file's
+/// path relative to it with `/` separators.
+fn file_root(path: &Path) -> (PathBuf, String) {
+    let parent = path.parent().unwrap_or(Path::new("/"));
+    let root = git::repo_root(parent).ok().filter(|root| path.starts_with(root)).unwrap_or_else(|| parent.to_path_buf());
+    let rel = path.strip_prefix(&root).unwrap_or(path);
+    let rel: Vec<_> = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect();
+    (root, rel.join("/"))
 }
 
 /// The window frames and tree width saved by earlier runs, read before GPUI
@@ -123,10 +131,10 @@ fn memory(script: &viewer::Script) -> viewer::Memory {
 
 /// Everything the window shows for one loaded file.
 fn viewer_config(loaded: LoadedFile, lang: Option<Option<&'static str>>, initial_line: Option<u32>) -> viewer::ViewerConfig {
-    let detected = language::detect(loaded.path.as_deref(), loaded.first_line(), lang);
+    let detected = language::detect(Some(&loaded.path), loaded.first_line(), lang);
     let line_count = loaded.line_count();
     let too_large = language::too_large_to_highlight(loaded.text.len(), line_count);
-    let base = loaded.path.as_deref().and_then(git::head_text);
+    let base = git::head_text(&loaded.path);
     let marks = base.as_deref().map(|base| diff::gutter_marks(base, &loaded.text));
     viewer::ViewerConfig {
         title: window_title(&loaded, too_large, false),
@@ -145,17 +153,8 @@ fn viewer_config(loaded: LoadedFile, lang: Option<Option<&'static str>>, initial
 
 /// `codey <DIR>`: list the directory here, before GPUI starts. Files load
 /// later from the window, where an error is shown in place of the file.
-fn run_dir(path: &Path, args: &Args, script: viewer::Script) -> ExitCode {
-    run_dir_with(path, args, script, None)
-}
-
-/// `run_dir`, opening `start` (relative path and loaded file) at launch with
-/// the diff pane shown.
-fn run_dir_with(path: &Path, args: &Args, script: viewer::Script, start: Option<(String, viewer::ViewerConfig)>) -> ExitCode {
-    if args.line.is_some() {
-        eprintln!("codey: --line needs a file, not a directory");
-        return ExitCode::from(2);
-    }
+/// `start` is a file, already loaded, to open at launch.
+fn run_dir(path: &Path, args: &Args, script: viewer::Script, start: Option<viewer::Start>) -> ExitCode {
     let listing = match dir::list(path) {
         Ok(listing) => listing,
         Err(err) => {
@@ -243,10 +242,6 @@ fn run_diff(args: &Args, script: viewer::Script) -> ExitCode {
         ExitCode::from(err.exit_code() as u8)
     };
     let path = args.file.clone().unwrap_or_else(|| PathBuf::from("."));
-    if path.as_os_str() == "-" {
-        eprintln!("codey: --diff can't read from stdin");
-        return ExitCode::from(2);
-    }
     let lang = args.lang.map(|l| l.0);
     if path.is_dir() {
         let changed = match dir::changed(&path) {
@@ -262,10 +257,11 @@ fn run_diff(args: &Args, script: viewer::Script) -> ExitCode {
         let start = files.into_iter().find_map(|rel| {
             let loaded = file::load_path(&path.join(&rel), &rel).ok()?;
             let config = viewer_config(loaded, lang, None);
-            config.marks.as_ref().is_some_and(|m| !m.is_empty()).then_some((rel, config))
+            let changed = config.marks.as_ref().is_some_and(|m| !m.is_empty());
+            changed.then_some(viewer::Start { path: rel, file: config, diff: true })
         });
         return match start {
-            Some(start) => run_dir_with(&path, args, script, Some(start)),
+            Some(start) => run_dir(&path, args, script, Some(start)),
             None => fail(git::GitError::NothingShowable),
         };
     }
@@ -276,6 +272,7 @@ fn run_diff(args: &Args, script: viewer::Script) -> ExitCode {
             return ExitCode::from(err.exit_code() as u8);
         }
     };
+    let canonical = loaded.path.clone();
     let config = viewer_config(loaded, lang, None);
     match &config.marks {
         None => {
@@ -286,9 +283,7 @@ fn run_diff(args: &Args, script: viewer::Script) -> ExitCode {
         Some(marks) if marks.is_empty() => return fail(git::GitError::NoChanges),
         Some(_) => {}
     }
-    let memory = memory(&script);
-    viewer::run(config, true, memory, script);
-    ExitCode::SUCCESS
+    run_file(&canonical, config, true, args, script)
 }
 
 /// Turn `+N` into `--line=N` so clap can parse it.
@@ -304,39 +299,31 @@ fn rewrite_plus_line(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> 
         .collect()
 }
 
-/// Apply the `-` and `path:N` rules. `path:N` only applies when the whole
-/// argument doesn't exist but the part before the colon does.
+/// Apply the `path:N` rule: it only applies when the whole argument doesn't
+/// exist but the part before the colon does.
 fn resolve_target(arg: &Path, exists: impl Fn(&Path) -> bool) -> Target {
-    if arg.as_os_str() == "-" {
-        return Target::Stdin;
-    }
     if !exists(arg) {
         if let Some(s) = arg.to_str() {
             if let Some((head, tail)) = s.rsplit_once(':') {
                 if !head.is_empty() && !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
                     if let Ok(n) = tail.parse::<u32>() {
                         if n > 0 && exists(Path::new(head)) {
-                            return Target::Path { path: PathBuf::from(head), line: Some(n) };
+                            return Target { path: PathBuf::from(head), line: Some(n) };
                         }
                     }
                 }
             }
         }
     }
-    Target::Path { path: arg.to_path_buf(), line: None }
+    Target { path: arg.to_path_buf(), line: None }
 }
 
 /// `main.rs — ~/src/codey/src`, plus `— diff` with `diff`, plus notes.
 fn window_title(f: &LoadedFile, too_large: bool, diff: bool) -> String {
-    let mut title = match &f.path {
-        None => f.name.clone(),
-        Some(path) => {
-            let name = path.file_name().map_or_else(|| f.name.clone(), |n| n.to_string_lossy().into_owned());
-            match path.parent() {
-                Some(parent) => format!("{name} — {}", tildify(parent)),
-                None => name,
-            }
-        }
+    let name = f.path.file_name().map_or_else(|| f.name.clone(), |n| n.to_string_lossy().into_owned());
+    let mut title = match f.path.parent() {
+        Some(parent) => format!("{name} — {}", tildify(parent)),
+        None => name,
     };
     if diff {
         title.push_str(" — diff");
@@ -380,7 +367,7 @@ mod tests {
         let exists = |p: &Path| p == Path::new("src/main.rs");
         assert_eq!(
             resolve_target(Path::new("src/main.rs:40"), exists),
-            Target::Path { path: "src/main.rs".into(), line: Some(40) }
+            Target { path: "src/main.rs".into(), line: Some(40) }
         );
     }
 
@@ -388,7 +375,7 @@ mod tests {
     fn path_line_not_applied_when_prefix_missing() {
         assert_eq!(
             resolve_target(Path::new("nope.rs:40"), |_| false),
-            Target::Path { path: "nope.rs:40".into(), line: None }
+            Target { path: "nope.rs:40".into(), line: None }
         );
     }
 
@@ -397,7 +384,7 @@ mod tests {
         let exists = |p: &Path| p == Path::new("weird:12") || p == Path::new("weird");
         assert_eq!(
             resolve_target(Path::new("weird:12"), exists),
-            Target::Path { path: "weird:12".into(), line: None }
+            Target { path: "weird:12".into(), line: None }
         );
     }
 
@@ -406,13 +393,8 @@ mod tests {
         let exists = |p: &Path| p == Path::new("C");
         assert_eq!(
             resolve_target(Path::new("C:foo"), exists),
-            Target::Path { path: "C:foo".into(), line: None }
+            Target { path: "C:foo".into(), line: None }
         );
-    }
-
-    #[test]
-    fn dash_is_stdin() {
-        assert_eq!(resolve_target(Path::new("-"), |_| false), Target::Stdin);
     }
 
     #[test]
@@ -429,7 +411,7 @@ mod tests {
         // main() uses `args.line.or(path_line)`; check the precedence directly.
         let a = parse(&["codey", "--line", "5", "src/main.rs:40"]).unwrap();
         let exists = |p: &Path| p == Path::new("src/main.rs");
-        let Target::Path { line: path_line, .. } = resolve_target(a.file.as_deref().unwrap(), exists) else { panic!() };
+        let Target { line: path_line, .. } = resolve_target(a.file.as_deref().unwrap(), exists);
         assert_eq!(a.line.or(path_line), Some(5));
     }
 
@@ -451,13 +433,11 @@ mod tests {
         let home = std::env::var("HOME").unwrap();
         let f = LoadedFile {
             name: "main.rs".into(),
-            path: Some(PathBuf::from(format!("{home}/src/codey/src/main.rs"))),
+            path: PathBuf::from(format!("{home}/src/codey/src/main.rs")),
             text: String::new(),
             lossy: true,
         };
         assert_eq!(window_title(&f, false, false), "main.rs — ~/src/codey/src — (invalid UTF-8)");
-        let stdin = LoadedFile { name: "stdin".into(), path: None, text: String::new(), lossy: false };
-        assert_eq!(window_title(&stdin, false, false), "stdin");
     }
 
     #[test]
@@ -468,6 +448,26 @@ mod tests {
         assert_eq!(a.file.as_deref(), Some(Path::new("src")));
         assert!(parse(&["codey", "--diff", "--lang", "rust"]).is_ok());
         assert_eq!(parse(&["codey", "--diff", "--line", "3"]).unwrap_err().exit_code(), 2);
+    }
+
+    #[test]
+    fn file_root_is_the_repository_or_the_directory() {
+        let tmp = std::env::temp_dir().join(format!("codey-test-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("repo/src")).unwrap();
+        std::fs::create_dir_all(tmp.join("plain")).unwrap();
+        let tmp = std::fs::canonicalize(&tmp).unwrap();
+        let git = std::process::Command::new("git").arg("init").arg("-q").current_dir(tmp.join("repo")).status();
+        if git.is_ok_and(|s| s.success()) {
+            let (root, rel) = file_root(&tmp.join("repo/src/a.rs"));
+            assert_eq!((root, rel.as_str()), (tmp.join("repo"), "src/a.rs"));
+        }
+        // Outside a repository (assuming the temp directory isn't in one).
+        if git::repo_root(&tmp).is_err() {
+            let (root, rel) = file_root(&tmp.join("plain/b.rs"));
+            assert_eq!((root, rel.as_str()), (tmp.join("plain"), "b.rs"));
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

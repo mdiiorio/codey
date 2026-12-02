@@ -17,12 +17,11 @@ cargo install --path .
 ## Usage
 
 ```
-codey <FILE>                 # open a file
+codey <FILE>                 # open a file, in the tree of its git repo (or its directory)
 codey src/main.rs:40         # open scrolled to line 40
 codey +40 src/main.rs        # same; also --line 40
 codey --lang rust notes.txt  # override language detection (or --lang plain)
 codey .                      # browse a directory: file tree on the left
-cat foo.py | codey -         # read from stdin
 codey --diff                 # changed files in this git repo vs HEAD, side by side
 codey --diff src/            # same, limited to changes under src/
 ```

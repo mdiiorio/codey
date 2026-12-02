@@ -1,6 +1,6 @@
 # codey — Spec
 
-A minimal native desktop viewer that opens a source file in a window with syntax highlighting, or browses a directory with a file tree.
+A minimal native desktop viewer that browses a directory with a file tree and shows source files with syntax highlighting. Opening a file opens the tree of its repository with that file shown.
 
 ```
 codey <file>
@@ -40,9 +40,8 @@ codey --diff [path]
 ## CLI
 
 ```
-codey [OPTIONS] <FILE>
+codey [OPTIONS] <FILE>         # the file's repository (or directory), with the file open
 codey [OPTIONS] <DIR>          # browse a directory (see Directory mode)
-codey [OPTIONS] -              # read from stdin
 codey --diff [OPTIONS] [PATH]  # open with the diff against HEAD shown (see Diff pane)
 codey --help
 codey --version
@@ -52,10 +51,10 @@ codey --version
 |---|---|
 | `--lang <LANG>` | Override language detection. `LANG` is a name from the language table (e.g. `rust`, `python`) or `plain`. An unknown name is a usage error (exit 2) that lists the valid names. |
 | `--line <N>`, `+N` | Scroll to line `N` (1-based) and put it near the top of the view. Clamp to the last line if `N` is past the end. With a directory it is a usage error (exit 2). |
-| `--diff` | Open with the diff pane shown (see Diff pane). `FILE` becomes optional and defaults to `.`. Can't be combined with `--line` (exit 2) or `-` (exit 2). |
+| `--diff` | Open with the diff pane shown (see Diff pane). `FILE` becomes optional and defaults to `.`. Can't be combined with `--line` (exit 2). |
 
 - `FILE` is required, except with `--diff`. Relative paths resolve against the current working directory.
-- `-` reads the whole of stdin, then applies the same validation as a file (size limit, binary check, decoding). The title is `stdin`.
+- **A file opens in directory mode** (see Directory mode), not in a window of its own: the directory listed is the root of the git repository holding the file or, outside a repository (or if git isn't installed), the file's own directory. The file is open, selected in the All list (its parent directories expanded), scrolled to its `--line` if one was given, and has the keyboard. A file the list doesn't hold (an ignored file, or one past the 20,000-file limit) still opens; the tree then keeps its first row selected. There is no stdin input: `-` is a path like any other.
 - **`path:N` shorthand:** if `FILE` doesn't exist as given, but ends in `:N` (N all digits) and the part before the colon does exist, treat it as `--line N` on that path. This makes `grep -n` output pasteable while keeping filenames that contain colons, and Windows drive letters, working. If both `--line` and `:N` are given, `--line` wins.
 - The process **blocks** until the window closes, then exits `0`. This supports `git difftool` and `$EDITOR`-style use.
   - Quit the app when the window closes. On macOS, GPUI doesn't do this by default.
@@ -73,11 +72,11 @@ codey --version
 
 ## File loading
 
-Done in `main` before GPUI starts. `file.rs` validates **bytes plus a display name**, so files and stdin share one code path.
+Done in `main` before GPUI starts, for the file given on the command line; files opened from the tree go through the same steps (see Directory mode).
 
 1. Keep the path exactly as the user typed it for error messages. Then resolve it against the working directory (applying the `path:N` rule above).
 2. If it is a directory, open Directory mode instead. Reject it if it doesn't exist or can't be read. Show the path as typed: `codey: src/foo.rs: No such file or directory`.
-3. Reject files larger than **64 MB** (exit 3). For stdin, stop reading once past the limit.
+3. Reject files larger than **64 MB** (exit 3).
 4. Canonicalize the path (used only for the window title).
 5. Read the bytes. Treat the content as **binary** if the first 8 KB contain a NUL byte, and reject it (exit 3): `codey: image.png: binary file not shown`.
 6. Strip a UTF-8 BOM if present.
@@ -95,8 +94,6 @@ In order:
    - Take the interpreter from `#!/path/to/interp` or `#!/usr/bin/env [-S] interp`, skipping env flags and `VAR=value` assignments.
    - Use the basename and strip a trailing version (`python3`, `python3.12` → `python`).
 5. Otherwise **plain text** (no highlighting, still fully functional).
-
-For stdin, only `--lang` and the shebang apply.
 
 v1 languages. The `--lang` name is the gpui-component highlighter id.
 
@@ -133,11 +130,11 @@ Above **10 MB or 500K lines**, show the file as plain text even if a language wa
 
 ## Window & UI
 
-- **Title:** the file name, then an em dash, then the parent directory, e.g. `main.rs — ~/src/codey/src`. Use `~` for the home directory. For stdin, `stdin`.
-- **Initial size:** 1000×720 logical px, centered (1280×800 for a directory, 1400×800 with `--diff`), unless an earlier run saved one (see Remembered between runs). Minimum 400×300.
-- **Content:** one full-window read-only code editor:
+- **Title:** the file name, then an em dash, then the parent directory, e.g. `main.rs — ~/src/codey/src`. Use `~` for the home directory. Before a file is shown, the directory's title (see Directory mode).
+- **Initial size:** 1280×800 logical px, centered (1400×800 with `--diff`), unless an earlier run saved one (see Remembered between runs). Minimum 400×300.
+- **Content:** the file tree (see Directory mode) and a read-only code editor:
   - Line numbers in a gutter
-  - Change marks in the gutter, between the line numbers and the text, for a file in a git repository: how the file on disk differs from `HEAD` (staged and unstaged together, like `git diff HEAD`). A green bar beside added lines, a blue bar beside modified ones (a change with lines on both sides), and a short red mark on the boundary where lines were removed. The same colours mark the changes on the scrollbar track, in its left third. The comparison is line based, as in the diff pane, and taken when the file is loaded. A file `HEAD` doesn't have (new, untracked or no commits yet) is all added. There are no marks, and no strip for them, outside a repository, for an ignored file, for stdin, if git is missing or fails, or if the `HEAD` version is binary or over 64 MB. Rename detection doesn't apply, so a renamed file is all added. In directory mode the strip stays once a file with marks has been shown, so the text doesn't shift between files. The diff pane doesn't show them; its bands already mark the changes. F7 moves the cursor to the first line of the next change below the cursor's line and Shift+F7 to the previous one above it (from inside a change, its own first line), placed near the top like a `--line` target; a removal is reached on the line below it, or the last line at the end of the file. In directory mode, past the last change F7 opens the next file of the Changed list (in the order it lists them) at its first change, and before the first change Shift+F7 opens the previous file at its last change, selecting it in the shown tree; the list is read from git again for this, and files that can't be shown or have no marks are passed over. With no file open, F7 starts at the first changed file and Shift+F7 at the last. At the last change of the last file (or the first of the first) the key does nothing, as it does past the ends of a single file. In directory mode it also gives the file the keys, even from the tree. While the diff pane is shown, F7 / Shift+F7 step through its changes instead (see Diff pane), and on into other files the same way.
+  - Change marks in the gutter, between the line numbers and the text, for a file in a git repository: how the file on disk differs from `HEAD` (staged and unstaged together, like `git diff HEAD`). A green bar beside added lines, a blue bar beside modified ones (a change with lines on both sides), and a short red mark on the boundary where lines were removed. The same colours mark the changes on the scrollbar track, in its left third. The comparison is line based, as in the diff pane, and taken when the file is loaded. A file `HEAD` doesn't have (new, untracked or no commits yet) is all added. There are no marks, and no strip for them, outside a repository, for an ignored file, if git is missing or fails, or if the `HEAD` version is binary or over 64 MB. Rename detection doesn't apply, so a renamed file is all added. In directory mode the strip stays once a file with marks has been shown, so the text doesn't shift between files. The diff pane doesn't show them; its bands already mark the changes. F7 moves the cursor to the first line of the next change below the cursor's line and Shift+F7 to the previous one above it (from inside a change, its own first line), placed near the top like a `--line` target; a removal is reached on the line below it, or the last line at the end of the file. Past the last change F7 opens the next file of the Changed list (in the order it lists them) at its first change, and before the first change Shift+F7 opens the previous file at its last change, selecting it in the shown tree; the list is read from git again for this, and files that can't be shown or have no marks are passed over. With no file open, F7 starts at the first changed file and Shift+F7 at the last. At the last change of the last file (or the first of the first) the key does nothing, as it does past the ends of a file outside git. It also gives the file the keys, even from the tree. While the diff pane is shown, F7 / Shift+F7 step through its changes instead (see Diff pane), and on into other files the same way.
   - Monospace font, 13 px: JetBrains Mono NL (JetBrains Mono without ligatures) if installed, otherwise the theme's monospace font (Menlo on macOS). Checked once at launch by resolving that one family (a few ms; listing all fonts takes about 50 ms). Only the code editors use it.
   - UI font (tree, tabs, find box, headers, status bar): Inter if installed, checked the same way; otherwise the theme's UI font (the system font).
   - Block cursor: the character under the cursor is drawn inverted (caret colour behind it, background colour as its ink). The editor only draws a thin caret, which sits at the block's left edge in the same colour. As in vi's normal mode, the cursor rests on a character, never past the end of a line: whatever puts it after a line's last character (End, →, a click past the text, ⌘↓) leaves it on that character instead, and the empty line after a final newline can't be reached. On an empty line it sits on the newline, whose cell is filled in the caret colour. On a tab, which spans several cells, the block is one cell wide at the tab's last column, as in vi, and the thin caret is hidden. A selection (shift+arrows, the mouse) can still end after a line. The block shows in every editor, including both sides of the diff pane. The block shows only while that editor has focus (in the diff pane, only on the focused side). It doesn't blink.
@@ -180,18 +177,18 @@ Typing, paste, cut, and undo do nothing.
 
 ## Directory mode
 
-`codey <DIR>` (for example `codey .`) opens a window with a file tree on the left and the selected file on the right.
+`codey <DIR>` (for example `codey .`) opens a window with a file tree on the left and the selected file on the right. `codey <FILE>` opens the same window for the file's repository (see CLI).
 
 - **Which files:** inside a git repository the list comes from git: tracked files plus untracked ones that aren't ignored, limited to `DIR`. Files deleted from the working tree and submodules are left out. Outside a repository (or if git isn't installed) the directory is walked; `.git` is skipped, symlinks to directories are not followed, and unreadable subdirectories are skipped. Either way, a directory with no files in it is not shown.
 - **Limit:** at most 20,000 files are listed. Past that the status bar says `first 20000 files shown`.
 - **Order:** directories first, then files, each sorted by name ignoring case. Directories start collapsed.
-- **Loading:** the listing runs in `main` before GPUI starts. A directory that can't be read prints `codey: <path>: <message>` and exits 1. The list is taken at launch and again on R.
-- **Opening a file:** moving the selection never opens a file. `o` or Enter on a file opens it and gives the file the keyboard; `g o` opens it and leaves the keyboard in the tree; clicking a file opens it. The file is read with the same validation and decoding as a single file. One that can't be shown (binary, over 64 MB, unreadable) can't use exit codes, so its message replaces the editor: `image.png: binary file not shown`. Clicking a directory expands or collapses it.
+- **Loading:** the listing runs in `main` before GPUI starts (for `codey <FILE>`, after the file has loaded, so the file's errors come first). A directory that can't be read prints `codey: <path>: <message>` and exits 1. The list is taken at launch and again on R.
+- **Opening a file:** moving the selection never opens a file. `o` or Enter on a file opens it and gives the file the keyboard; `g o` opens it and leaves the keyboard in the tree; clicking a file opens it. The file is read with the same validation and decoding as one given on the command line. One that can't be shown (binary, over 64 MB, unreadable) can't use exit codes, so its message replaces the editor: `image.png: binary file not shown`. Clicking a directory expands or collapses it.
 - **Two lists:** a tab bar above the tree switches between **All** (the list above) and **Changed**. The two tabs share the panel's width equally and the shown one is underlined. ⌘1 shows All and ⌘0 shows Changed (Ctrl+1 / Ctrl+0 elsewhere); clicking a tab does the same. Neither key toggles: pressed while its list is already up, it gives the tree the keyboard, and ⌘0 also refreshes the changed list. All is shown first. Showing a list gives the tree the keyboard and keeps the open file; if the new list contains it, it is selected there (expanding its parent directories), otherwise the first row is selected.
 - **Changed** lists the files under `DIR` that differ from `HEAD`, staged and unstaged together, plus untracked files that aren't ignored, without deleted files. Each file has a letter on the right: `M` modified, `A` added, `R` renamed, `U` untracked. Every directory starts expanded. The list is read from git each time it is shown, so switching away and back refreshes it. With nothing to list it says `No changes`; outside a repository, `Not a git repository`; if git fails, git's message. Opening a file shows the working-tree file with its change marks in the gutter, or its diff while the diff pane is on.
 - **Tree keys** follow vi and NERDTree, and work only while the tree has the keyboard: j / k move down / up, like the arrow keys, and stop at the last and first rows instead of wrapping around; l / h expand / collapse the selected directory; o or Enter toggles a directory or opens a file (above); g o opens a file without leaving the tree; p selects the parent directory and x selects and collapses it (both do nothing on a top-level row); g g and G select the first and last row; R reads the shown list again.
 - **Refresh:** R on the All list lists the directory again, keeping open directories and the selection where they still exist, and updates the file count. A failure shows `codey: <message>` in the status bar and keeps the old list. R on the Changed list reads it from git again, as ⌘0 does. The shown file is not re-read.
-- **At launch** the first row is selected, the tree has focus and no file is open: the right side says `Select a file` (or `No files` for an empty listing).
+- **At launch** (for `codey <DIR>`) the first row is selected, the tree has focus and no file is open: the right side says `Select a file` (or `No files` for an empty listing).
 - **Layout:** the tree is 260 px wide (or its saved width, see Remembered between runs) and keeps its width when the window resizes; drag the divider to resize it (140 to 600 px). Rows are compact, after JetBrains' project tree: 24 px high, 13 px text in the UI font, 19 px of indent per level, a chevron before each directory, and file names lined up with the names of the directories beside them.
 - **Language** is detected per file as usual; `--lang` applies to every file opened.
 - **Changed files:** ⌥F7 / ⇧⌥F7 open the next / previous file of the Changed list after the open one (in the order it lists them, read from git again), at its first change, passing over files that can't be shown or have no marks, and select it in the shown tree. With no file open they start at the first / last. At either end they do nothing.
@@ -199,17 +196,17 @@ Typing, paste, cut, and undo do nothing.
 
 ## Diff pane
 
-⌘D (Ctrl+Shift+D elsewhere) replaces the editor with the diff pane: the shown file's `HEAD` version on the left, the working tree on the right. ⌘D again brings the editor back. It works in single-file and directory mode; in directory mode only the right side changes, and the tree stays as it is. Ctrl+D is vi's half page down, hence the shift off macOS.
+⌘D (Ctrl+Shift+D elsewhere) replaces the editor with the diff pane: the shown file's `HEAD` version on the left, the working tree on the right. ⌘D again brings the editor back. Only the right side changes; the tree stays as it is. Ctrl+D is vi's half page down, hence the shift off macOS.
 
-- **Which files:** the same comparison as the gutter's change marks: the file on disk against its `HEAD` version, staged and unstaged together. A file `HEAD` doesn't have (new, untracked, no commits yet) has an empty left side, headed `HEAD (no file)`. Rename detection doesn't apply. For a file without a `HEAD` comparison (outside a repository, ignored, stdin, a `HEAD` version that is binary or too large) ⌘D does nothing. A file can't show an empty right side: deleted files aren't in the tree.
-- **The toggle stays on** in directory mode: a file opened while the diff pane is shown opens as a diff, at its first change. A file without a `HEAD` comparison shows in the editor; the next one that has one shows as a diff again.
+- **Which files:** the same comparison as the gutter's change marks: the file on disk against its `HEAD` version, staged and unstaged together. A file `HEAD` doesn't have (new, untracked, no commits yet) has an empty left side, headed `HEAD (no file)`. Rename detection doesn't apply. For a file without a `HEAD` comparison (outside a repository, ignored, a `HEAD` version that is binary or too large) ⌘D does nothing. A file can't show an empty right side: deleted files aren't in the tree.
+- **The toggle stays on:** a file opened while the diff pane is shown opens as a diff, at its first change. A file without a `HEAD` comparison shows in the editor; the next one that has one shows as a diff again.
 - **Position:** ⌘D keeps the cursor's line where it is on screen. Into the diff, the working-tree side gets the editor's cursor (line and column); back, the editor gets the cursor of the focused side (from the `HEAD` side, the working-tree line on the same row). The keyboard stays where it was: if the editor (or the diff) had it, the other side takes it; if the tree had it, the tree keeps it.
-- **`codey --diff [PATH]`** opens with the pane shown. `PATH` defaults to `.`. For a directory it opens Directory mode with the tree as usual (the All list) and the first file of the Changed list (in its order) that can be shown and still differs from `HEAD` open, selected in the tree, scrolled to its first change, and focused. For a file it opens that file. The window starts 1400×800, or its saved size. Errors, before the window opens: not a git repository (also for an ignored file) or git failing, exit 1; no changes, exit 1; every changed file binary or too large, exit 3.
+- **`codey --diff [PATH]`** opens with the pane shown. `PATH` defaults to `.`. For a directory it opens Directory mode with the tree as usual (the All list) and the first file of the Changed list (in its order) that can be shown and still differs from `HEAD` open, selected in the tree, scrolled to its first change, and focused. For a file it opens that file's repository the same way, with that file. The window starts 1400×800, or its saved size. Errors, before the window opens: not a git repository (also for an ignored file) or git failing, exit 1; no changes, exit 1; every changed file binary or too large, exit 3.
 - **Loading:** the `HEAD` version is read with the file (it is what the change marks come from). The diff is worked out when the pane is first shown for that file, then kept until another file opens, so toggling back and forth doesn't redo it.
 - **Layout:** two read-only editors with the same settings as the normal view, each under a header (`HEAD` / `Working tree`). Removed lines have a red band on the left, added lines a green band on the right. Within a change that has lines on both sides, the words that differ get a darker band of the same colour (see Inline highlights). The shorter side of each hunk is padded with blank rows (no line numbers) so unchanged lines stay level.
 - **Scrolling** is linked: the side that last got a scroll or click (by the event's position, so it works before the mouse has moved), or the focused side when scrolled from the keyboard, leads; the other follows vertically and horizontally. This includes the editor scrolling itself to reveal the cursor: that scroll lands while the next frame is laid out and the editor doesn't announce it, so after any change on either side the view checks both sides again two frames later.
 - **Opening at a change:** with `--diff`, or a file opened while the pane is on, both sides scroll to the first change, with 3 lines of context above it, and the cursor goes to the start of that change, so keyboard movement starts from what is on screen.
-- **Change navigation:** F7 scrolls both sides to the next change and Shift+F7 to the previous one, placed like the first. A change is a run of removed and/or added lines between unchanged ones. "Next" is relative to the current scroll position, so it works after scrolling by hand. A change that the view can't scroll to any further (near the end of the file) is passed over. In directory mode, past the last change F7 moves on to the next changed file at its first change, and before the first change Shift+F7 to the previous file at its last change, as in the editor. At the last change of the last file (or the first of the first), or in single-file mode past the ends, the key does nothing. Each jump also puts the cursor at the start of that change on the focused side (for a change with nothing on that side, the line after it).
+- **Change navigation:** F7 scrolls both sides to the next change and Shift+F7 to the previous one, placed like the first. A change is a run of removed and/or added lines between unchanged ones. "Next" is relative to the current scroll position, so it works after scrolling by hand. A change that the view can't scroll to any further (near the end of the file) is passed over. Past the last change F7 moves on to the next changed file at its first change, and before the first change Shift+F7 to the previous file at its last change, as in the editor. At the last change of the last file (or the first of the first) the key does nothing. Each jump also puts the cursor at the start of that change on the focused side (for a change with nothing on that side, the line after it).
 - **Language** is the file's, as in the editor; `--lang` overrides it. The large-file cutoff is the working-tree file's.
 - **Title:** the file's title plus `— diff`: `main.rs — ~/src/codey/src — diff`. **Status bar:** language · `−removed +added` · encoding.
 - The diff is line based (Myers, via the `similar` crate) and gives up looking for a minimal diff after 2 s.
@@ -219,7 +216,7 @@ Typing, paste, cut, and undo do nothing.
 
 codey keeps each kind of window's size and position, and the tree's width, in a small text file: `~/Library/Application Support/codey/state.txt` on macOS, `$XDG_STATE_HOME/codey/state.txt` (default `~/.local/state`) elsewhere. `CODEY_STATE_DIR` names another directory for it.
 
-- **Kinds:** a file window (`codey FILE`), a directory window (`codey DIR`) and a `--diff` window (either) each keep their own frame, since they want different sizes. ⌘D doesn't change a window's kind. The tree's width is one setting for every directory window.
+- **Kinds:** a window (`codey FILE` or `codey DIR`) and a `--diff` window keep their own frames, since they want different sizes. ⌘D doesn't change a window's kind. The tree's width is one setting for every window. A `file` frame saved by older versions is kept in the file but no longer used.
 - **What a frame is:** the top-left corner, in points from the top left of the display the window was on; the size of the content, without the title bar (what a window opens with); the display, by its UUID, which lasts across restarts; and whether the window was maximized. A fullscreen window is saved as the window it returns to.
 - **Reading** happens once in `main`, before GPUI starts: one small file, no measurable cost. A missing or unreadable file, or an unreadable line in it, is ignored: that setting falls back to its default, with no message.
 - **Using a frame:** only if its display is connected (the main display, for a frame saved without one) and the frame still fits there: at least 400×300, its top edge on the display, and at least 100 points of its title bar on screen. Otherwise the window opens at its default size, centred on the main display. A saved tree width is clamped to 140–600.
@@ -230,7 +227,7 @@ Example:
 
 ```
 window dir 120 80 1280 800 display=37D8832A-2D66-02CA-B9F7-8F30A301B230
-window file 200 100 1000 720
+window diff 200 100 1400 800
 tree 300
 ```
 
@@ -240,15 +237,15 @@ tree 300
 codey/
 ├── Cargo.toml
 └── src/
-    ├── main.rs       # clap args, path:N parsing, read file/stdin, start app, map errors → exit codes
-    ├── file.rs       # LoadedFile { name, path: Option<PathBuf>, text, lossy: bool }; validates bytes
+    ├── main.rs       # clap args, path:N parsing, read the file and list its repository, start app, map errors → exit codes
+    ├── file.rs       # LoadedFile { name, path: PathBuf, text, lossy: bool }; validates bytes
     ├── language.rs   # detect(path, first_line, override) -> Option<&'static str>; --lang names
     ├── dir.rs        # the files under a directory as a tree (from git, or by walking)
     ├── git.rs        # changed files, a file's HEAD version; via the git CLI
     ├── diff.rs       # line diff → changed ranges and padding per side (and line ↔ row), and gutter change marks
     ├── vi.rs         # vi motions (w, W) over chars
     ├── state.rs      # window frames and tree width saved between runs: the file, and whether a frame fits
-    ├── viewer.rs     # CodeyView (one file), DirView (tree + file); FilePane swaps an editor and a DiffPane (two linked editors)
+    ├── viewer.rs     # DirView (tree + file); FilePane swaps an editor and a DiffPane (two linked editors)
     └── walkthrough.rs  # dev-only script runner (`walkthrough` feature): keystrokes in, screenshots out
 ```
 
@@ -272,7 +269,7 @@ The optional `walkthrough` feature adds the `--script` and `--script-out` flags 
 **Unit (`cargo test`):**
 - Language detection: each extension (including uppercase), filename, and shebang case (`env`, `env -S`, versioned interpreters); filename beats extension; `--lang` beats everything; unknown → plain text.
 - File validation: missing, directory, empty file (allowed), NUL detection, size limit, invalid UTF-8 → lossy flag, CRLF normalized, BOM stripped.
-- CLI parsing: `path:N` when the path exists vs. doesn't; a real filename containing a colon; `--line` overriding `:N`; `+N`; unknown `--lang` → exit 2.
+- CLI parsing: `path:N` when the path exists vs. doesn't; a file's root is its repository, or its directory outside one; a real filename containing a colon; `--line` overriding `:N`; `+N`; unknown `--lang` → exit 2.
 - Large-file cutoff by size and by line count.
 - Diff alignment: insertions, deletions, replacements, new/deleted files, trailing-newline differences; unchanged lines land on the same row on both sides; each hunk row is the first row of a change; a line's display row and the line at a row (padding rows give the line above), round-tripping.
 - Inline highlights: the changed words on each side, across lines of one change; only spaces at the ends left out, whitespace-only edits kept; rewritten lines and pure additions/removals get none; every range inside a changed line.
@@ -296,10 +293,10 @@ A build with the `walkthrough` feature accepts `--script <file>` and `--script-o
 | `shot <name>` | Draw the window and save it as `<name>.png`. |
 | `quit` | End the run. A script also ends after its last line. |
 
-The window stays hidden unless `CODEY_WALKTHROUGH_SHOW` is set. `tests/walkthrough.rs` runs `tests/walkthrough/smoke.txt` against a fixture and checks that every command succeeds, that each screenshot is highlighted (many distinct colours), and that page down and find each change the picture. It also runs `tests/walkthrough/vi.txt` and finds the current-line highlight (a full-width band in a column right of the text) in each screenshot, to check where the cursor lands: j/l/w on line 5, ⌃E pinning it to the top row, ⌃Y to the bottom row above the status bar, and / moving focus to the find bar (the band disappears). A diff test commits the fixture to a temporary repository, changes a line, runs `--diff` there (the tree, then the two sides) and checks that the removed-line band on the left and the added-line band on the right sit at the same height at launch, after ↓ then w, which once threw the sides out of step, and after ⌘D to the editor (no removed-line band left) and ⌘D back (the change at the same height as before), and that the changed word on that line has a darker band than the line on both sides. It also runs `tests/walkthrough/tree.txt` against a fixture directory and checks that moving the selection opens nothing while g o, o and a click open files, highlighted, that clicking a directory changes the tree, that ⌘0 and the All tab swap the list, that Esc and ⌘1 move the keys between the file and the tree, and that the tree keys (j, k, h, l, o, g o, p, x, g g, G, R) do what they say. No key in the script may go unhandled. A state test seeds a state file through `CODEY_STATE_DIR` (a directory window at 900×600 and a 400-point tree), opens a directory, and checks that the screenshot has the 900×600 proportions, that the tree ends 400 points in, and that the same values are saved back. A gutter test opens a fixture changed against its commit (two lines added, one modified, one removed) and checks for one green, one blue and one red mark in the gutter, in that order, the green twice the height of the blue and the red shorter than a line. A scripted run turns on reduced motion so that fades (such as the scrollbar's) snap; without it a screenshot taken mid-fade differs from run to run. Repeat runs on one machine give identical screenshots. They are not compared to stored images, because that is untested across machines.
+The window stays hidden unless `CODEY_WALKTHROUGH_SHOW` is set. `tests/walkthrough.rs` runs `tests/walkthrough/smoke.txt` against a fixture and checks that every command succeeds, that each screenshot is highlighted (many distinct colours), and that page down and find each change the picture. It also runs `tests/walkthrough/vi.txt` and finds the current-line highlight (a full-width band in a column right of the text) in each screenshot, to check where the cursor lands: j/l/w on line 5, ⌃E pinning it to the top row, ⌃Y to the bottom row above the status bar, and / moving focus to the find bar (the band disappears). A diff test commits the fixture to a temporary repository, changes a line, runs `--diff` there (the tree, then the two sides) and checks that the removed-line band on the left and the added-line band on the right sit at the same height at launch, after ↓ then w, which once threw the sides out of step, and after ⌘D to the editor (no removed-line band left) and ⌘D back (the change at the same height as before), and that the changed word on that line has a darker band than the line on both sides. It also runs `tests/walkthrough/tree.txt` against a fixture directory and checks that moving the selection opens nothing while g o, o and a click open files, highlighted, that clicking a directory changes the tree, that ⌘0 and the All tab swap the list, that Esc and ⌘1 move the keys between the file and the tree, and that the tree keys (j, k, h, l, o, g o, p, x, g g, G, R) do what they say. No key in the script may go unhandled. A state test seeds a state file through `CODEY_STATE_DIR` (a directory window at 900×600 and a 400-point tree), opens a directory, and checks that the screenshot has the 900×600 proportions, that the tree ends 400 points in, and that the same values are saved back. A line test opens `sample.rs:60` and checks that the tree is shown and the current-line band is on the fourth row (three lines of context above line 60). A gutter test opens a fixture changed against its commit (two lines added, one modified, one removed) and checks for one green, one blue and one red mark in the gutter, in that order, the green twice the height of the blue and the red shorter than a line. A scripted run turns on reduced motion so that fades (such as the scrollbar's) snap; without it a screenshot taken mid-fade differs from run to run. Repeat runs on one machine give identical screenshots. They are not compared to stored images, because that is untested across machines.
 
 **Manual acceptance:**
-1. `codey src/main.rs` opens a highlighted Rust file with line numbers and comes to the front.
+1. `codey src/main.rs` opens the repository's tree with `src/main.rs` selected and shown, highlighted, with line numbers, and comes to the front.
 2. `codey nope.rs` prints an error and exits 1; no window appears.
 3. `codey .` opens a file tree; clicking a file or pressing o on it shows it, and dragging the divider resizes the tree.
 4. `codey some.png` prints "binary file not shown" and exits 3.
@@ -308,7 +305,7 @@ The window stays hidden unless `CODEY_WALKTHROUGH_SHOW` is set. `tests/walkthrou
 7. A 200K-line generated file scrolls smoothly.
 8. Toggling OS dark mode, then relaunching, picks the matching theme.
 9. Typing in the editor changes nothing.
-10. `cat src/main.rs | codey --lang rust -` opens with the title `stdin`.
+10. `codey /etc/hosts` (outside a repository) opens the tree of `/etc` with `hosts` selected.
 11. `codey src/main.rs:40` and `codey --line 40 src/main.rs` open scrolled to line 40.
 12. Closing the window returns to the shell with exit 0 (`echo $?`).
 13. A 20 MB file opens as plain text with the large-file note.
@@ -321,8 +318,8 @@ The window stays hidden unless `CODEY_WALKTHROUGH_SHOW` is set. `tests/walkthrou
 20. In `codey .` with several changed files, Alt+F7 opens the next one (title, status, highlighting and, in the diff pane, bands all change, scrolled to its first change, selected in the tree) and Shift+Alt+F7 goes back; binary files are passed over; Alt+F7 at the last file does nothing.
 21. `codey --diff` outside a repo prints "not a git repository" and exits 1; in a clean repo it prints "no changes" and exits 1.
 22. In a repo, a file with added, edited and deleted lines shows green, blue and red marks between the line numbers and the text, matching `git diff HEAD`, and matching ticks on the scrollbar track; a file outside a repo has neither the marks nor a gap for them.
-23. In `codey src/main.rs` (edited) and in `codey .` with a file open, ⌘D swaps the editor for the diff pane with the cursor's line at the same height, and ⌘D again swaps back the same way; the title gains and loses `— diff`; the tree doesn't change. With the tree focused, ⌘D swaps the right side and the tree keeps the keys. With the pane on, opening another file in the tree shows it as a diff. ⌘D on a file outside git does nothing.
-24. Resize and move `codey .`, drag the tree's divider, quit with ⌘Q, and run it again: it opens where it was, at that size, with the tree at that width; `codey src/main.rs` keeps its own size. The same after closing with the red button and with ⌘W. With the window on a second display, unplug it and relaunch: the window opens centred on the main display.
+23. In `codey src/main.rs` (edited), ⌘D swaps the editor for the diff pane with the cursor's line at the same height, and ⌘D again swaps back the same way; the title gains and loses `— diff`; the tree doesn't change. With the tree focused, ⌘D swaps the right side and the tree keeps the keys. With the pane on, opening another file in the tree shows it as a diff. ⌘D on a file outside git does nothing.
+24. Resize and move `codey .`, drag the tree's divider, quit with ⌘Q, and run it again: it opens where it was, at that size, with the tree at that width; `codey src/main.rs` opens at the same size; `codey --diff` keeps its own size. The same after closing with the red button and with ⌘W. With the window on a second display, unplug it and relaunch: the window opens centred on the main display.
 
 ## Platforms
 
@@ -334,7 +331,8 @@ The window stays hidden unless `CODEY_WALKTHROUGH_SHOW` is set. `tests/walkthrou
 Resolved from the earlier open questions:
 
 - **Block, don't detach.** Blocking supports `git difftool` and `$EDITOR` use and keeps the exit codes meaningful. A `--detach` flag may come later.
-- **stdin and `--lang` are in v1.** Both are cheap because `file.rs` validates bytes.
+- **`--lang` is in v1.** stdin was too, until a file came to open in its repository's tree: stdin has no directory to show, and keeping it would have meant a window without a tree just for it.
+- **One kind of window.** `codey FILE` opens directory mode at the file's repository, so every feature (the changed list, F7 into the next file) has a tree to work with and there is no single-file view to keep in step.
 - **Jump to line is in v1** as `--line N` / `+N`, plus the guarded `path:N` shorthand.
 - **No live reload in v1.** It needs a watcher, scroll preservation, and handling of deleted or truncated files. Planned for v1.1.
 - **No single-instance mode.** It needs IPC and conflicts with blocking. Revisit only if detach becomes the default.

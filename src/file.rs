@@ -14,10 +14,10 @@ const BOM: &[u8] = b"\xEF\xBB\xBF";
 /// A file ready to display.
 #[derive(Debug)]
 pub struct LoadedFile {
-    /// Name used in messages and the title (`stdin` for stdin).
+    /// Name used in messages and the title: the path as typed.
     pub name: String,
-    /// Canonical path; `None` for stdin.
-    pub path: Option<PathBuf>,
+    /// Canonical path.
+    pub path: PathBuf,
     /// Decoded text: BOM stripped, LF line endings.
     pub text: String,
     /// True if the bytes were not valid UTF-8 and were decoded lossily.
@@ -96,14 +96,7 @@ pub fn load_path(path: &Path, name: &str) -> Result<LoadedFile, LoadError> {
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let bytes = read_limited(&mut file)?;
     let (text, lossy) = decode(bytes)?;
-    Ok(LoadedFile { name: name.to_string(), path: Some(canonical), text, lossy })
-}
-
-/// Load and validate content from a reader (stdin).
-pub fn load_reader(reader: impl Read) -> Result<LoadedFile, LoadError> {
-    let bytes = read_limited(reader)?;
-    let (text, lossy) = decode(bytes)?;
-    Ok(LoadedFile { name: "stdin".into(), path: None, text, lossy })
+    Ok(LoadedFile { name: name.to_string(), path: canonical, text, lossy })
 }
 
 /// Read everything, failing once past `MAX_BYTES`.
@@ -139,7 +132,6 @@ pub fn decode(mut bytes: Vec<u8>) -> Result<(String, bool), LoadError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
 
     struct TempDir(PathBuf);
     impl TempDir {
@@ -184,7 +176,7 @@ mod tests {
         assert_eq!(f.text, "");
         assert!(!f.lossy);
         assert_eq!(f.line_count(), 1);
-        assert!(f.path.unwrap().is_absolute());
+        assert!(f.path.is_absolute());
     }
 
     #[test]
@@ -214,12 +206,6 @@ mod tests {
     }
 
     #[test]
-    fn stdin_size_limit() {
-        let err = load_reader(io::repeat(b'a').take(MAX_BYTES + 10)).unwrap_err();
-        assert!(matches!(err, LoadError::TooLarge));
-    }
-
-    #[test]
     fn invalid_utf8_is_lossy() {
         let (text, lossy) = decode(b"ok \xFF\xFE bad".to_vec()).unwrap();
         assert!(lossy);
@@ -240,10 +226,11 @@ mod tests {
     }
 
     #[test]
-    fn stdin_name() {
-        let f = load_reader(Cursor::new(b"#!/bin/sh\necho hi\n")).unwrap();
-        assert_eq!(f.name, "stdin");
-        assert!(f.path.is_none());
+    fn first_line_and_line_count() {
+        let dir = TempDir::new("lines");
+        let p = dir.file("run.sh", b"#!/bin/sh\necho hi\n");
+        let f = load_path(&p, "run.sh").unwrap();
+        assert_eq!(f.name, "run.sh");
         assert_eq!(f.first_line(), "#!/bin/sh");
         assert_eq!(f.line_count(), 3);
     }

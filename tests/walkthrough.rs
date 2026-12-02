@@ -140,7 +140,9 @@ fn bad_script_fails_before_the_window_opens() {
 /// that isn't the background. The current-line highlight is one; the status
 /// bar (and the find bar, when open) are others.
 fn bands(image: &RgbaImage) -> Vec<(u32, u32)> {
-    let x = image.width() * 9 / 10;
+    // Clear of the text and the scrollbar, and between the find bar's match
+    // count and its close button, which sit a fixed distance from the right.
+    let x = image.width() - 100;
     let column: Vec<[u8; 4]> = (0..image.height()).map(|y| image.get_pixel(x, y).0).collect();
     // The background is the most common colour in the column.
     let mut counts = std::collections::HashMap::new();
@@ -221,6 +223,23 @@ fn vi_keys_move_the_cursor_and_view() {
     assert!(top_strip(&find) != top_strip(&pin_bottom), "/ drew nothing at the top");
     let inner = bands(&find).into_iter().filter(|&(t, bh)| t > 0 && t + bh < find.height()).count();
     assert_eq!(inner, 0, "/ left the editor focused (current-line band still drawn)");
+}
+
+#[test]
+fn file_opens_in_its_repository_at_the_line() {
+    let out = out_dir("walkthrough-line");
+    let script = out_dir("walkthrough-line-script").with_extension("txt");
+    std::fs::write(&script, "wait 1\nshot open\nquit\n").unwrap();
+    let run = codey(&["tests/walkthrough/sample.rs:60", "--script", script.to_str().unwrap(), "--script-out", out.to_str().unwrap()]);
+    let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
+    assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+
+    let image = image::open(out.join("open.png")).unwrap().to_rgba8();
+    // The tree is there, and the file is in the pane right of it.
+    assert!(distinct_colours(&pane(&image)) > 50, "file pane looks blank or unhighlighted");
+    // Line 60 is placed with 3 lines above it: the fourth row.
+    let (top, line_height) = current_line(&image, "open");
+    assert_eq!(top / line_height, 3, "band at y={top}, line height {line_height}");
 }
 
 /// Bands in one column of a diff screenshot that don't touch the top or
@@ -387,12 +406,13 @@ fn gutter_marks_changes_against_head() {
     let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
     assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
 
-    let image = image::open(out.join("open.png")).unwrap().to_rgba8();
+    let image = pane(&image::open(out.join("open.png")).unwrap().to_rgba8());
     let (r, g, b) = (|p: [u8; 4]| p[0] as i32, |p: [u8; 4]| p[1] as i32, |p: [u8; 4]| p[2] as i32);
-    // The gutter: line numbers, then the marks. The text starts past 44 px.
-    let added = gutter_runs(&image, 42, |p| g(p) > r(p) + 60 && g(p) > b(p) + 30);
-    let modified = gutter_runs(&image, 42, |p| b(p) > r(p) + 60 && b(p) > g(p));
-    let removed = gutter_runs(&image, 42, |p| r(p) > g(p) + 60 && r(p) > b(p) + 60);
+    // The gutter: line numbers, then the marks. The text starts past 36 px
+    // of the file pane.
+    let added = gutter_runs(&image, 32, |p| g(p) > r(p) + 60 && g(p) > b(p) + 30);
+    let modified = gutter_runs(&image, 32, |p| b(p) > r(p) + 60 && b(p) > g(p));
+    let removed = gutter_runs(&image, 32, |p| r(p) > g(p) + 60 && r(p) > b(p) + 60);
     assert_eq!(added.len(), 1, "one added run expected, found {added:?}");
     assert_eq!(modified.len(), 1, "one modified run expected, found {modified:?}");
     assert_eq!(removed.len(), 1, "one removed mark expected, found {removed:?}");
