@@ -55,6 +55,7 @@ actions!(
         TreeFirst,
         TreeLast,
         TreeRefresh,
+        ToggleDiff,
     ]
 );
 
@@ -69,6 +70,8 @@ const LINE_CONTEXT_ABOVE: u32 = 3;
 
 pub struct ViewerConfig {
     pub title: String,
+    /// The window title while the diff pane is shown.
+    pub diff_title: String,
     pub text: String,
     /// Highlighter id; `None` is plain text.
     pub language: Option<&'static str>,
@@ -82,6 +85,9 @@ pub struct ViewerConfig {
     /// Changes against `HEAD` for the gutter; `None` outside git (or for an
     /// ignored file), which leaves the gutter without the marks' strip.
     pub marks: Option<Vec<diff::Mark>>,
+    /// The file's `HEAD` version, which the diff pane (⌘D) compares it
+    /// with; `None` when `marks` is.
+    pub base: Option<String>,
 }
 
 impl ViewerConfig {
@@ -108,22 +114,25 @@ pub type Script = Option<crate::walkthrough::Script>;
 #[cfg(not(feature = "walkthrough"))]
 pub type Script = Option<std::convert::Infallible>;
 
-/// Open the window and block until it closes.
-pub fn run(config: ViewerConfig, script: Script) {
-    let title = config.title.clone();
-    launch(title, size(px(1000.), px(720.)), script, move |window, cx| CodeyView::new(config, window, cx));
-}
+/// Window size with the diff pane shown at launch (`--diff`): room for two
+/// sides.
+const DIFF_WINDOW: Size<Pixels> = size(px(1400.), px(800.));
 
-/// Open a diff window and block until it closes.
-pub fn run_diff(config: DiffConfig, script: Script) {
-    let title = config.first.title.clone();
-    launch(title, size(px(1400.), px(800.)), script, move |window, cx| DiffView::new(config, window, cx));
+/// Open the window and block until it closes. With `diff`, the diff pane
+/// is shown in place of the editor.
+pub fn run(config: ViewerConfig, diff: bool, script: Script) {
+    let (title, window_size) =
+        if diff { (config.diff_title.clone(), DIFF_WINDOW) } else { (config.title.clone(), size(px(1000.), px(720.))) };
+    launch(title, window_size, script, move |window, cx| CodeyView::new(config, diff, window, cx));
 }
 
 /// Open a directory window and block until it closes.
 pub fn run_dir(config: DirConfig, script: Script) {
-    let title = config.title.clone();
-    launch(title, size(px(1280.), px(800.)), script, move |window, cx| DirView::new(config, window, cx));
+    let (title, window_size) = match &config.start {
+        Some((_, file)) => (file.diff_title.clone(), DIFF_WINDOW),
+        None => (config.title.clone(), size(px(1280.), px(800.))),
+    };
+    launch(title, window_size, script, move |window, cx| DirView::new(config, window, cx));
 }
 
 fn launch<V: Render + 'static>(
@@ -237,6 +246,7 @@ fn bind_keys(cx: &mut App) {
     #[cfg(target_os = "macos")]
     cx.bind_keys([
         KeyBinding::new("cmd-0", ShowChangedFiles, None),
+        KeyBinding::new("cmd-d", ToggleDiff, None),
         KeyBinding::new("cmd-1", ShowAllFiles, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-q", Quit, None),
@@ -244,6 +254,8 @@ fn bind_keys(cx: &mut App) {
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([
         KeyBinding::new("ctrl-0", ShowChangedFiles, None),
+        // Ctrl+D is vi's half page down.
+        KeyBinding::new("ctrl-shift-d", ToggleDiff, None),
         KeyBinding::new("ctrl-1", ShowAllFiles, None),
         KeyBinding::new("ctrl-w", CloseWindow, None),
         KeyBinding::new("ctrl-q", Quit, None),
@@ -763,35 +775,282 @@ fn editor_style_without_caret(cx: &App) -> InputEditorStyle {
     }
 }
 
-pub struct CodeyView {
+/// Where the diff pane puts the cursor and the view when it shows a file.
+#[derive(Clone, Copy)]
+enum DiffPlace {
+    FirstChange,
+    LastChange,
+    /// The working-tree side's cursor on `line` (0-based) at `column`, with
+    /// that line `from_top` rows below the top of the view, as it was in the
+    /// editor.
+    Line { line: usize, column: u32, from_top: f64 },
+}
+
+/// The right side of the window: the file's editor or, while ⌘D has it on
+/// and the file has a `HEAD` version, the diff pane in its place.
+struct FilePane {
     editor: Entity<EditorState>,
     marks: ChangeMarks,
     block: BlockCursor,
-    status: SharedString,
+    /// Made the first time it is shown.
+    diff: Option<Entity<DiffPane>>,
+    /// ⌘D's toggle. It stays on as other files are opened.
+    diff_on: bool,
+    /// The shown file, with its text moved into the editor.
+    file: Option<ViewerConfig>,
+    /// Counts the files shown, so the diff pane knows when it's out of date.
+    generation: u64,
+    diff_generation: u64,
+}
+
+impl FilePane {
+    fn new<V: 'static>(
+        window: &mut Window,
+        cx: &mut Context<V>,
+        this: impl Fn(&mut V) -> &mut FilePane + Copy + 'static,
+    ) -> (Self, Vec<Subscription>) {
+        let editor = new_editor(String::new(), None, window, cx);
+        let block = BlockCursor::new(&editor, cx);
+        let subscriptions = BlockCursor::subscribe(&editor, window, cx, move |view: &mut V| &mut this(view).block);
+        let pane = Self {
+            editor,
+            marks: ChangeMarks::default(),
+            block,
+            diff: None,
+            diff_on: false,
+            file: None,
+            generation: 0,
+            diff_generation: 0,
+        };
+        (pane, subscriptions)
+    }
+
+    /// The shown file can be compared with `HEAD`.
+    fn has_diff(&self) -> bool {
+        self.file.as_ref().is_some_and(|f| f.base.is_some())
+    }
+
+    fn showing_diff(&self) -> bool {
+        self.diff_on && self.has_diff()
+    }
+
+    /// Show `config`: in the editor, and in the diff pane too while that is
+    /// shown, at its first change (or its last, with `at_last_change`).
+    fn load<V: 'static>(&mut self, mut config: ViewerConfig, at_last_change: bool, window: &mut Window, cx: &mut Context<V>) {
+        let text = std::mem::take(&mut config.text);
+        self.editor.update(cx, |state, cx| {
+            // An empty name is the editor's plain text.
+            state.set_highlighter(config.language.unwrap_or(""), cx);
+            state.set_value(text, window, cx);
+        });
+        // After `set_value`, so the ranges are offsets into the new text.
+        self.marks.show(&self.editor, config.marks.as_deref(), cx);
+        self.file = Some(config);
+        self.generation += 1;
+        if self.showing_diff() {
+            let at = if at_last_change { DiffPlace::LastChange } else { DiffPlace::FirstChange };
+            self.refresh_diff(at, window, cx);
+        }
+    }
+
+    /// Bring the diff pane up to date with the shown file and place it.
+    fn refresh_diff<V: 'static>(&mut self, at: DiffPlace, window: &mut Window, cx: &mut Context<V>) {
+        let Some(file) = &self.file else { return };
+        let Some(base) = &file.base else { return };
+        let diff = self.diff.get_or_insert_with(|| cx.new(|cx| DiffPane::new(window, cx))).clone();
+        if self.diff_generation == self.generation {
+            diff.update(cx, |d, cx| d.place(at, window, cx, 0));
+            return;
+        }
+        let text = self.editor.read(cx).text().to_string();
+        let page = diff_page(file, base, text);
+        diff.update(cx, |d, cx| d.show(page, at, window, cx));
+        self.diff_generation = self.generation;
+    }
+
+    /// ⌘D: swap the editor and the diff pane, keeping the cursor's line where
+    /// it is on screen. Does nothing for a file without a `HEAD` version.
+    fn toggle<V: 'static>(&mut self, window: &mut Window, cx: &mut Context<V>) {
+        if !self.has_diff() {
+            return;
+        }
+        let had_focus = self.is_focused(window, cx);
+        if self.showing_diff() {
+            let diff = self.diff.clone().expect("a shown diff pane exists");
+            let (line, column, from_top) = diff.read(cx).cursor_line(window, cx);
+            self.diff_on = false;
+            place_at(self.editor.clone(), line, column, from_top, window, cx, 0);
+        } else {
+            let state = self.editor.read(cx);
+            let pos = state.cursor_position();
+            let from_top = state.line_height().map_or(0.0, |lh| f64::from(pos.line) + state.scroll_y_f64() / f64::from(f32::from(lh)));
+            self.diff_on = true;
+            let at = DiffPlace::Line { line: pos.line as usize, column: pos.character, from_top };
+            self.refresh_diff(at, window, cx);
+        }
+        // The hidden side can't keep the keys.
+        if had_focus {
+            self.focus(window, cx);
+        }
+    }
+
+    fn is_focused(&self, window: &Window, cx: &App) -> bool {
+        self.editor.focus_handle(cx).is_focused(window)
+            || self.diff.as_ref().is_some_and(|d| d.read(cx).editors.iter().any(|e| e.focus_handle(cx).is_focused(window)))
+    }
+
+    /// What takes the keys: the editor, or the diff's working-tree side.
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        match &self.diff {
+            Some(diff) if self.showing_diff() => diff.read(cx).editors[1].focus_handle(cx),
+            _ => self.editor.focus_handle(cx),
+        }
+    }
+
+    fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.focus_handle(cx).focus(window, cx);
+    }
+
+    fn title(&self) -> Option<&str> {
+        let file = self.file.as_ref()?;
+        Some(if self.showing_diff() { &file.diff_title } else { &file.title })
+    }
+
+    fn status(&self, cx: &App) -> Option<SharedString> {
+        let file = self.file.as_ref()?;
+        Some(match &self.diff {
+            Some(diff) if self.showing_diff() => diff.read(cx).status.clone(),
+            _ => file.status().into(),
+        })
+    }
+
+    /// F7 / Shift+F7 within the shown file. False past its last (or before
+    /// its first) change.
+    fn change<V: 'static>(&mut self, down: bool, window: &mut Window, cx: &mut Context<V>) -> bool {
+        match &self.diff {
+            Some(diff) if self.showing_diff() => diff.update(cx, |d, cx| d.jump_to_change(down, window, cx)),
+            _ => jump_to_change(&self.editor, &self.marks, down, window, cx),
+        }
+    }
+
+    /// Put the cursor on the first or last change of the file just loaded.
+    fn place_on_change(&mut self, first: bool, window: &mut Window, cx: &mut App) {
+        if self.showing_diff() {
+            return; // `load` placed the diff pane.
+        }
+        let lines = change_lines(&self.editor, &self.marks, cx);
+        let row = if first { lines.first() } else { lines.last() };
+        if let Some(&row) = row {
+            place_line(&self.editor, row as u32, window, cx);
+        }
+    }
+
+    fn vi(&mut self, cmd: ViScroll, window: &mut Window, cx: &mut App) {
+        match &self.diff {
+            Some(diff) if self.showing_diff() => diff.update(cx, |d, cx| d.vi(cmd, window, cx)),
+            _ => vi_scroll(&self.editor, cmd, window, cx),
+        }
+    }
+
+    fn word(&mut self, big: bool, window: &mut Window, cx: &mut App) {
+        match &self.diff {
+            Some(diff) if self.showing_diff() => diff.update(cx, |d, cx| d.word(big, window, cx)),
+            _ => word_forward(&self.editor, big, window, cx),
+        }
+    }
+
+    fn vertical(&mut self, down: bool, window: &mut Window, cx: &mut App) {
+        match &self.diff {
+            Some(diff) if self.showing_diff() => diff.update(cx, |d, cx| d.vertical(down, window, cx)),
+            _ => self.block.vertical(down, cx),
+        }
+    }
+
+    fn element(&self, cx: &App) -> AnyElement {
+        match &self.diff {
+            Some(diff) if self.showing_diff() => diff.clone().into_any_element(),
+            _ => editor_element(&self.editor, cx).into_any_element(),
+        }
+    }
+}
+
+/// Put the cursor on `line` (0-based) at `column`, with the line `from_top`
+/// rows below the top of the view. An editor that hasn't been drawn yet
+/// doesn't know its line height, so retry for a few frames until it does.
+fn place_at<V: 'static>(
+    editor: Entity<EditorState>,
+    line: usize,
+    column: u32,
+    from_top: f64,
+    window: &mut Window,
+    cx: &mut Context<V>,
+    attempt: u32,
+) {
+    let Some(line_height) = editor.read(cx).line_height() else {
+        if attempt < 30 {
+            cx.on_next_frame(window, move |_, window, cx| place_at(editor, line, column, from_top, window, cx, attempt + 1));
+        }
+        return;
+    };
+    editor.update(cx, |state, cx| {
+        let last = state.text().lines_len().saturating_sub(1);
+        let line = line.min(last);
+        // The cursor first: putting it there asks the editor to reveal it,
+        // and the scroll set after this replaces that request.
+        move_cursor(state, Position::new(line as u32, column), cx);
+        let top = (line as f64 - from_top).max(0.0);
+        state.set_scroll_y_f64(-top * f64::from(f32::from(line_height)), cx);
+    });
+}
+
+/// Move the cursor to `pos` without taking the keyboard, which the editor's
+/// `set_cursor_position` does.
+fn move_cursor(state: &mut EditorState, pos: Position, cx: &mut Context<EditorState>) {
+    let at = state.text().position_to_offset(&pos);
+    state.set_selected_range(at..at, cx);
+}
+
+/// The diff of the shown file against its `HEAD` version `base`.
+fn diff_page(file: &ViewerConfig, base: &str, text: String) -> DiffPage {
+    let alignment = diff::align(base, &text);
+    let mut status = format!("{} · \u{2212}{} +{}", file.language_display, alignment.removed, alignment.added);
+    status.push_str(if file.lossy { " · UTF-8 (lossy)" } else { " · UTF-8" });
+    if file.highlighting_off {
+        status.push_str(" · highlighting off (large file)");
+    }
+    let old_label = if base.is_empty() && !text.is_empty() { "HEAD (no file)" } else { "HEAD" };
+    DiffPage {
+        status,
+        old_label: old_label.into(),
+        language: file.language,
+        old_text: base.to_owned(),
+        new_text: text,
+        alignment,
+    }
+}
+
+pub struct CodeyView {
+    pane: FilePane,
     _subscriptions: Vec<Subscription>,
 }
 
 impl CodeyView {
-    fn new(config: ViewerConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let status = config.status();
-        let ViewerConfig { text, language, line_count, initial_line, marks, .. } = config;
-
-        let editor = new_editor(text, language, window, cx);
-        let mut change_marks = ChangeMarks::default();
-        change_marks.show(&editor, marks.as_deref(), cx);
+    fn new(config: ViewerConfig, diff_on: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (mut pane, subscriptions) = FilePane::new(window, cx, |this: &mut Self| &mut this.pane);
+        let initial_line = config.initial_line;
+        let line_count = config.line_count;
+        pane.diff_on = diff_on;
+        pane.load(config, false, window, cx);
 
         // Focus the editor so selection, copy and find work immediately.
-        let focus = editor.focus_handle(cx);
+        let focus = pane.focus_handle(cx);
         window.defer(cx, move |window, cx| focus.focus(window, cx));
 
         if let Some(line) = initial_line {
             let last = line_count.max(1) as u32;
-            Self::scroll_to_line(editor.clone(), line.min(last), window, cx, 0);
+            Self::scroll_to_line(pane.editor.clone(), line.min(last), window, cx, 0);
         }
-
-        let block = BlockCursor::new(&editor, cx);
-        let subscriptions = BlockCursor::subscribe(&editor, window, cx, |this: &mut Self| &mut this.block);
-        Self { editor, marks: change_marks, block, status: status.into(), _subscriptions: subscriptions }
+        Self { pane, _subscriptions: subscriptions }
     }
 
     /// Put the cursor on `line` (1-based) and scroll it near the top.
@@ -825,20 +1084,12 @@ impl CodeyView {
         window.remove_window();
     }
 
-    fn vi(&mut self, cmd: ViScroll, window: &mut Window, cx: &mut Context<Self>) {
-        vi_scroll(&self.editor, cmd, window, cx);
-    }
-
-    fn word(&mut self, big: bool, window: &mut Window, cx: &mut Context<Self>) {
-        word_forward(&self.editor, big, window, cx);
-    }
-
-    fn vertical(&mut self, down: bool, _: &mut Window, cx: &mut Context<Self>) {
-        self.block.vertical(down, cx);
-    }
-
-    fn change(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
-        jump_to_change(&self.editor, &self.marks, down, window, cx);
+    fn toggle_diff(&mut self, _: &ToggleDiff, window: &mut Window, cx: &mut Context<Self>) {
+        self.pane.toggle(window, cx);
+        if let Some(title) = self.pane.title() {
+            window.set_window_title(title);
+        }
+        cx.notify();
     }
 }
 
@@ -847,47 +1098,39 @@ impl Render for CodeyView {
         v_flex()
             .size_full()
             .on_action(cx.listener(Self::close_window))
-            .on_action(cx.listener(|this, _: &ScrollLineDown, w, cx| this.vi(ViScroll::Line { down: true }, w, cx)))
-            .on_action(cx.listener(|this, _: &ScrollLineUp, w, cx| this.vi(ViScroll::Line { down: false }, w, cx)))
-            .on_action(cx.listener(|this, _: &HalfPageDown, w, cx| this.vi(ViScroll::HalfPage { down: true }, w, cx)))
-            .on_action(cx.listener(|this, _: &HalfPageUp, w, cx| this.vi(ViScroll::HalfPage { down: false }, w, cx)))
-            .on_action(cx.listener(|this, _: &WordForward, w, cx| this.word(false, w, cx)))
-            .on_action(cx.listener(|this, _: &BigWordForward, w, cx| this.word(true, w, cx)))
-            .on_action(cx.listener(|this, _: &CursorDown, w, cx| this.vertical(true, w, cx)))
-            .on_action(cx.listener(|this, _: &CursorUp, w, cx| this.vertical(false, w, cx)))
-            .on_action(cx.listener(|this, _: &NextChange, w, cx| this.change(true, w, cx)))
-            .on_action(cx.listener(|this, _: &PreviousChange, w, cx| this.change(false, w, cx)))
-            .child(editor_element(&self.editor, cx))
-            .child(StatusBar::new().left(div().text_xs().child(self.status.clone())))
+            .on_action(cx.listener(Self::toggle_diff))
+            .on_action(cx.listener(|this, _: &ScrollLineDown, w, cx| this.pane.vi(ViScroll::Line { down: true }, w, cx)))
+            .on_action(cx.listener(|this, _: &ScrollLineUp, w, cx| this.pane.vi(ViScroll::Line { down: false }, w, cx)))
+            .on_action(cx.listener(|this, _: &HalfPageDown, w, cx| this.pane.vi(ViScroll::HalfPage { down: true }, w, cx)))
+            .on_action(cx.listener(|this, _: &HalfPageUp, w, cx| this.pane.vi(ViScroll::HalfPage { down: false }, w, cx)))
+            .on_action(cx.listener(|this, _: &WordForward, w, cx| this.pane.word(false, w, cx)))
+            .on_action(cx.listener(|this, _: &BigWordForward, w, cx| this.pane.word(true, w, cx)))
+            .on_action(cx.listener(|this, _: &CursorDown, w, cx| this.pane.vertical(true, w, cx)))
+            .on_action(cx.listener(|this, _: &CursorUp, w, cx| this.pane.vertical(false, w, cx)))
+            .on_action(cx.listener(|this, _: &NextChange, w, cx| {
+                this.pane.change(true, w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PreviousChange, w, cx| {
+                this.pane.change(false, w, cx);
+            }))
+            .child(self.pane.element(cx))
+            .child(StatusBar::new().left(div().text_xs().child(self.pane.status(cx).unwrap_or_default())))
     }
 }
 
 // ---------------------------------------------------------------------------
-// Diff view
+// Diff pane
 
-/// Finds the next showable changed file from a 0-based index, forward or
-/// back, and returns its index and page; `Ok(None)` when there's none.
-pub type LoadPage = Box<dyn Fn(usize, bool) -> Result<Option<(usize, DiffPage)>, String>>;
-
-pub struct DiffConfig {
-    pub first: DiffPage,
-    /// 0-based index of `first` among the changed files.
-    pub index: usize,
-    pub load: LoadPage,
-}
-
-/// What the window shows for one changed file.
-pub struct DiffPage {
-    pub title: String,
-    pub status: String,
-    /// Header above each side.
-    pub old_label: String,
-    pub new_label: String,
+/// What the diff pane shows for one file.
+struct DiffPage {
+    status: String,
+    /// Header above the left side; the right one is always `Working tree`.
+    old_label: String,
     /// Highlighter id; `None` is plain text.
-    pub language: Option<&'static str>,
-    pub old_text: String,
-    pub new_text: String,
-    pub alignment: diff::Alignment,
+    language: Option<&'static str>,
+    old_text: String,
+    new_text: String,
+    alignment: diff::Alignment,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -945,7 +1188,9 @@ impl SpacerProvider for SideDecorations {
     }
 }
 
-pub struct DiffView {
+/// The `HEAD` version on the left and the working tree on the right, kept
+/// level and scrolled together.
+struct DiffPane {
     /// Old (`HEAD`) on the left, new (working tree) on the right.
     editors: [Entity<EditorState>; 2],
     /// Changed-line bands of each side; their providers change with the file.
@@ -955,6 +1200,8 @@ pub struct DiffView {
     blocks: [BlockCursor; 2],
     labels: [SharedString; 2],
     status: SharedString,
+    /// Each side's changed lines and padding, to map lines to display rows.
+    sides: [diff::Side; 2],
     /// The side whose scrolling the other follows.
     leader: usize,
     /// Display row where each change starts, from `diff::Alignment`.
@@ -967,16 +1214,11 @@ pub struct DiffView {
     /// other notifications (and from the offset we just copied in).
     last_y: [f64; 2],
     last_x: [f32; 2],
-    /// 0-based index of the shown file among the changed files.
-    index: usize,
-    load: LoadPage,
     _subscriptions: Vec<Subscription>,
 }
 
-impl DiffView {
-    fn new(config: DiffConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let DiffConfig { first, index, load } = config;
-
+impl DiffPane {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let old = new_editor(String::new(), None, window, cx);
         let new = new_editor(String::new(), None, window, cx);
         let decorations = [&old, &new].map(|editor| {
@@ -997,45 +1239,28 @@ impl DiffView {
             }));
         }
 
-        // Focus the working-tree side so selection, copy and find work immediately.
-        let focus = new.focus_handle(cx);
-        window.defer(cx, move |window, cx| focus.focus(window, cx));
-
-        let mut view = Self {
+        Self {
             editors: [old, new],
             decorations,
             inline,
             blocks,
             labels: Default::default(),
             status: SharedString::default(),
+            sides: Default::default(),
             leader: 1,
             hunk_rows: Vec::new(),
             hunk_lines: Vec::new(),
             recheck_scheduled: false,
             last_y: [0.0; 2],
             last_x: [0.0; 2],
-            index,
-            load,
             _subscriptions: subscriptions,
-        };
-        view.show_page(first, index, false, window, cx);
-        view
+        }
     }
 
-    /// Put `page` in both editors and scroll to its first change, or its last
-    /// when `at_last_change` (arriving backwards with Shift+F7).
-    fn show_page(
-        &mut self,
-        page: DiffPage,
-        index: usize,
-        at_last_change: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let DiffPage { title, status, old_label, new_label, language, old_text, new_text, alignment } = page;
-        window.set_window_title(&title);
-        self.index = index;
-        self.labels = [old_label.into(), new_label.into()];
+    /// Put `page` in both editors and place it.
+    fn show(&mut self, page: DiffPage, at: DiffPlace, window: &mut Window, cx: &mut Context<Self>) {
+        let DiffPage { status, old_label, language, old_text, new_text, alignment } = page;
+        self.labels = [old_label.into(), "Working tree".into()];
         self.status = status.into();
         self.hunk_rows = alignment.hunk_rows;
         self.hunk_lines = alignment.hunk_lines;
@@ -1047,6 +1272,7 @@ impl DiffView {
                 .into_iter()
                 .map(|r| RangeDecoration::new(r).with_style(RangeDecorationStyle::Fill).with_color(color))
                 .collect();
+            self.sides[i] = side.clone();
             let provider = Rc::new(SideDecorations { side, kind });
             self.editors[i].update(cx, |state, cx| {
                 // An empty name is the editor's plain text.
@@ -1062,40 +1288,58 @@ impl DiffView {
         // `set_value` scrolls back to the top.
         self.last_y = [0.0; 2];
         self.last_x = [0.0; 2];
-        if !self.hunk_rows.is_empty() {
-            let hunk = if at_last_change { self.hunk_rows.len() - 1 } else { 0 };
-            self.scroll_to_hunk(hunk, window, cx, 0);
-        }
+        self.place(at, window, cx, 0);
         cx.notify();
     }
 
-    fn next_file(&mut self, _: &NextFile, window: &mut Window, cx: &mut Context<Self>) {
-        self.step_file(true, false, window, cx);
-    }
-
-    fn previous_file(&mut self, _: &PreviousFile, window: &mut Window, cx: &mut Context<Self>) {
-        self.step_file(false, false, window, cx);
-    }
-
-    /// Show the next or previous changed file that can be shown, at its first
-    /// change or (`at_last_change`) its last. At either end nothing happens; a
-    /// git error is shown in the status bar.
-    fn step_file(&mut self, forward: bool, at_last_change: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let start = if forward {
-            self.index + 1
-        } else if self.index == 0 {
-            return;
-        } else {
-            self.index - 1
-        };
-        match (self.load)(start, forward) {
-            Ok(Some((index, page))) => self.show_page(page, index, at_last_change, window, cx),
-            Ok(None) => {}
-            Err(err) => {
-                self.status = format!("codey: {err}").into();
-                cx.notify();
+    /// Scroll both sides and put the cursor as `at` says. The line height is
+    /// only known after the first layout, so retry for a few frames until it is.
+    fn place(&mut self, at: DiffPlace, window: &mut Window, cx: &mut Context<Self>, attempt: u32) {
+        let Some(line_height) = self.editors[1].read(cx).line_height() else {
+            if attempt < 30 {
+                cx.on_next_frame(window, move |this, window, cx| this.place(at, window, cx, attempt + 1));
             }
+            return;
+        };
+        let line_height = f64::from(f32::from(line_height));
+        let top = match at {
+            DiffPlace::FirstChange | DiffPlace::LastChange => {
+                if self.hunk_rows.is_empty() {
+                    return;
+                }
+                let hunk = if matches!(at, DiffPlace::LastChange) { self.hunk_rows.len() - 1 } else { 0 };
+                // The cursor first: putting it there asks the editor to reveal it,
+                // and the scroll set after this replaces that request.
+                self.place_cursor(hunk, window, cx);
+                self.hunk_rows[hunk].saturating_sub(LINE_CONTEXT_ABOVE as usize) as f64
+            }
+            DiffPlace::Line { line, column, from_top } => {
+                self.leader = 1;
+                let line = self.editors[1].update(cx, |state, cx| {
+                    let line = line.min(state.text().lines_len().saturating_sub(1));
+                    move_cursor(state, Position::new(line as u32, column), cx);
+                    line
+                });
+                (self.sides[1].display_row(line) as f64 - from_top).max(0.0)
+            }
+        };
+        for editor in &self.editors {
+            editor.update(cx, |state, cx| state.set_scroll_y_f64(-top * line_height, cx));
         }
+    }
+
+    /// The working-tree line under the cursor of the focused side (the
+    /// working tree's if neither), its column, and how many rows below the
+    /// top of the view it is.
+    fn cursor_line(&self, window: &Window, cx: &App) -> (usize, u32, f64) {
+        let old_focused = self.editors[0].focus_handle(cx).is_focused(window);
+        let side = if old_focused { 0 } else { 1 };
+        let pos = self.editors[side].read(cx).cursor_position();
+        let row = self.sides[side].display_row(pos.line as usize);
+        let line = if side == 1 { pos.line as usize } else { self.sides[1].line_at_row(row) };
+        let state = self.editors[1].read(cx);
+        let from_top = state.line_height().map_or(0.0, |lh| row as f64 + state.scroll_y_f64() / f64::from(f32::from(lh)));
+        (line, pos.character, from_top)
     }
 
     /// Keep the two sides scrolled together. The leader is the side that last
@@ -1155,28 +1399,6 @@ impl DiffView {
         });
     }
 
-    /// Scroll both sides so `row` (0-based display row) is near the top. The
-    /// line height is only known after the first layout, so retry for a few
-    /// frames until it is.
-    fn scroll_to_hunk(&mut self, hunk: usize, window: &mut Window, cx: &mut Context<Self>, attempt: u32) {
-        let Some(line_height) = self.editors[1].read(cx).line_height() else {
-            if attempt < 30 {
-                cx.on_next_frame(window, move |this, window, cx| {
-                    this.scroll_to_hunk(hunk, window, cx, attempt + 1);
-                });
-            }
-            return;
-        };
-        // The cursor first: putting it there asks the editor to reveal it,
-        // and the scroll set after this replaces that request.
-        self.place_cursor(hunk, window, cx);
-        let top = self.hunk_rows[hunk].saturating_sub(LINE_CONTEXT_ABOVE as usize) as f64;
-        let y = -top * f64::from(f32::from(line_height));
-        for editor in &self.editors {
-            editor.update(cx, |state, cx| state.set_scroll_y_f64(y, cx));
-        }
-    }
-
     /// Put the cursor at the start of change `hunk`, on the focused side (the
     /// working tree side if neither is focused). Keyboard movement then starts
     /// from the change on screen, not from wherever the cursor was.
@@ -1186,21 +1408,8 @@ impl DiffView {
         let line = if side == 0 { old_line } else { new_line };
         self.editors[side].update(cx, |state, cx| {
             let last = state.text().lines_len().saturating_sub(1);
-            state.set_cursor_position(Position::new(line.min(last) as u32, 0), window, cx);
+            move_cursor(state, Position::new(line.min(last) as u32, 0), cx);
         });
-    }
-
-    fn next_change(&mut self, _: &NextChange, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.jump_to_change(true, window, cx) {
-            self.step_file(true, false, window, cx);
-        }
-    }
-
-    /// Before the first change, go to the previous file's last change.
-    fn previous_change(&mut self, _: &PreviousChange, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.jump_to_change(false, window, cx) {
-            self.step_file(false, true, window, cx);
-        }
     }
 
     /// Scroll both sides to the next or previous change, placed like the first
@@ -1237,31 +1446,28 @@ impl DiffView {
         true
     }
 
+    fn focused(&self, window: &Window, cx: &App) -> Option<usize> {
+        self.editors.iter().position(|e| e.focus_handle(cx).is_focused(window))
+    }
+
     /// vi scrolling acts on the focused side; the other follows through the
     /// scroll sync, since a focused side that scrolls takes the lead.
     fn vi(&mut self, cmd: ViScroll, window: &mut Window, cx: &mut Context<Self>) {
-        let focused = self.editors.iter().position(|e| e.focus_handle(cx).is_focused(window));
-        if let Some(i) = focused {
+        if let Some(i) = self.focused(window, cx) {
             vi_scroll(&self.editors[i].clone(), cmd, window, cx);
         }
     }
 
     fn word(&mut self, big: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let focused = self.editors.iter().position(|e| e.focus_handle(cx).is_focused(window));
-        if let Some(i) = focused {
+        if let Some(i) = self.focused(window, cx) {
             word_forward(&self.editors[i].clone(), big, window, cx);
         }
     }
 
     fn vertical(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let focused = self.editors.iter().position(|e| e.focus_handle(cx).is_focused(window));
-        if let Some(i) = focused {
+        if let Some(i) = self.focused(window, cx) {
             self.blocks[i].vertical(down, cx);
         }
-    }
-
-    fn close_window(&mut self, _: &CloseWindow, window: &mut Window, _: &mut Context<Self>) {
-        window.remove_window();
     }
 
     fn pane(&self, i: usize, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1316,25 +1522,9 @@ impl DiffView {
     }
 }
 
-impl Render for DiffView {
+impl Render for DiffPane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .size_full()
-            .on_action(cx.listener(Self::close_window))
-            .on_action(cx.listener(Self::next_change))
-            .on_action(cx.listener(Self::previous_change))
-            .on_action(cx.listener(Self::next_file))
-            .on_action(cx.listener(Self::previous_file))
-            .on_action(cx.listener(|this, _: &ScrollLineDown, w, cx| this.vi(ViScroll::Line { down: true }, w, cx)))
-            .on_action(cx.listener(|this, _: &ScrollLineUp, w, cx| this.vi(ViScroll::Line { down: false }, w, cx)))
-            .on_action(cx.listener(|this, _: &HalfPageDown, w, cx| this.vi(ViScroll::HalfPage { down: true }, w, cx)))
-            .on_action(cx.listener(|this, _: &HalfPageUp, w, cx| this.vi(ViScroll::HalfPage { down: false }, w, cx)))
-            .on_action(cx.listener(|this, _: &WordForward, w, cx| this.word(false, w, cx)))
-            .on_action(cx.listener(|this, _: &BigWordForward, w, cx| this.word(true, w, cx)))
-            .on_action(cx.listener(|this, _: &CursorDown, w, cx| this.vertical(true, w, cx)))
-            .on_action(cx.listener(|this, _: &CursorUp, w, cx| this.vertical(false, w, cx)))
-            .child(h_flex().flex_1().min_h_0().w_full().child(self.pane(0, cx)).child(self.pane(1, cx)))
-            .child(StatusBar::new().left(div().text_xs().child(self.status.clone())))
+        h_flex().flex_1().size_full().min_h_0().child(self.pane(0, cx)).child(self.pane(1, cx))
     }
 }
 
@@ -1368,6 +1558,9 @@ pub struct DirConfig {
     pub load: LoadFile,
     pub reload: ReloadDir,
     pub changed: LoadChanged,
+    /// `--diff`: a file (relative path, loaded) to open at launch with the
+    /// diff pane shown.
+    pub start: Option<(String, ViewerConfig)>,
 }
 
 /// Width the tree starts at.
@@ -1409,8 +1602,7 @@ pub struct DirView {
     marks: Rc<std::collections::HashMap<String, char>>,
     /// Shown in place of the changed list when it's empty or git failed.
     changed_note: Option<SharedString>,
-    editor: Entity<EditorState>,
-    change_marks: ChangeMarks,
+    pane: FilePane,
     /// Relative path of the opened file, whether it could be shown or not.
     open: Option<SharedString>,
     /// Shown in place of the editor: a hint before a file is picked, or why
@@ -1422,35 +1614,29 @@ pub struct DirView {
     load: LoadFile,
     reload: ReloadDir,
     load_changed: LoadChanged,
-    block: BlockCursor,
     _subscriptions: Vec<Subscription>,
 }
 
 impl DirView {
     fn new(config: DirConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let DirConfig { title, status, nodes, load, reload, changed } = config;
+        let DirConfig { title, status, nodes, load, reload, changed, start } = config;
         let message = if nodes.is_empty() { "No files" } else { "Select a file" };
 
         let items: Vec<TreeItem> = nodes.into_iter().map(|n| tree_item(n, &|_| false)).collect();
         let all = cx.new(|cx| TreeState::new(cx).items(items));
         let changed_tree = cx.new(|cx| TreeState::new(cx));
         let trees = [all, changed_tree];
-        let editor = new_editor(String::new(), None, window, cx);
-        let block = BlockCursor::new(&editor, cx);
-        let subscriptions = BlockCursor::subscribe(&editor, window, cx, |this: &mut Self| &mut this.block);
+        let (pane, subscriptions) = FilePane::new(window, cx, |this: &mut Self| &mut this.pane);
         // Arrow keys work immediately, starting from the first row.
         trees[ALL_FILES].update(cx, |tree, cx| tree.set_selected_index(Some(0), cx));
-        let focus = trees[ALL_FILES].focus_handle(cx);
-        window.defer(cx, move |window, cx| focus.focus(window, cx));
 
         let dir_status: SharedString = status.into();
-        Self {
+        let mut view = Self {
             trees,
             mode: ALL_FILES,
             marks: Rc::default(),
             changed_note: None,
-            editor,
-            change_marks: ChangeMarks::default(),
+            pane,
             open: None,
             message: Some(message.into()),
             title,
@@ -1459,9 +1645,31 @@ impl DirView {
             load,
             reload,
             load_changed: changed,
-            block,
             _subscriptions: subscriptions,
-        }
+        };
+        // `--diff`: the first changed file, its diff shown and selected in the tree.
+        let focus = match start {
+            Some((path, file)) => {
+                view.pane.diff_on = true;
+                let id = SharedString::from(path);
+                view.show_loaded(id.clone(), Ok(file), false, window, cx);
+                view.select_in_tree(&id, cx);
+                view.pane.focus_handle(cx)
+            }
+            None => view.trees[ALL_FILES].focus_handle(cx),
+        };
+        window.defer(cx, move |window, cx| focus.focus(window, cx));
+        view
+    }
+
+    /// Select `id` in the shown list, expanding the directories above it.
+    fn select_in_tree(&mut self, id: &SharedString, cx: &mut Context<Self>) {
+        self.trees[self.mode].update(cx, |tree, cx| {
+            tree.reveal_item(id, ScrollStrategy::Center, cx);
+            if let Some(ix) = tree.index_of(id) {
+                tree.set_selected_index(Some(ix), cx);
+            }
+        });
     }
 
     /// Show one of the two lists and give it the keyboard. The changed list is
@@ -1541,7 +1749,7 @@ impl DirView {
             self.show_file(id, window, cx);
             // A file that can't be shown has no editor to go to.
             if go_to_file && self.message.is_none() {
-                self.editor.focus_handle(cx).focus(window, cx);
+                self.pane.focus(window, cx);
             }
             return;
         }
@@ -1640,23 +1848,24 @@ impl DirView {
             return;
         }
         let loaded = (self.load)(&id);
-        self.show_loaded(id, loaded, window, cx);
+        self.show_loaded(id, loaded, false, window, cx);
     }
 
-    /// Show a file `load` has read, or why it couldn't.
-    fn show_loaded(&mut self, id: SharedString, loaded: Result<ViewerConfig, String>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Show a file `load` has read, or why it couldn't. The diff pane, if
+    /// shown, goes to its first change, or its last with `at_last_change`.
+    fn show_loaded(
+        &mut self,
+        id: SharedString,
+        loaded: Result<ViewerConfig, String>,
+        at_last_change: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match loaded {
             Ok(config) => {
-                window.set_window_title(&config.title);
-                self.status = config.status().into();
                 self.message = None;
-                self.editor.update(cx, |state, cx| {
-                    // An empty name is the editor's plain text.
-                    state.set_highlighter(config.language.unwrap_or(""), cx);
-                    state.set_value(config.text, window, cx);
-                });
-                // After `set_value`, so the ranges are offsets into the new text.
-                self.change_marks.show(&self.editor, config.marks.as_deref(), cx);
+                self.pane.load(config, at_last_change, window, cx);
+                self.show_file_title(window, cx);
             }
             Err(err) => {
                 window.set_window_title(&self.title);
@@ -1668,15 +1877,51 @@ impl DirView {
         cx.notify();
     }
 
+    /// The shown file's title and status, which change with ⌘D.
+    fn show_file_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(title) = self.pane.title() {
+            window.set_window_title(title);
+        }
+        if let Some(status) = self.pane.status(cx) {
+            self.status = status;
+        }
+    }
+
+    fn showing_file(&self) -> bool {
+        self.open.is_some() && self.message.is_none()
+    }
+
+    fn toggle_diff(&mut self, _: &ToggleDiff, window: &mut Window, cx: &mut Context<Self>) {
+        if self.showing_file() {
+            self.pane.toggle(window, cx);
+            self.show_file_title(window, cx);
+            cx.notify();
+        }
+    }
+
     /// F7 / Shift+F7: the next or previous change in the open file, else the
     /// first change of the next changed file (or the last of the previous
     /// one). Also gives the file the keys, so the cursor shows where it went.
     fn change(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let showing = self.open.is_some() && self.message.is_none();
-        if showing && jump_to_change(&self.editor, &self.change_marks, down, window, cx) {
-            self.editor.focus_handle(cx).focus(window, cx);
+        if self.showing_file() && self.pane.change(down, window, cx) {
+            self.pane.focus(window, cx);
             return;
         }
+        self.step_file(down, !down, window, cx);
+    }
+
+    /// Alt+F7 / Shift+Alt+F7: the next or previous changed file, at its first change.
+    fn next_file(&mut self, _: &NextFile, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_file(true, false, window, cx);
+    }
+
+    fn previous_file(&mut self, _: &PreviousFile, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_file(false, false, window, cx);
+    }
+
+    /// Open the next (or previous) file of the changed list after the open
+    /// one, at its first change or (`at_last_change`) its last.
+    fn step_file(&mut self, down: bool, at_last_change: bool, window: &mut Window, cx: &mut Context<Self>) {
         // Read the list again, as showing it does, so it's current. This runs
         // git, but only on a key press at the end of a file.
         let Ok(changed) = (self.load_changed)() else {
@@ -1698,26 +1943,17 @@ impl DirView {
                 continue;
             }
             let id = SharedString::from(path.clone());
-            self.show_loaded(id.clone(), Ok(config), window, cx);
-            let lines = change_lines(&self.editor, &self.change_marks, cx);
-            let row = if down { lines.first() } else { lines.last() };
-            if let Some(&row) = row {
-                place_line(&self.editor, row as u32, window, cx);
-            }
-            self.trees[self.mode].update(cx, |tree, cx| {
-                tree.reveal_item(&id, ScrollStrategy::Center, cx);
-                if let Some(ix) = tree.index_of(&id) {
-                    tree.set_selected_index(Some(ix), cx);
-                }
-            });
-            self.editor.focus_handle(cx).focus(window, cx);
+            self.show_loaded(id.clone(), Ok(config), at_last_change, window, cx);
+            self.pane.place_on_change(!at_last_change, window, cx);
+            self.select_in_tree(&id, cx);
+            self.pane.focus(window, cx);
             return;
         }
     }
 
     fn focus_file(&mut self, _: &FocusFile, window: &mut Window, cx: &mut Context<Self>) {
         if self.message.is_none() {
-            self.editor.focus_handle(cx).focus(window, cx);
+            self.pane.focus(window, cx);
         }
     }
 
@@ -1726,15 +1962,15 @@ impl DirView {
     }
 
     fn vi(&mut self, cmd: ViScroll, window: &mut Window, cx: &mut Context<Self>) {
-        vi_scroll(&self.editor, cmd, window, cx);
+        self.pane.vi(cmd, window, cx);
     }
 
     fn word(&mut self, big: bool, window: &mut Window, cx: &mut Context<Self>) {
-        word_forward(&self.editor, big, window, cx);
+        self.pane.word(big, window, cx);
     }
 
-    fn vertical(&mut self, down: bool, _: &mut Window, cx: &mut Context<Self>) {
-        self.block.vertical(down, cx);
+    fn vertical(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.pane.vertical(down, window, cx);
     }
 }
 
@@ -1797,7 +2033,7 @@ impl Render for DirView {
                 .text_color(theme.muted_foreground)
                 .child(message.clone())
                 .into_any_element(),
-            None => editor_element(&self.editor, cx).into_any_element(),
+            None => self.pane.element(cx),
         };
 
         v_flex()
@@ -1815,6 +2051,9 @@ impl Render for DirView {
             .on_action(cx.listener(Self::tree_first))
             .on_action(cx.listener(Self::tree_last))
             .on_action(cx.listener(Self::tree_refresh))
+            .on_action(cx.listener(Self::toggle_diff))
+            .on_action(cx.listener(Self::next_file))
+            .on_action(cx.listener(Self::previous_file))
             .on_action(cx.listener(|this, _: &ScrollLineDown, w, cx| this.vi(ViScroll::Line { down: true }, w, cx)))
             .on_action(cx.listener(|this, _: &ScrollLineUp, w, cx| this.vi(ViScroll::Line { down: false }, w, cx)))
             .on_action(cx.listener(|this, _: &HalfPageDown, w, cx| this.vi(ViScroll::HalfPage { down: true }, w, cx)))

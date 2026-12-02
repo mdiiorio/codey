@@ -45,6 +45,31 @@ pub struct Side {
 }
 
 impl Side {
+    /// The display row `line` (zero-based) is drawn on, after the padding
+    /// rows above it.
+    pub fn display_row(&self, line: usize) -> usize {
+        let padded: usize = self.pads.iter().filter(|p| p.line < line || (p.line == line && p.above)).map(|p| p.rows).sum();
+        line + padded
+    }
+
+    /// The line drawn on display `row`, or for a padding row the line just
+    /// above it (the first line for padding at the top).
+    pub fn line_at_row(&self, row: usize) -> usize {
+        let mut padded = 0;
+        for p in &self.pads {
+            // Where this pad's rows start.
+            let start = if p.above { p.line + padded } else { p.line + 1 + padded };
+            if row < start {
+                break;
+            }
+            if row < start + p.rows {
+                return if p.above { p.line.saturating_sub(1) } else { p.line };
+            }
+            padded += p.rows;
+        }
+        row - padded
+    }
+
     /// Whether `line` is in a changed range.
     #[cfg(test)]
     pub fn is_changed(&self, line: usize) -> bool {
@@ -653,6 +678,34 @@ mod tests {
     fn tokens_split_words_spaces_and_punctuation() {
         let t: Vec<&str> = tokens("let  x_1=é(\n").into_iter().map(|t| t.1).collect();
         assert_eq!(t, vec!["let", "  ", "x_1", "=", "é", "(", "\n"]);
+    }
+
+    #[test]
+    fn rows_and_lines_follow_the_padding() {
+        // Old side of an insertion: 2 rows above line 1.
+        let a = check("a\nc\n", "a\nb1\nb2\nc\n");
+        let old = &a.old;
+        assert_eq!([0, 1, 2].map(|l| old.display_row(l)), [0, 3, 4]);
+        // Padding rows map to the line above them.
+        assert_eq!([0, 1, 2, 3, 4].map(|r| old.line_at_row(r)), [0, 0, 0, 1, 2]);
+        // The new side has no padding.
+        assert_eq!(a.new.display_row(2), 2);
+        assert_eq!(a.new.line_at_row(2), 2);
+        // Padding below the last line.
+        let a = check("a", "a\nb\nc");
+        assert_eq!(a.old.display_row(0), 0);
+        assert_eq!([0, 1, 2].map(|r| a.old.line_at_row(r)), [0, 0, 0]);
+        // Padding above the first line.
+        let a = check("b\n", "a\nb\n");
+        assert_eq!(a.old.display_row(0), 1);
+        assert_eq!([0, 1].map(|r| a.old.line_at_row(r)), [0, 0]);
+        // Every line round-trips.
+        let a = check("1\n2\n3\n4\n5\n", "1\nx\ny\n3\n5\nz\n");
+        for side in [&a.old, &a.new] {
+            for line in 0..6 {
+                assert_eq!(side.line_at_row(side.display_row(line)), line);
+            }
+        }
     }
 
     #[test]

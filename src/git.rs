@@ -7,7 +7,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::file::{self, LoadError};
+use crate::file;
 
 /// The hash of git's empty tree, used as the base in a repository with no commits.
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -36,18 +36,6 @@ impl Change {
     pub fn path(&self) -> &Path {
         self.new_path.as_deref().or(self.old_path.as_deref()).expect("a change has a path")
     }
-}
-
-/// Both sides of one changed file, decoded for display.
-#[derive(Debug)]
-pub struct FileDiff {
-    pub change: Change,
-    /// Absolute path of the shown file in the working tree (it may not exist).
-    pub abs_path: PathBuf,
-    pub old_text: String,
-    pub new_text: String,
-    /// Either side was not valid UTF-8.
-    pub lossy: bool,
 }
 
 #[derive(Debug)]
@@ -196,95 +184,6 @@ pub fn head_text(path: &Path) -> Option<String> {
     file::decode(blob).ok().map(|(text, _)| text)
 }
 
-/// Why one changed file can't be shown.
-#[derive(Debug)]
-pub enum SkipReason {
-    /// Binary, too large, a directory (submodule) or unreadable: skip it.
-    Unshowable,
-    Git(GitError),
-}
-
-impl From<LoadError> for SkipReason {
-    fn from(_: LoadError) -> Self {
-        SkipReason::Unshowable
-    }
-}
-
-/// Load both sides of `change`.
-pub fn load(root: &Path, change: &Change) -> Result<FileDiff, SkipReason> {
-    let old = match &change.old_path {
-        None => Vec::new(),
-        Some(p) => {
-            let spec = format!("{}:{}", base(root), p.to_string_lossy());
-            git(root, &["cat-file", "blob", &spec]).map_err(SkipReason::Git)?
-        }
-    };
-    let new = match &change.new_path {
-        None => Vec::new(),
-        Some(p) => read_worktree(&root.join(p))?,
-    };
-    if old.len() as u64 > file::MAX_BYTES {
-        return Err(SkipReason::Unshowable);
-    }
-    let (old_text, old_lossy) = file::decode(old)?;
-    let (new_text, new_lossy) = file::decode(new)?;
-    Ok(FileDiff {
-        change: change.clone(),
-        abs_path: root.join(change.path()),
-        old_text,
-        new_text,
-        lossy: old_lossy || new_lossy,
-    })
-}
-
-fn read_worktree(path: &Path) -> Result<Vec<u8>, LoadError> {
-    let meta = std::fs::symlink_metadata(path).map_err(LoadError::File)?;
-    if meta.is_symlink() {
-        // git stores a symlink as its target path; show that.
-        let target = std::fs::read_link(path).map_err(LoadError::File)?;
-        return Ok(target.to_string_lossy().into_owned().into_bytes());
-    }
-    if meta.is_dir() {
-        return Err(LoadError::IsDirectory); // a submodule
-    }
-    if meta.len() > file::MAX_BYTES {
-        return Err(LoadError::TooLarge);
-    }
-    std::fs::read(path).map_err(LoadError::File)
-}
-
-/// The first changed file that can be shown and its 0-based index.
-pub fn first_showable(root: &Path, changes: &[Change]) -> Result<(FileDiff, usize), GitError> {
-    if changes.is_empty() {
-        return Err(GitError::NoChanges);
-    }
-    find_showable(root, changes, 0, true)?.ok_or(GitError::NothingShowable)
-}
-
-/// Starting at index `start` and moving forward or back, the first changed
-/// file that can be shown and its 0-based index; `None` if there's none.
-/// Files that can't be shown (binary, too large, …) are passed over.
-pub fn find_showable(
-    root: &Path,
-    changes: &[Change],
-    start: usize,
-    forward: bool,
-) -> Result<Option<(FileDiff, usize)>, GitError> {
-    let indices: Box<dyn Iterator<Item = usize>> = if forward {
-        Box::new(start..changes.len())
-    } else {
-        Box::new((0..=start.min(changes.len().saturating_sub(1))).rev())
-    };
-    for i in indices {
-        match load(root, &changes[i]) {
-            Ok(diff) => return Ok(Some((diff, i))),
-            Err(SkipReason::Git(e)) => return Err(e),
-            Err(SkipReason::Unshowable) => continue,
-        }
-    }
-    Ok(None)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,7 +251,7 @@ mod tests {
         repo.write("c.rs", b"fn c() {}\n");
         repo.write("img.bin", b"x\0y");
         repo.commit();
-        assert!(matches!(first_showable(root, &changed_files(root, root, None).unwrap()), Err(GitError::NoChanges)));
+        assert!(changed_files(root, root, None).unwrap().is_empty());
 
         repo.write("img.bin", b"z\0y");
         repo.write("c.rs", b"fn c() { 1 }\n");
@@ -365,24 +264,9 @@ mod tests {
         assert_eq!(changes[0].kind, ChangeKind::Untracked);
         assert_eq!(changes[1].kind, ChangeKind::Deleted);
 
-        let (diff, index) = first_showable(root, &changes).unwrap();
-        assert_eq!(index, 0);
-        assert_eq!(diff.old_text, "");
-        assert_eq!(diff.new_text, "untracked\n");
-
-        let deleted = load(root, &changes[1]).unwrap();
-        assert_eq!(deleted.old_text, "fn b() {}\n");
-        assert_eq!(deleted.new_text, "");
-
-        // Stepping skips the binary file in either direction.
-        assert!(find_showable(root, &changes, 3, true).unwrap().is_none());
-        assert_eq!(find_showable(root, &changes, 3, false).unwrap().unwrap().1, 2);
-        assert_eq!(find_showable(root, &changes, 1, true).unwrap().unwrap().1, 1);
-        assert!(find_showable(root, &changes, 4, true).unwrap().is_none());
-
-        // A pathspec narrows the list; the binary file alone can't be shown.
+        // A pathspec narrows the list.
         let only_bin = changed_files(root, root, Some(Path::new("img.bin"))).unwrap();
-        assert!(matches!(first_showable(root, &only_bin), Err(GitError::NothingShowable)));
+        assert_eq!(only_bin.len(), 1);
     }
 
     #[test]
@@ -412,8 +296,8 @@ mod tests {
         let changes = changed_files(&repo.0, &repo.0, None).unwrap();
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].kind, ChangeKind::Added);
-        let (diff, _) = first_showable(&repo.0, &changes).unwrap();
-        assert_eq!(diff.new_text, "fn x() {}\n");
+        // No commits: everything counts as added.
+        assert_eq!(head_text(&repo.0.join("x.rs")).as_deref(), Some(""));
     }
 
     #[test]

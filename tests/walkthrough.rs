@@ -291,7 +291,12 @@ fn diff_sides_stay_level_when_the_cursor_moves() {
     // `down` then `w`: before the fix the cursor was still on line 1, so `w`
     // made the editor jump that side back to the top and the other side
     // stayed put.
-    std::fs::write(&script, "wait 1.5\nshot open\nkey down\nkey w\nwait 0.4\nshot moved\nquit\n").unwrap();
+    // Then ⌘D twice: to the editor and back to the diff.
+    std::fs::write(
+        &script,
+        "wait 1.5\nshot open\nkey down\nkey w\nwait 0.4\nshot moved\nkey cmd-d\nwait 0.4\nshot editor\nkey cmd-d\nwait 0.4\nshot again\nquit\n",
+    )
+    .unwrap();
     let run = Command::new(env!("CARGO_BIN_EXE_codey"))
         .current_dir(&repo)
         .args(["--diff", "--script", script.to_str().unwrap(), "--script-out", out.to_str().unwrap()])
@@ -300,11 +305,14 @@ fn diff_sides_stay_level_when_the_cursor_moves() {
     let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
     assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
 
-    for name in ["open", "moved"] {
+    // The window is 1400 wide: the tree to 260, the HEAD side to about 830,
+    // then the working tree.
+    let mut left_tops = Vec::new();
+    for name in ["open", "moved", "again"] {
         let image = image::open(out.join(format!("{name}.png"))).unwrap().to_rgba8();
         let w = image.width();
         // Right of the text in each pane, clear of the scrollbars.
-        let left = inner_bands_at(&image, w * 45 / 100);
+        let left = inner_bands_at(&image, w * 55 / 100);
         let right = inner_bands_at(&image, w * 95 / 100);
         assert_eq!(left.len(), 1, "{name}: expected one removed-line band on the left, found {left:?}");
         let (top, _) = left[0];
@@ -312,7 +320,17 @@ fn diff_sides_stay_level_when_the_cursor_moves() {
             right.iter().any(|&(t, _)| t == top),
             "{name}: sides out of step; left band at y={top}, right bands {right:?}"
         );
+        left_tops.push(top);
     }
+    // ⌘D to the editor and back keeps the change where it was on screen.
+    assert_eq!(left_tops[1], left_tops[2], "the change moved after ⌘D twice");
+    let editor = image::open(out.join("editor.png")).unwrap().to_rgba8();
+    let w = editor.width();
+    let red = |x: u32, y: u32| {
+        let [r, g, _, _] = editor.get_pixel(x, y).0;
+        r as i32 - g as i32 > 20
+    };
+    assert!(!(0..editor.height()).any(|y| red(w * 55 / 100, y)), "⌘D left the diff's removed-line band on screen");
 
     // "4.0" became "40.0": within the changed line, the changed word has a
     // darker band than the line (light red about 28 redder than green, dark
@@ -320,15 +338,15 @@ fn diff_sides_stay_level_when_the_cursor_moves() {
     // glyphs, so text colours don't count.
     let image = image::open(out.join("open.png")).unwrap().to_rgba8();
     let w = image.width();
-    let top = inner_bands_at(&image, w * 45 / 100)[0].0 + 1;
+    let top = inner_bands_at(&image, w * 55 / 100)[0].0 + 1;
     let tint = |x: u32, red: bool| {
         let [r, g, _, _] = image.get_pixel(x, top).0;
         if red { r as i32 - g as i32 } else { g as i32 - r as i32 }
     };
     let strong = |xs: std::ops::Range<u32>, red: bool| xs.filter(|&x| tint(x, red) > 40).count();
-    assert!(tint(w * 45 / 100, true) < 40, "the line band itself should be light");
-    assert!(strong(0..w * 45 / 100, true) >= 5, "no darker removed word on the left");
-    assert!(strong(w / 2..w * 95 / 100, false) >= 5, "no darker added word on the right");
+    assert!(tint(w * 55 / 100, true) < 40, "the line band itself should be light");
+    assert!(strong(w * 19 / 100..w * 55 / 100, true) >= 5, "no darker removed word on the left");
+    assert!(strong(w * 60 / 100..w * 95 / 100, false) >= 5, "no darker added word on the right");
 }
 
 /// The rows of the gutter (left of `x_max`) that hold a pixel `matches`
