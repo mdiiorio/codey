@@ -3,6 +3,7 @@ mod dir;
 mod file;
 mod git;
 mod language;
+mod state;
 mod vi;
 mod viewer;
 #[cfg(feature = "walkthrough")]
@@ -104,8 +105,20 @@ fn main() -> ExitCode {
     };
 
     let config = viewer_config(loaded, args.lang.map(|l| l.0), args.line.or(path_line));
-    viewer::run(config, false, script);
+    let memory = memory(&script);
+    viewer::run(config, false, memory, script);
     ExitCode::SUCCESS
+}
+
+/// The window frames and tree width saved by earlier runs, read before GPUI
+/// starts (one small file). A scripted run keeps nothing unless
+/// `CODEY_STATE_DIR` points it somewhere, so its screenshots don't depend on
+/// earlier runs.
+fn memory(script: &viewer::Script) -> viewer::Memory {
+    let keep = script.is_none() || std::env::var_os(state::DIR_VAR).is_some();
+    let path = if keep { state::path() } else { None };
+    let saved = path.as_deref().map(state::load).unwrap_or_default();
+    viewer::Memory { path, saved }
 }
 
 /// Everything the window shows for one loaded file.
@@ -179,7 +192,8 @@ fn run_dir_with(path: &Path, args: &Args, script: viewer::Script, start: Option<
         changed: Box::new(changed),
         start,
     };
-    viewer::run_dir(config, script);
+    let memory = memory(&script);
+    viewer::run_dir(config, memory, script);
     ExitCode::SUCCESS
 }
 
@@ -272,7 +286,8 @@ fn run_diff(args: &Args, script: viewer::Script) -> ExitCode {
         Some(marks) if marks.is_empty() => return fail(git::GitError::NoChanges),
         Some(_) => {}
     }
-    viewer::run(config, true, script);
+    let memory = memory(&script);
+    viewer::run(config, true, memory, script);
     ExitCode::SUCCESS
 }
 

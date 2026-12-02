@@ -402,3 +402,37 @@ fn gutter_marks_changes_against_head() {
     assert!(height(removed[0]) < height(modified[0]), "removed {removed:?} vs modified {modified:?}");
     assert!(added[0].1 < modified[0].0 && modified[0].1 < removed[0].0, "marks out of order: {added:?} {modified:?} {removed:?}");
 }
+
+#[test]
+fn window_size_and_tree_width_are_remembered() {
+    let state_dir = out_dir("walkthrough-state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let state_file = state_dir.join("state.txt");
+    std::fs::write(&state_file, "window dir 100 100 900 600\ntree 400\n").unwrap();
+    let out = out_dir("walkthrough-state-shots");
+    let script = out_dir("walkthrough-state-script").with_extension("txt");
+    std::fs::write(&script, "wait 1\nshot dir\nquit\n").unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_codey"))
+        .env("CODEY_STATE_DIR", &state_dir)
+        .args(["tests/walkthrough/tree", "--script", script.to_str().unwrap(), "--script-out", out.to_str().unwrap()])
+        .output()
+        .expect("run codey");
+    assert!(run.status.success(), "exit {:?}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+
+    // The window opened at the saved size (at whatever scale it renders).
+    let image = image::open(out.join("dir.png")).unwrap().to_rgba8();
+    let (w, h) = (image.width(), image.height());
+    assert_eq!(w * 600, h * 900, "window is {w}x{h}, not 900x600");
+    // The tree ends at the saved width: the first column, below the tabs,
+    // where the tree's background stops.
+    let y = h / 2;
+    let tree = image.get_pixel(10, y).0;
+    let edge = (10..w).find(|&x| image.get_pixel(x, y).0 != tree).unwrap();
+    let edge = edge as f32 / w as f32 * 900.;
+    assert!((edge - 400.).abs() <= 2., "tree ends at {edge} points, not 400");
+
+    // Saved back unchanged, now with the display it was on.
+    let saved = std::fs::read_to_string(&state_file).unwrap();
+    assert!(saved.starts_with("window dir 100 100 900 600"), "saved: {saved}");
+    assert!(saved.contains("\ntree 400\n"), "saved: {saved}");
+}

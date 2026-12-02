@@ -13,7 +13,7 @@ use gpui_kit::component::{
         TextDecorationCollection,
     },
     list::ListItem,
-    resizable::{h_resizable, resizable_panel},
+    resizable::{ResizableState, h_resizable, resizable_panel},
     status_bar::StatusBar,
     tab::{Tab, TabBar},
     tree::{TreeItem, TreeState, tree},
@@ -24,7 +24,7 @@ use gpui_kit::base::input::{DiagnosticColors, InputEditorStyle, InputHit, InputH
 use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _;
 
-use crate::{diff, dir, vi};
+use crate::{diff, dir, state, vi};
 
 actions!(
     codey,
@@ -118,26 +118,116 @@ pub type Script = Option<std::convert::Infallible>;
 /// sides.
 const DIFF_WINDOW: Size<Pixels> = size(px(1400.), px(800.));
 
+/// What was saved from earlier runs, and where to save this one's.
+pub struct Memory {
+    /// `None` keeps nothing (a scripted run without `CODEY_STATE_DIR`).
+    pub path: Option<std::path::PathBuf>,
+    pub saved: state::State,
+}
+
+/// This run's window, to save at quit.
+struct Remember {
+    path: Option<std::path::PathBuf>,
+    /// `file`, `dir` or `diff`: each kind of window keeps its own frame.
+    kind: &'static str,
+    /// The window's latest frame, followed as it moves and resizes, since
+    /// the window is gone by the time the app quits.
+    frame: Option<state::Frame>,
+    /// The tree's width as saved, and the live one once a tree is shown.
+    tree_width: Option<f32>,
+    tree: Option<Entity<ResizableState>>,
+}
+
+impl Global for Remember {}
+
+/// Save the window's frame and the tree's width. Runs once, as the app
+/// quits; a failure is only reported, since the window is already gone.
+pub fn save_memory(cx: &mut App) {
+    let Some(remember) = cx.try_global::<Remember>() else { return };
+    let (Some(path), Some(frame)) = (&remember.path, remember.frame.clone()) else { return };
+    let tree_width = remember.tree.as_ref().and_then(|t| t.read(cx).sizes().first().copied()).map(f32::from);
+    if let Err(err) = state::save(path, remember.kind, frame, tree_width) {
+        eprintln!("codey: {}: {err}", path.display());
+    }
+}
+
+/// The window's frame as `state` saves it. GPUI opens a window with its
+/// content at the given size and its top-left corner at the given point,
+/// on the given display, but reports the whole frame (title bar
+/// included): so the corner comes from the frame and the size from the
+/// content.
+fn current_frame(window: &Window, cx: &App) -> state::Frame {
+    let (b, maximized) = match window.window_bounds() {
+        WindowBounds::Windowed(b) => (b, false),
+        WindowBounds::Maximized(b) => (b, true),
+        // Fullscreen comes back as the window it was before.
+        WindowBounds::Fullscreen(b) => (b, false),
+    };
+    let content = window.viewport_size();
+    let fullscreen = matches!(window.window_bounds(), WindowBounds::Fullscreen(_));
+    let (width, height) = if fullscreen { (b.size.width, b.size.height) } else { (content.width, content.height) };
+    state::Frame {
+        x: f32::from(b.origin.x),
+        y: f32::from(b.origin.y),
+        width: f32::from(width),
+        height: f32::from(height),
+        display: window.display(cx).and_then(|d| d.uuid().ok()).map(|id| id.to_string().to_uppercase()),
+        maximized,
+    }
+}
+
+/// The tree's starting width: as last saved, or the default.
+fn saved_tree_width(cx: &App) -> Pixels {
+    cx.try_global::<Remember>().and_then(|r| r.tree_width).map_or(TREE_WIDTH, px)
+}
+
+/// Where the window opens: its kind's saved frame, on the display it was
+/// on, if that display is still there and the frame still fits on it;
+/// else `default`, centred on the main display.
+fn window_bounds(memory: &Memory, kind: &str, default: Size<Pixels>, cx: &App) -> (WindowBounds, Option<DisplayId>) {
+    let saved = memory.saved.windows.get(kind).and_then(|f| {
+        let display = match &f.display {
+            Some(id) => cx.displays().into_iter().find(|d| d.uuid().is_ok_and(|u| u.to_string().eq_ignore_ascii_case(id)))?,
+            None => cx.primary_display()?,
+        };
+        let size = display.bounds().size;
+        state::fits(f, f32::from(size.width), f32::from(size.height)).then(|| (f, display.id()))
+    });
+    match saved {
+        Some((f, display)) => {
+            let b = Bounds::new(point(px(f.x), px(f.y)), size(px(f.width), px(f.height)));
+            let bounds = if f.maximized { WindowBounds::Maximized(b) } else { WindowBounds::Windowed(b) };
+            (bounds, Some(display))
+        }
+        None => (WindowBounds::Windowed(Bounds::centered(None, default, cx)), None),
+    }
+}
+
 /// Open the window and block until it closes. With `diff`, the diff pane
 /// is shown in place of the editor.
-pub fn run(config: ViewerConfig, diff: bool, script: Script) {
-    let (title, window_size) =
-        if diff { (config.diff_title.clone(), DIFF_WINDOW) } else { (config.title.clone(), size(px(1000.), px(720.))) };
-    launch(title, window_size, script, move |window, cx| CodeyView::new(config, diff, window, cx));
+pub fn run(config: ViewerConfig, diff: bool, memory: Memory, script: Script) {
+    let (title, kind, window_size) = if diff {
+        (config.diff_title.clone(), "diff", DIFF_WINDOW)
+    } else {
+        (config.title.clone(), "file", size(px(1000.), px(720.)))
+    };
+    launch(title, kind, window_size, memory, script, move |window, cx| CodeyView::new(config, diff, window, cx));
 }
 
 /// Open a directory window and block until it closes.
-pub fn run_dir(config: DirConfig, script: Script) {
-    let (title, window_size) = match &config.start {
-        Some((_, file)) => (file.diff_title.clone(), DIFF_WINDOW),
-        None => (config.title.clone(), size(px(1280.), px(800.))),
+pub fn run_dir(config: DirConfig, memory: Memory, script: Script) {
+    let (title, kind, window_size) = match &config.start {
+        Some((_, file)) => (file.diff_title.clone(), "diff", DIFF_WINDOW),
+        None => (config.title.clone(), "dir", size(px(1280.), px(800.))),
     };
-    launch(title, window_size, script, move |window, cx| DirView::new(config, window, cx));
+    launch(title, kind, window_size, memory, script, move |window, cx| DirView::new(config, window, cx));
 }
 
 fn launch<V: Render + 'static>(
     title: String,
+    kind: &'static str,
     window_size: Size<Pixels>,
+    memory: Memory,
     script: Script,
     build: impl FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
 ) {
@@ -155,9 +245,16 @@ fn launch<V: Render + 'static>(
             cx.activate(true);
         }
 
-        let bounds = Bounds::centered(None, window_size, cx);
+        let (bounds, display_id) = window_bounds(&memory, kind, window_size, cx);
+        cx.set_global(Remember { path: memory.path, kind, frame: None, tree_width: memory.saved.tree_width, tree: None });
+        cx.on_app_quit(|cx| {
+            save_memory(cx);
+            async {}
+        })
+        .detach();
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_bounds: Some(bounds),
+            display_id,
             window_min_size: Some(size(px(400.), px(300.))),
             titlebar: Some(TitlebarOptions {
                 title: Some(title.into()),
@@ -171,7 +268,17 @@ fn launch<V: Render + 'static>(
         let result = gpui_kit::open_window(options, cx, |window, cx| {
             Theme::sync_system_appearance(Some(window), cx);
             set_editor_background(cx);
-            cx.new(|cx| build(window, cx))
+            cx.new(|cx| {
+                let view = build(window, cx);
+                // Follow the window's frame, to save it at quit.
+                cx.global_mut::<Remember>().frame = Some(current_frame(window, cx));
+                cx.observe_window_bounds(window, |_, window, cx| {
+                    let frame = current_frame(window, cx);
+                    cx.global_mut::<Remember>().frame = Some(frame);
+                })
+                .detach();
+                view
+            })
         });
         let window = match result {
             Ok((window, _)) => window,
@@ -1614,6 +1721,10 @@ pub struct DirView {
     load: LoadFile,
     reload: ReloadDir,
     load_changed: LoadChanged,
+    /// The split between the tree and the file, to save the tree's width.
+    split: Entity<ResizableState>,
+    /// The tree's width at launch.
+    tree_width: Pixels,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -1631,6 +1742,10 @@ impl DirView {
         trees[ALL_FILES].update(cx, |tree, cx| tree.set_selected_index(Some(0), cx));
 
         let dir_status: SharedString = status.into();
+        let split = cx.new(|_| ResizableState::default());
+        let tree_width = saved_tree_width(cx);
+        // `launch` sets this up before building the view.
+        cx.global_mut::<Remember>().tree = Some(split.clone());
         let mut view = Self {
             trees,
             mode: ALL_FILES,
@@ -1645,6 +1760,8 @@ impl DirView {
             load,
             reload,
             load_changed: changed,
+            split,
+            tree_width,
             _subscriptions: subscriptions,
         };
         // `--diff`: the first changed file, its diff shown and selected in the tree.
@@ -2067,10 +2184,11 @@ impl Render for DirView {
             .child(
                 div().flex_1().min_h_0().w_full().child(
                     h_resizable("dir-split")
+                        .with_state(&self.split)
                         .child(
                             resizable_panel()
-                                .size(TREE_WIDTH)
-                                .size_range(px(140.)..px(600.))
+                                .size(self.tree_width)
+                                .size_range(px(state::TREE_MIN)..px(state::TREE_MAX))
                                 .fixed()
                                 .child(
                                     v_flex()

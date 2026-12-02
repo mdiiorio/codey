@@ -132,6 +132,8 @@ pub fn start(script: Script, window: AnyWindowHandle, cx: &mut App) {
                 break;
             }
         }
+        // Exiting here skips the app's quit handlers, which save the window.
+        cx.update(crate::viewer::save_memory);
         std::process::exit(if failed { 1 } else { 0 });
     })
     .detach();
