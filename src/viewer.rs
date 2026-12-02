@@ -20,6 +20,7 @@ use gpui_kit::component::{
     h_flex, v_flex, Icon, IconName, Sizable as _,
 };
 use gpui_kit::base::actions::{SelectLeft, SelectRight};
+use gpui_kit::base::input::{DiagnosticColors, InputEditorStyle, InputHit, InputHitArea};
 use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _;
 
@@ -464,15 +465,16 @@ fn pick_fonts(cx: &mut App) {
 /// it is drawn inverted (caret colour behind, background colour as ink). The
 /// thin caret is the same colour and sits at the block's left edge, so it
 /// disappears into it. At the end of a line there is no character to invert
-/// and the thin caret shows alone. Shown only while the editor has focus,
-/// like the caret.
+/// and the thin caret shows alone. A tab is several cells wide, so, as in vi,
+/// its block is one cell at the tab's last column, drawn by `tab_block`.
+/// Shown only while the editor has focus, like the caret.
 struct BlockCursor {
     editor: Entity<EditorState>,
     decorations: TextDecorationCollection,
     /// The block at the end of a line, where there's no character to invert.
     line_end: RangeDecorationCollection,
-    /// The character under the cursor, and whether it is a line's newline.
-    shown: Option<(Range<usize>, bool)>,
+    /// The character under the cursor.
+    shown: Option<(Range<usize>, char)>,
     /// The character column up and down aim for, kept while they move the
     /// cursor through shorter lines.
     goal: Option<usize>,
@@ -503,7 +505,7 @@ impl BlockCursor {
         let want = if focused {
             let state = self.editor.read(cx);
             let at = state.cursor();
-            state.text().chars_at(at).next().map(|c| (at..at + c.len_utf8(), c == '\n'))
+            state.text().chars_at(at).next().map(|c| (at..at + c.len_utf8(), c))
         } else {
             None
         };
@@ -513,12 +515,17 @@ impl BlockCursor {
         self.shown = want.clone();
         match want {
             // A newline has no glyph to invert: fill its cell instead.
-            Some((range, true)) => {
+            Some((range, '\n')) => {
                 self.decorations.clear(cx);
                 let fill = RangeDecoration::new(range).with_style(RangeDecorationStyle::Fill).with_color(cx.theme().caret);
                 self.line_end.set(vec![fill], cx);
             }
-            Some((range, false)) => {
+            // A tab spans several cells: `tab_block` draws one of them.
+            Some((_, '\t')) => {
+                self.decorations.clear(cx);
+                self.line_end.clear(cx);
+            }
+            Some((range, _)) => {
                 self.line_end.clear(cx);
                 let theme = cx.theme();
                 let style = HighlightStyle {
@@ -616,20 +623,99 @@ fn previous_char(text: &gpui_kit::base::input::Rope, at: usize) -> Option<(usize
     text.chars_at(from).next().map(|c| (from, c))
 }
 
-/// The `Editor` element as codey shows it.
-fn editor_element(state: &Entity<EditorState>, cx: &App) -> Editor {
-    let theme = cx.theme();
-    let font = cx.try_global::<CodeFont>().map_or_else(|| theme.mono_font_family.clone(), |f| f.0.clone());
-    Editor::new(state)
+/// The font family code is shown in.
+fn code_font(cx: &App) -> SharedString {
+    cx.try_global::<CodeFont>().map_or_else(|| cx.theme().mono_font_family.clone(), |f| f.0.clone())
+}
+
+/// The `Editor` element as codey shows it, with the block cursor's cell drawn
+/// over it when the cursor rests on a tab.
+fn editor_element(state: &Entity<EditorState>, cx: &App) -> Div {
+    let editor = Editor::new(state)
         .readonly(true)
         .bordered(false)
         .p_0()
-        .flex_1()
-        .h(relative(1.))
-        .font_family(font)
-        .text_size(theme.mono_font_size)
+        .size_full()
+        .font_family(code_font(cx))
+        .text_size(cx.theme().mono_font_size)
         // Room between the change marks (or the line numbers) and the text.
-        .gutter_style(GutterStyle::default().with_gap(px(GUTTER_GAP)))
+        .gutter_style(GutterStyle::default().with_gap(px(GUTTER_GAP)));
+    div().relative().flex_1().h(relative(1.)).w_full().min_w_0().min_h_0().child(editor).child(tab_block(state).absolute().top_0().left_0().size_full())
+}
+
+/// The block cursor on a tab. As in vi, it is one cell wide, at the tab's
+/// last column. The editor can only decorate the whole tab, so this paints
+/// the cell itself, after the editor. It also hides the editor's thin caret
+/// for the frame, which would otherwise stand at the tab's left edge: the
+/// editor reads its style when it paints, which comes after every prepaint.
+fn tab_block(state: &Entity<EditorState>) -> Canvas<Option<Bounds<Pixels>>> {
+    let state = state.clone();
+    canvas(
+        move |_, window, cx| {
+            if !state.focus_handle(cx).is_focused(window) {
+                return None;
+            }
+            let block = {
+                // The editor laid itself out in its own prepaint, just before.
+                let editor = state.read(cx);
+                let at = editor.cursor();
+                if editor.text().chars_at(at).next() != Some('\t') {
+                    return None;
+                }
+                let tab = editor.range_to_bounds(&(at..at + 1))?;
+                let cell = code_cell_width(window, cx).min(tab.size.width);
+                let block = Bounds::new(point(tab.right() - cell, tab.top()), size(cell, tab.size.height));
+                // Scrolled sideways under the gutter, it stays hidden like the text.
+                let hit = editor.hit_test(block.center());
+                if !matches!(hit, Some(InputHit { area: InputHitArea::Text { .. }, .. })) {
+                    return None;
+                }
+                block
+            };
+            let style = editor_style_without_caret(cx);
+            state.update(cx, |editor, _| editor.set_editor_style(style));
+            Some(block)
+        },
+        |bounds, block, window, cx| {
+            if let Some(block) = block {
+                let caret = cx.theme().caret;
+                window.with_content_mask(Some(ContentMask { bounds }), |window| window.paint_quad(fill(block, caret)));
+            }
+        },
+    )
+}
+
+/// The width of one character cell in the code font.
+fn code_cell_width(window: &Window, cx: &App) -> Pixels {
+    let text = window.text_system();
+    let id = text.resolve_font(&font(code_font(cx)));
+    text.layout_width(id, cx.theme().mono_font_size, ' ')
+}
+
+/// The style gpui-component's `Input` gives the editor on every render, but
+/// with a transparent caret. Folding is off, so there is no fold icon.
+fn editor_style_without_caret(cx: &App) -> InputEditorStyle {
+    let theme = cx.theme();
+    let style = &theme.highlight_theme.style;
+    InputEditorStyle {
+        foreground: theme.foreground,
+        muted_foreground: theme.muted_foreground,
+        background: style.editor_background.unwrap_or_else(|| theme.input_background()),
+        border: theme.border,
+        selection: theme.selection,
+        caret: transparent_black(),
+        diagnostics: DiagnosticColors {
+            error: style.status.error(cx),
+            warning: style.status.warning(cx),
+            info: style.status.info(cx),
+            hint: style.status.hint(cx),
+        },
+        highlight_styles: theme.highlight_theme.clone(),
+        editor_invisible: style.editor_invisible,
+        editor_active_line: style.editor_active_line,
+        editor_gutter_background: style.editor_gutter_background,
+        fold_icon_renderer: None,
+    }
 }
 
 pub struct CodeyView {
