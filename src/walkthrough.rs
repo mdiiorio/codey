@@ -7,6 +7,7 @@
 //! ```text
 //! wait <seconds>
 //! key <keystroke>     # GPUI syntax, e.g. `cmd-f`, `pagedown`, `shift-down`
+//! type <text>         # one keystroke per character, e.g. into a search field (no `#`)
 //! click <x> <y>       # left click, in window points from the top left
 //! shot <name>         # writes <out>/<name>.png
 //! quit
@@ -33,6 +34,7 @@ const MAX_FRAMES: usize = 40;
 enum Command {
     Wait(Duration),
     Key(Keystroke),
+    Type(Vec<Keystroke>),
     Click(f32, f32),
     Shot(String),
     Quit,
@@ -86,6 +88,8 @@ fn parse_line(line: &str) -> Result<Command, String> {
             let source: &'static str = Box::leak(arg.to_string().into_boxed_str());
             Keystroke::parse(source).map(Command::Key).map_err(|e| e.to_string())
         }
+        "type" if arg.is_empty() => Err("type needs text".into()),
+        "type" => Ok(Command::Type(arg.chars().map(typed).collect())),
         "click" => {
             let coords: Vec<f32> = arg.split_whitespace().filter_map(|v| v.parse().ok()).collect();
             match coords[..] {
@@ -139,6 +143,16 @@ pub fn start(script: Script, window: AnyWindowHandle, cx: &mut App) {
     .detach();
 }
 
+/// The keystroke that types `c`.
+fn typed(c: char) -> Keystroke {
+    let key = match c {
+        ' ' => "space".to_string(),
+        c => c.to_lowercase().collect(),
+    };
+    let modifiers = Modifiers { shift: c.is_uppercase(), ..Modifiers::default() };
+    Keystroke { modifiers, key, key_char: Some(c.to_string()) }
+}
+
 async fn run(command: &Command, out_dir: &Path, window: AnyWindowHandle, cx: &mut AsyncApp) -> Result<String, String> {
     match command {
         Command::Wait(duration) => {
@@ -151,6 +165,17 @@ async fn run(command: &Command, out_dir: &Path, window: AnyWindowHandle, cx: &mu
                 .update_window(window, |_, window, cx| window.dispatch_keystroke(keystroke, cx))
                 .map_err(|e| e.to_string())?;
             Ok(if handled { String::new() } else { "(not handled)".to_string() })
+        }
+        Command::Type(keystrokes) => {
+            let mut unhandled = 0;
+            for keystroke in keystrokes {
+                let keystroke = keystroke.clone();
+                let handled = cx
+                    .update_window(window, |_, window, cx| window.dispatch_keystroke(keystroke, cx))
+                    .map_err(|e| e.to_string())?;
+                unhandled += usize::from(!handled);
+            }
+            Ok(if unhandled == 0 { String::new() } else { format!("({unhandled} not handled)") })
         }
         Command::Click(x, y) => {
             // Hit testing uses the last drawn frame, so draw what earlier commands changed.
@@ -245,5 +270,16 @@ mod tests {
         assert!(parse("click 10 x").is_err());
         assert!(parse("click 10 20 30").is_err());
         assert!(parse("quit now").is_err());
+        assert!(parse("type").is_err());
+    }
+
+    #[test]
+    fn type_is_one_keystroke_per_character() {
+        let commands: Vec<Command> = parse("type aB c\n").unwrap().into_iter().map(|(_, c)| c).collect();
+        let [Command::Type(keys)] = &commands[..] else { panic!("{commands:?}") };
+        let keys: Vec<(String, bool, Option<String>)> =
+            keys.iter().map(|k| (k.key.clone(), k.modifiers.shift, k.key_char.clone())).collect();
+        let key = |k: &str, shift, c: &str| (k.to_string(), shift, Some(c.to_string()));
+        assert_eq!(keys, [key("a", false, "a"), key("b", true, "B"), key("space", false, " "), key("c", false, "c")]);
     }
 }

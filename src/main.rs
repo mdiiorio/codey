@@ -1,8 +1,10 @@
 mod diff;
 mod dir;
 mod file;
+mod fuzzy;
 mod git;
 mod language;
+mod quick_open;
 mod state;
 mod vi;
 mod viewer;

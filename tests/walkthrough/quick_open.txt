@@ -1,0 +1,38 @@
+# Quick open (cmd-o) on the tree fixture. Run by tests/walkthrough.rs,
+# which checks each shot.
+wait 1
+shot start
+key cmd-o
+shot empty      # the panel over the window, its field empty, nothing opened before
+type gde
+shot typed      # docs/guide.md, its g, d and e highlighted
+key enter
+wait 0.5
+shot guide      # guide.md shown, the panel gone
+key cmd-o
+type alph
+key enter
+wait 0.5
+shot alpha      # alpha.rs shown
+key cmd-o
+shot recent     # the empty field lists guide.md, opened before
+type zzzz
+shot none       # nothing matches
+key escape
+shot closed     # the panel gone, alpha.rs still shown and focused
+key j
+shot moved      # j moved the file's cursor
+key cmd-o
+type .
+shot both       # both files match, alpha.rs (the shorter path) first and selected
+key down
+shot second     # guide.md selected
+key down
+shot second_again  # down on the last row stays there
+key enter
+wait 0.5
+shot guide_again   # guide.md shown
+key cmd-o
+click 130 600
+shot clicked    # a click outside (empty tree space) closed the panel
+quit

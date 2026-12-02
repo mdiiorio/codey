@@ -24,6 +24,7 @@ use gpui_kit::base::input::{DiagnosticColors, InputEditorStyle, InputHit, InputH
 use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _;
 
+use crate::quick_open::{self, QuickOpen};
 use crate::{diff, dir, state, vi};
 
 actions!(
@@ -56,6 +57,7 @@ actions!(
         TreeLast,
         TreeRefresh,
         ToggleDiff,
+        GoToFile,
     ]
 );
 
@@ -341,10 +343,12 @@ fn bind_keys(cx: &mut App) {
         // Only in the tree, so Escape in the editor still closes find.
         KeyBinding::new("escape", FocusFile, Some(TREE_CONTEXT)),
     ]);
+    quick_open::bind_keys(cx);
     #[cfg(target_os = "macos")]
     cx.bind_keys([
         KeyBinding::new("cmd-0", ShowChangedFiles, None),
         KeyBinding::new("cmd-d", ToggleDiff, None),
+        KeyBinding::new("cmd-o", GoToFile, None),
         KeyBinding::new("cmd-1", ShowAllFiles, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-q", Quit, None),
@@ -354,6 +358,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-0", ShowChangedFiles, None),
         // Ctrl+D is vi's half page down.
         KeyBinding::new("ctrl-shift-d", ToggleDiff, None),
+        KeyBinding::new("ctrl-o", GoToFile, None),
         KeyBinding::new("ctrl-1", ShowAllFiles, None),
         KeyBinding::new("ctrl-w", CloseWindow, None),
         KeyBinding::new("ctrl-q", Quit, None),
@@ -1635,14 +1640,33 @@ pub struct DirView {
     split: Entity<ResizableState>,
     /// The tree's width at launch.
     tree_width: Pixels,
+    /// The All list's files, in its order, for quick open.
+    files: Rc<Vec<String>>,
+    /// Files opened in this window, most recent first.
+    recent: Vec<SharedString>,
+    quick_open: Option<QuickOpenPanel>,
     _subscriptions: Vec<Subscription>,
 }
+
+/// Quick open while it is shown.
+struct QuickOpenPanel {
+    view: Entity<QuickOpen>,
+    /// Holds the panel, so focus leaving it can close it.
+    focus: FocusHandle,
+    /// Where the keyboard was before, to return it on Escape.
+    return_focus: Option<FocusHandle>,
+    _subscriptions: [Subscription; 2],
+}
+
+/// Files kept for quick open's empty field.
+const MAX_RECENT: usize = 50;
 
 impl DirView {
     fn new(config: DirConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let DirConfig { title, status, nodes, load, reload, changed, start } = config;
         let message = if nodes.is_empty() { "No files" } else { "Select a file" };
 
+        let files = Rc::new(dir::file_paths(&nodes));
         let items: Vec<TreeItem> = nodes.into_iter().map(|n| tree_item(n, &|_| false)).collect();
         let all = cx.new(|cx| TreeState::new(cx).items(items));
         let changed_tree = cx.new(|cx| TreeState::new(cx));
@@ -1672,6 +1696,9 @@ impl DirView {
             load_changed: changed,
             split,
             tree_width,
+            files,
+            recent: Vec::new(),
+            quick_open: None,
             _subscriptions: subscriptions,
         };
         // `codey FILE` or `--diff`: the file shown (as a diff with `--diff`),
@@ -1844,6 +1871,7 @@ impl DirView {
             .map(|e| e.item().id.clone())
             .collect();
         let selected = tree.selected_entry().map(|e| e.item().id.clone());
+        self.files = Rc::new(dir::file_paths(&nodes));
         let items: Vec<TreeItem> = nodes.into_iter().map(|n| tree_item(n, &|path| open.contains(path))).collect();
         self.trees[ALL_FILES].update(cx, |tree, cx| {
             tree.set_items(items, cx);
@@ -1906,6 +1934,9 @@ impl DirView {
                 self.message = Some(format!("{id}: {err}").into());
             }
         }
+        self.recent.retain(|path| *path != id);
+        self.recent.insert(0, id.clone());
+        self.recent.truncate(MAX_RECENT);
         self.open = Some(id);
         cx.notify();
     }
@@ -1982,6 +2013,49 @@ impl DirView {
             self.pane.focus(window, cx);
             return;
         }
+    }
+
+    /// ⌘O: show quick open, or give it the keys again if it is shown.
+    fn go_to_file(&mut self, _: &GoToFile, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(panel) = &self.quick_open {
+            panel.view.focus_handle(cx).focus(window, cx);
+            return;
+        }
+        let return_focus = window.focused(cx);
+        // The empty field lists the files opened before the shown one.
+        let recent = self.recent.iter().filter(|path| Some(*path) != self.open.as_ref()).cloned().collect();
+        let view = cx.new(|cx| QuickOpen::new(self.files.clone(), recent, window, cx));
+        let events = cx.subscribe_in(&view, window, |this, _, event: &quick_open::Event, window, cx| match event {
+            quick_open::Event::Open(path) => {
+                this.close_quick_open(false, window, cx);
+                this.show_file(path.clone(), window, cx);
+                this.select_in_tree(path, cx);
+                if this.message.is_none() {
+                    this.pane.focus(window, cx);
+                } else {
+                    this.trees[this.mode].update(cx, |tree, cx| tree.focus(window, cx));
+                }
+            }
+            quick_open::Event::Dismiss => this.close_quick_open(true, window, cx),
+        });
+        // A click elsewhere, or a key that moves the keyboard (⌘1, F7), closes it.
+        let focus = cx.focus_handle();
+        let focus_out = cx.on_focus_out(&focus, window, |this, _, window, cx| this.close_quick_open(false, window, cx));
+        view.focus_handle(cx).focus(window, cx);
+        self.quick_open = Some(QuickOpenPanel { view, focus, return_focus, _subscriptions: [events, focus_out] });
+        cx.notify();
+    }
+
+    /// Hide quick open, giving the keys back to where they were with `restore`.
+    fn close_quick_open(&mut self, restore: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.quick_open.take() else { return };
+        if restore {
+            match panel.return_focus {
+                Some(focus) => focus.focus(window, cx),
+                None => self.trees[self.mode].update(cx, |tree, cx| tree.focus(window, cx)),
+            }
+        }
+        cx.notify();
     }
 
     fn focus_file(&mut self, _: &FocusFile, window: &mut Window, cx: &mut Context<Self>) {
@@ -2069,9 +2143,24 @@ impl Render for DirView {
             None => self.pane.element(cx),
         };
 
+        // Quick open floats over the top of the window, centred, with a 16 px
+        // margin when the window is narrower than the panel.
+        let quick_open = self.quick_open.as_ref().map(|panel| {
+            div().absolute().top(px(60.)).left_0().right_0().flex().justify_center().px_4().child(
+                div()
+                    .w_full()
+                    .max_w(quick_open::PANEL_WIDTH)
+                    .track_focus(&panel.focus)
+                    .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close_quick_open(false, window, cx)))
+                    .child(panel.view.clone()),
+            )
+        });
+
         v_flex()
             .size_full()
+            .relative()
             .on_action(cx.listener(Self::close_window))
+            .on_action(cx.listener(Self::go_to_file))
             .on_action(cx.listener(Self::show_all_files))
             .on_action(cx.listener(Self::show_changed_files))
             .on_action(cx.listener(Self::focus_file))
@@ -2118,5 +2207,6 @@ impl Render for DirView {
                 ),
             )
             .child(StatusBar::new().left(div().text_xs().child(self.status.clone())))
+            .children(quick_open)
     }
 }

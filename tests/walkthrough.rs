@@ -226,6 +226,42 @@ fn vi_keys_move_the_cursor_and_view() {
 }
 
 #[test]
+fn quick_open_finds_and_opens_files() {
+    let out = out_dir("walkthrough-quick-open");
+    let run = codey(&[
+        "tests/walkthrough/tree",
+        "--script",
+        "tests/walkthrough/quick_open.txt",
+        "--script-out",
+        out.to_str().unwrap(),
+    ]);
+    let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
+    assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+    for line in results.lines() {
+        assert!(line.contains("-> ok"), "{results}");
+    }
+    // Every key reached the panel: typing, arrows, Enter and Escape.
+    assert!(!results.contains("not handled"), "{results}");
+
+    let shot = |name: &str| image::open(out.join(format!("{name}.png"))).unwrap().to_rgba8();
+    assert!(shot("empty") != shot("start"), "cmd-o drew nothing");
+    assert!(shot("typed") != shot("empty"), "typing listed nothing");
+    // Enter opened the match: highlighted text in the pane.
+    let guide = shot("guide");
+    assert!(distinct_colours(&pane(&guide)) > distinct_colours(&pane(&shot("start"))) + 20, "Enter didn't open guide.md");
+    assert!(pane(&shot("alpha")) != pane(&guide), "the second search didn't open alpha.rs");
+    assert!(shot("none") != shot("recent"), "a query with no match changed nothing");
+    // Escape closes the panel and gives the file back the keys.
+    assert!(shot("closed") == shot("alpha"), "Escape left something drawn");
+    assert!(pane(&shot("moved")) != pane(&shot("closed")), "j after Escape didn't move the file's cursor");
+    // Down moves the selection and stops at the last row; Enter opens the selected row.
+    assert!(shot("second") != shot("both"), "down didn't move the selection");
+    assert!(shot("second_again") == shot("second"), "down on the last row moved the selection");
+    assert!(pane(&shot("guide_again")) == pane(&guide), "Enter on the second row didn't open guide.md");
+    assert!(shot("clicked") == shot("guide_again"), "a click outside left the panel open");
+}
+
+#[test]
 fn file_opens_in_its_repository_at_the_line() {
     let out = out_dir("walkthrough-line");
     let script = out_dir("walkthrough-line-script").with_extension("txt");
