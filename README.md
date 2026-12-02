@@ -1,10 +1,16 @@
 # codey
 
-A minimal native viewer that opens a source file in a window with syntax highlighting, or a directory with a file tree. It is read-only and starts fast. Built with Rust and [GPUI](https://github.com/longbridge/gpui-kit).
+A minimal native source viewer: a file tree and syntax-highlighted code, with git change marks and a side-by-side diff. It is read-only and starts fast. Built with Rust and [GPUI](https://github.com/longbridge/gpui-kit).
 
 ```
 codey src/main.rs
 ```
+
+![The editor: the changed-files list on the left, and change marks in the gutter and on the scrollbar](docs/editor.png)
+
+⌘D swaps the editor for a side-by-side diff against `HEAD`, with the changed words marked:
+
+![The diff pane: HEAD on the left, the working tree on the right, removed and added lines in red and green](docs/diff.png)
 
 ## Install
 
