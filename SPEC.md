@@ -22,7 +22,6 @@ codey --diff [path]
 - LSP, diagnostics, go-to-definition
 - Diff features beyond the diff pane and the gutter's change marks below (see Future)
 - Settings UI
-- Single-instance / multiple windows in one process (see Decisions)
 
 ## Stack
 
@@ -55,16 +54,26 @@ codey --version
 - `FILE` is required, except with `--diff`. Relative paths resolve against the current working directory.
 - **A file opens in directory mode** (see Directory mode), not in a window of its own: the directory listed is the root of the git repository holding the file or, outside a repository (or if git isn't installed), the file's own directory. The file is open, selected in the All list (its parent directories expanded), scrolled to its `--line` if one was given, and has the keyboard. A file the list doesn't hold (an ignored file, or one past the 20,000-file limit) still opens; the tree then keeps its first row selected. There is no stdin input: `-` is a path like any other.
 - **`path:N` shorthand:** if `FILE` doesn't exist as given, but ends in `:N` (N all digits) and the part before the colon does exist, treat it as `--line N` on that path. This makes `grep -n` output pasteable while keeping filenames that contain colons, and Windows drive letters, working. If both `--line` and `:N` are given, `--line` wins.
-- The process **blocks** until the window closes, then exits `0`. This supports `git difftool` and `$EDITOR`-style use.
-  - Quit the app when the window closes. On macOS, GPUI doesn't do this by default.
-  - Call `cx.activate(true)` at launch so the window comes to the front when started from a terminal.
 - Every validation error is printed to stderr **before** any window opens, and the process exits non-zero.
+- **Inside `Codey.app`** (see The app), `codey` checks its arguments as above, hands the request to the app, and returns at once with exit `0`. It doesn't wait for the window.
+- **Outside a bundle** (a binary built by cargo, e.g. `cargo run`), and for scripted runs, the process opens its own window, blocks until it closes, then exits `0`. It quits when the window closes (GPUI doesn't on macOS by default) and calls `cx.activate(true)` at launch so the window comes to the front.
+
+## The app
+
+Installed as `Codey.app`, codey is one long-running process with one Dock icon and any number of windows, each watching its folder.
+
+- **Bundle:** `scripts/bundle.sh` builds `target/release/Codey.app` (`Info.plist` from `macos/Info.plist`, ad hoc signed); `--install` copies it to `/Applications`, registers it with Launch Services, and links `codey` in `~/.cargo/bin` to the binary inside it. The bundle registers the `codey` URL scheme and offers itself (never as the default) for folders and text files.
+- **Which role:** the binary checks whether it runs from inside a `.app` bundle (following symlinks). Started by macOS (no arguments, stdin not a terminal; an old-style `-psn_` argument is ignored), it runs as the app. With arguments it is the command line. `codey` typed with no arguments is still a usage error.
+- **Handoff:** after checking, the command line runs `open -a <its bundle> "codey://open?dir=…&file=…&line=…&diff=1&lang=…"`. The values are percent-encoded; `dir` is the canonical directory to list, `file` the path in it (already resolved: a file's repository root, `--diff`'s first changed file). macOS starts the app if needed or passes the URL to the running one, so there is never a second process. If `open` fails, `codey: <message>`, exit 1.
+- **Opening a request:** if a window already shows that directory, it comes to the front, showing the file (if one was asked for) at its line, as a diff with `--diff`. Otherwise listing and loading run off the main thread and a new window opens, its kind's saved frame moved 22 points down and right for each window already open (up to 8). A file that can no longer be shown still opens its folder, with the reason in place of the editor. Other errors (the folder gone since the check) go to stderr.
+- **Finder and the Dock:** a folder or file dropped on the Dock icon, or opened with Open With, opens as `codey PATH` would. Started without a request (from Finder or Spotlight), or with the Dock icon clicked while no window is open, the app shows the Open panel (folders and files, several at once).
+- **Windows:** ⌘W closes one; the app keeps running with none open and quits on ⌘Q. Menus: Codey (Services, Hide ⌘H, Quit ⌘Q), File (Open… ⌘⇧O, Go to File… ⌘O, Close Window ⌘W), View (All Files ⌘1, Changed Files ⌘0, Toggle Diff ⌘D), Window (Minimize ⌘M, Zoom, and the open windows, listed by macOS).
 
 ### Exit codes
 
 | Code | Meaning |
 |---|---|
-| 0 | Window opened and closed normally |
+| 0 | Window opened and closed normally; inside `Codey.app`, the request was handed to the app |
 | 1 | File or directory error (not found, permission denied, unreadable). With `--diff`: not a git repository (or an ignored file), git not found or failed, or no changes |
 | 2 | Usage error (from clap, including an unknown `--lang`) |
 | 3 | Unsupported content (binary file, or too large). With `--diff`: every changed file is binary or too large |
@@ -233,9 +242,9 @@ codey keeps each kind of window's size and position, and the tree's width, in a 
 
 - **Kinds:** a window (`codey FILE` or `codey DIR`) and a `--diff` window keep their own frames, since they want different sizes. ⌘D doesn't change a window's kind. The tree's width is one setting for every window. A `file` frame saved by older versions is kept in the file but no longer used.
 - **What a frame is:** the top-left corner, in points from the top left of the display the window was on; the size of the content, without the title bar (what a window opens with); the display, by its UUID, which lasts across restarts; and whether the window was maximized. A fullscreen window is saved as the window it returns to.
-- **Reading** happens once in `main`, before GPUI starts: one small file, no measurable cost. A missing or unreadable file, or an unreadable line in it, is ignored: that setting falls back to its default, with no message.
+- **Reading** happens each time a window opens, so a new window opens where the last of its kind closed: one small file, no measurable cost. A missing or unreadable file, or an unreadable line in it, is ignored: that setting falls back to its default, with no message.
 - **Using a frame:** only if its display is connected (the main display, for a frame saved without one) and the frame still fits there: at least 400×300, its top edge on the display, and at least 100 points of its title bar on screen. Otherwise the window opens at its default size, centred on the main display. A saved tree width is clamped to 140–600.
-- **Writing** happens once, as the app quits (the window closing, ⌘W, ⌘Q): the file is read again, this window's kind and the tree's width (if this window has a tree) are updated, and it is written beside and renamed into place, so other kinds' frames are kept and a reader never sees half a file. With several windows open at once, the last to close wins. A failure to write prints `codey: <path>: <message>` on stderr; the exit code stays 0.
+- **Writing** happens as each window closes (⌘W, the red button), and for every window still open as the app quits (⌘Q): the file is read again, that window's kind and the tree's width are updated, and it is written beside and renamed into place, so other kinds' frames are kept and a reader never sees half a file. With several windows open, the last to be saved wins. A failure to write prints `codey: <path>: <message>` on stderr; the exit code stays 0.
 - **Scripted runs** (`--script`) neither read nor write it unless `CODEY_STATE_DIR` is set, so their screenshots don't depend on earlier runs. The runner saves before it exits, as a quit would.
 
 Example:
@@ -251,8 +260,12 @@ tree 300
 ```
 codey/
 ├── Cargo.toml
+├── macos/Info.plist  # the bundle's, with @VERSION@ filled in by scripts/bundle.sh
+├── scripts/bundle.sh # build (and --install) Codey.app
 └── src/
-    ├── main.rs       # clap args, path:N parsing, read the file and list its repository, start app, map errors → exit codes
+    ├── main.rs       # clap args, path:N parsing, which role (app, handoff, own window), map errors → exit codes
+    ├── open.rs       # a path or request → what a window shows: resolve and check, list, load
+    ├── handoff.rs    # the codey:// URL, file URLs, finding the bundle, `open -a`
     ├── file.rs       # LoadedFile { name, path: PathBuf, text, lossy: bool }; validates bytes
     ├── language.rs   # detect(path, first_line, override) -> Option<&'static str>; --lang names
     ├── dir.rs        # the files under a directory as a tree (from git, or by walking)
@@ -267,8 +280,8 @@ codey/
     └── walkthrough.rs  # dev-only script runner (`walkthrough` feature): keystrokes in, screenshots out
 ```
 
-- `file.rs`, `language.rs`, `git.rs`, `diff.rs`, `dir.rs`, `vi.rs`, `fuzzy.rs`, `state.rs` and `watch.rs` have no GPUI dependency and are unit-tested.
-- `main.rs` does everything that can fail *before* calling into GPUI, so errors always reach the terminal.
+- `file.rs`, `language.rs`, `git.rs`, `diff.rs`, `dir.rs`, `vi.rs`, `fuzzy.rs`, `state.rs`, `watch.rs` and `handoff.rs` have no GPUI dependency and are unit-tested.
+- `main.rs` does everything that can fail *before* calling into GPUI or handing off, so errors always reach the terminal.
 
 ## Cargo.toml
 
@@ -280,6 +293,7 @@ The optional `walkthrough` feature adds the `--script` and `--script-out` flags 
 
 - Window shows highlighted content within **300 ms** for a 5K-line file on an M-series Mac (release build).
 - Scrolling stays at the display refresh rate on a 200K-line file.
+- Handing off to the running app adds what `open -a` costs (tens of milliseconds); the window then opens without starting GPUI. The command line checks a request without listing the directory; the app lists it.
 - Watching adds nothing to launch: git is asked for the ignored directories after the window opens, off the main thread. Reading a changed file again costs what opening it does.
 - Peak memory under **10×** the file size, plus baseline. Files over the large-file cutoff are plain text, so this target applies to them unhighlighted.
 
@@ -299,6 +313,7 @@ The optional `walkthrough` feature adds the `--script` and `--script-out` flags 
 - Directory listing: directories before files, names ignoring case; the walk skips `.git` and empty directories; a missing directory is an error; in a temporary repository, ignored and deleted files are left out and a subdirectory lists only its own files; the changed list has modified, added and untracked files with their letters, not deleted ones, and is relative to a subdirectory (skipped if git isn't installed).
 - Saved state: format and parse round-trip (display id, maximized); bad lines skipped, the rest kept; tree width clamped; a frame fits its display only if large enough and with its title bar on screen; saving merges with the kinds already in the file and creates its directory.
 - Watching: a changed path sorted into reading the shown file again, listing again and reading the changed list again: the shown file (even if ignored); an edited listed file and a directory; files and directories appearing and going; `.gitignore`; ignored directories, `.git` and paths outside; the git directory's `index` and `HEAD` and nothing else in it; a cut-off listing passing over unknown files; a path that listing again didn't list passed over until a `.gitignore` changes.
+- Handoff: requests round-trip through the URL (spaces, `&`, `%`, non-UTF-8 directories); `file://` URLs with and without a host; unknown schemes, a missing or relative `dir`, line 0 and bad escapes are refused; a bundle is found only with `Contents/MacOS` and an `Info.plist`.
 - Quick open matching: characters in order ignoring case; only the name, not the directory; word starts and humps; whole names and prefixes first; ties by name then path length; a `/` matching the directory; byte ranges with non-ASCII names, merged when adjacent; very long names.
 - `tests/cli.rs` runs the binary: `--line` with a directory → exit 2.
 
@@ -331,7 +346,7 @@ The window stays hidden unless `CODEY_WALKTHROUGH_SHOW` is set. `tests/walkthrou
 9. Typing in the editor changes nothing.
 10. `codey /etc/hosts` (outside a repository) opens the tree of `/etc` with `hosts` selected.
 11. `codey src/main.rs:40` and `codey --line 40 src/main.rs` open scrolled to line 40.
-12. Closing the window returns to the shell with exit 0 (`echo $?`).
+12. With `cargo run -- .` (no bundle), closing the window returns to the shell with exit 0 (`echo $?`).
 13. A 20 MB file opens as plain text with the large-file note.
 14. In a repo with an edited file, `codey --diff` opens the tree with that file side by side, scrolled to the first change, with red/green bands, darker bands on the changed words of an edited line, and blank padding rows that keep unchanged lines level.
 15. Scrolling either side (trackpad, wheel, scrollbar, PgUp/PgDn) moves the other in step, vertically and horizontally. This includes scrolling the left side right after launch, with the pointer already over it and not moved.
@@ -346,6 +361,8 @@ The window stays hidden unless `CODEY_WALKTHROUGH_SHOW` is set. `tests/walkthrou
 24. Resize and move `codey .`, drag the tree's divider, quit with ⌘Q, and run it again: it opens where it was, at that size, with the tree at that width; `codey src/main.rs` opens at the same size; `codey --diff` keeps its own size. The same after closing with the red button and with ⌘W. With the window on a second display, unplug it and relaunch: the window opens centred on the main display.
 25. In `codey .`, ⌘O and part of a file name list it with the typed letters in bold; ↓ / ↑ and Enter open another match; ⌘O again with an empty field lists the file before, and Enter returns to it; Escape returns the keys to the tree or the file; clicking the editor closes the panel. The editor's block cursor disappears while the panel has the keyboard.
 26. With `codey src/main.rs` open and scrolled, save the file from another editor (one that saves by writing a new file and renaming it, such as Vim, and one that writes in place): the text updates within a moment, the cursor and view stay on the same line, and the change marks follow; the same with the diff pane shown. `git commit` the file: its marks disappear. Delete it: the text stays and the status bar says `deleted on disk`; restore it with `git checkout`: it is shown again. Create a file: it appears in the All list without R; with the Changed list shown, it appears there too. Run `cargo build` with the window open: the tree doesn't flicker and the app stays idle afterwards.
+27. After `scripts/bundle.sh --install`: `codey .` returns to the shell at once and a window opens; Codey has one Dock icon. `codey .` again brings that window forward instead of opening a second; `codey src/main.rs:40` there shows the file at line 40; `codey ~/other` opens a second window, offset from the first, still one Dock icon. The Window menu lists both. ⌘W both: the app stays in the Dock; clicking the icon shows the Open panel; ⌘Q quits. `codey nope.rs` still prints its error and exits 1 without starting the app.
+28. With Codey not running, double-clicking it in Finder shows the Open panel; dropping a folder on the Dock icon opens it.
 
 ## Platforms
 
@@ -356,15 +373,15 @@ The window stays hidden unless `CODEY_WALKTHROUGH_SHOW` is set. `tests/walkthrou
 
 Resolved from the earlier open questions:
 
-- **Block, don't detach.** Blocking supports `git difftool` and `$EDITOR` use and keeps the exit codes meaningful. A `--detach` flag may come later.
+- **Detach, as a Mac app.** A window is kept open to watch a folder change, so codey runs as one app with many windows and `codey PATH` returns at once. There is no blocking mode (`--wait`): `git difftool` / `$EDITOR` use was given up. Exit codes still mean what they did, since everything is checked before the handoff.
 - **`--lang` is in v1.** stdin was too, until a file came to open in its repository's tree: stdin has no directory to show, and keeping it would have meant a window without a tree just for it.
 - **One kind of window.** `codey FILE` opens directory mode at the file's repository, so every feature (the changed list, F7 into the next file) has a tree to work with and there is no single-file view to keep in step.
 - **Jump to line is in v1** as `--line N` / `+N`, plus the guarded `path:N` shorthand.
 - **Watch the directory, not the file.** An editor's save often writes a new file and renames it over the old one, which a watch on the file itself would lose. One recursive FSEvents watch on the directory covers that, new and deleted files, and the tree, for the cost of filtering out what isn't listed.
-- **No single-instance mode.** It needs IPC and conflicts with blocking. Revisit only if detach becomes the default.
+- **Hand off through Launch Services, not our own IPC.** macOS already routes a bundled app's launches to the running copy, and `application:openURLs:` (GPUI's `on_open_urls`) delivers them; a custom `codey://` URL carries `--line`, `--diff` and `--lang`, which a file URL can't. A binary outside a bundle runs its own window so that `cargo run` tests the code just built, not the installed app.
 
 ## Future
 
-- **v1.1:** `--detach`.
+- The app: an icon; reopening the windows open at the last quit; recent folders in the Dock menu.
 - Watching: keep lines by content rather than by number when lines are added above the view.
 - Diff pane: choosing the base (`--diff <rev>`, staged only); deleted files.

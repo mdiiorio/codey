@@ -29,13 +29,17 @@ use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _;
 
 use crate::quick_open::{self, QuickOpen};
-use crate::{diff, dir, git, state, vi, watch};
+use crate::{diff, dir, git, handoff, open, state, vi, watch};
 
 actions!(
     codey,
     [
         CloseWindow,
         Quit,
+        Open,
+        Hide,
+        Minimize,
+        Zoom,
         NextChange,
         PreviousChange,
         NextFile,
@@ -123,37 +127,67 @@ pub type Script = Option<std::convert::Infallible>;
 /// Window size with the diff pane shown at launch (`--diff`): room for two
 /// sides.
 const DIFF_WINDOW: Size<Pixels> = size(px(1400.), px(800.));
+/// Window size otherwise.
+const DIR_WINDOW: Size<Pixels> = size(px(1280.), px(800.));
 
-/// What was saved from earlier runs, and where to save this one's.
+/// Where window frames and the tree width are kept.
 pub struct Memory {
     /// `None` keeps nothing (a scripted run without `CODEY_STATE_DIR`).
     pub path: Option<std::path::PathBuf>,
-    pub saved: state::State,
 }
 
-/// This run's window, to save at quit.
-struct Remember {
+/// How the process runs its windows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// One window, opened at launch; the process ends when it closes. A
+    /// binary outside `Codey.app`, and scripted runs.
+    Single,
+    /// `Codey.app`: windows open as requests arrive (`codey://` and file
+    /// URLs), and the app keeps running with none open.
+    App,
+}
+
+/// The open windows: to save each one's frame as it closes, and to find a
+/// folder's window when it is asked for again.
+struct Windows {
     path: Option<std::path::PathBuf>,
-    /// `file`, `dir` or `diff`: each kind of window keeps its own frame.
+    /// The tree width saved, for the window being opened.
+    tree_width: Option<f32>,
+    open: Vec<OpenWindow>,
+}
+
+struct OpenWindow {
+    id: WindowId,
+    handle: AnyWindowHandle,
+    /// The listed directory, canonical.
+    root: std::path::PathBuf,
+    /// `dir` or `diff`: each kind of window keeps its own frame.
     kind: &'static str,
     /// The window's latest frame, followed as it moves and resizes, since
-    /// the window is gone by the time the app quits.
+    /// the window is gone by the time it is saved.
     frame: Option<state::Frame>,
-    /// The tree's width as saved, and the live one once a tree is shown.
-    tree_width: Option<f32>,
-    tree: Option<Entity<ResizableState>>,
+    /// The split between the tree and the file, for the tree's width.
+    tree: Entity<ResizableState>,
+    view: WeakEntity<DirView>,
 }
 
-impl Global for Remember {}
+impl Global for Windows {}
 
-/// Save the window's frame and the tree's width. Runs once, as the app
-/// quits; a failure is only reported, since the window is already gone.
-pub fn save_memory(cx: &mut App) {
-    let Some(remember) = cx.try_global::<Remember>() else { return };
-    let (Some(path), Some(frame)) = (&remember.path, remember.frame.clone()) else { return };
-    let tree_width = remember.tree.as_ref().and_then(|t| t.read(cx).sizes().first().copied()).map(f32::from);
-    if let Err(err) = state::save(path, remember.kind, frame, tree_width) {
+/// Save one window's frame and the tree's width. A failure is only
+/// reported, since the window is already gone.
+fn save_window(path: Option<&std::path::Path>, w: &OpenWindow, cx: &App) {
+    let (Some(path), Some(frame)) = (path, w.frame.clone()) else { return };
+    let tree_width = w.tree.read(cx).sizes().first().copied().map(f32::from);
+    if let Err(err) = state::save(path, w.kind, frame, tree_width) {
         eprintln!("codey: {}: {err}", path.display());
+    }
+}
+
+/// Save every open window, as the app quits.
+pub fn save_memory(cx: &mut App) {
+    let Some(windows) = cx.try_global::<Windows>() else { return };
+    for w in &windows.open {
+        save_window(windows.path.as_deref(), w, cx);
     }
 }
 
@@ -184,14 +218,14 @@ fn current_frame(window: &Window, cx: &App) -> state::Frame {
 
 /// The tree's starting width: as last saved, or the default.
 fn saved_tree_width(cx: &App) -> Pixels {
-    cx.try_global::<Remember>().and_then(|r| r.tree_width).map_or(TREE_WIDTH, px)
+    cx.try_global::<Windows>().and_then(|w| w.tree_width).map_or(TREE_WIDTH, px)
 }
 
 /// Where the window opens: its kind's saved frame, on the display it was
 /// on, if that display is still there and the frame still fits on it;
 /// else `default`, centred on the main display.
-fn window_bounds(memory: &Memory, kind: &str, default: Size<Pixels>, cx: &App) -> (WindowBounds, Option<DisplayId>) {
-    let saved = memory.saved.windows.get(kind).and_then(|f| {
+fn window_bounds(saved: &state::State, kind: &str, default: Size<Pixels>, cx: &App) -> (WindowBounds, Option<DisplayId>) {
+    let saved = saved.windows.get(kind).and_then(|f| {
         let display = match &f.display {
             Some(id) => cx.displays().into_iter().find(|d| d.uuid().is_ok_and(|u| u.to_string().eq_ignore_ascii_case(id)))?,
             None => cx.primary_display()?,
@@ -209,96 +243,284 @@ fn window_bounds(memory: &Memory, kind: &str, default: Size<Pixels>, cx: &App) -
     }
 }
 
-/// Open a directory window and block until it closes.
-pub fn run_dir(config: DirConfig, memory: Memory, script: Script) {
-    let dir_window = size(px(1280.), px(800.));
-    let (title, kind, window_size) = match &config.start {
-        Some(Start { file, diff: true, .. }) => (file.diff_title.clone(), "diff", DIFF_WINDOW),
-        Some(Start { file, .. }) => (file.title.clone(), "dir", dir_window),
-        None => (config.title.clone(), "dir", dir_window),
+/// Run the app: `first` opens at launch. In `Mode::Single` the process
+/// ends when its window closes; in `Mode::App` it keeps running and opens
+/// a window for each URL it is given.
+pub fn run(first: Option<DirConfig>, memory: Memory, script: Script, mode: Mode) {
+    let quit_mode = match mode {
+        Mode::Single => QuitMode::LastWindowClosed,
+        Mode::App => QuitMode::Explicit,
     };
-    launch(title, kind, window_size, memory, script, move |window, cx| DirView::new(config, window, cx));
-}
-
-fn launch<V: Render + 'static>(
-    title: String,
-    kind: &'static str,
-    window_size: Size<Pixels>,
-    memory: Memory,
-    script: Script,
-    build: impl FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
-) {
     // Without the bundled assets every icon (tree chevrons, the find bar's buttons) draws blank.
-    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
+    let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets).with_quit_mode(quit_mode);
+    // URLs can arrive before launching finishes, and their callback has no
+    // `App`: queue them for a task to open.
+    let (urls_tx, mut urls) = futures::channel::mpsc::unbounded::<String>();
+    if mode == Mode::App {
+        app.on_open_urls(move |list| {
+            for url in list {
+                let _ = urls_tx.unbounded_send(url);
+            }
+        });
+        // The Dock icon clicked with no window open.
+        app.on_reopen(|cx| {
+            if cx.windows().is_empty() {
+                prompt_open(cx);
+            }
+        });
+    }
+    app.run(move |cx| {
         gpui_kit::init(cx);
         pick_fonts(cx);
         bind_keys(cx);
+        set_menus(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
-        // Closing the only window ends the process (macOS keeps apps alive otherwise).
-        cx.on_window_closed(|cx, _| cx.quit()).detach();
+        cx.on_action(|_: &Open, cx| prompt_open(cx));
+        cx.on_action(|_: &Hide, cx| cx.hide());
+        cx.set_global(Windows { path: memory.path, tree_width: None, open: Vec::new() });
+        cx.on_window_closed(|cx, id| {
+            let windows = cx.global_mut::<Windows>();
+            if let Some(ix) = windows.open.iter().position(|w| w.id == id) {
+                let closed = windows.open.remove(ix);
+                let path = windows.path.clone();
+                save_window(path.as_deref(), &closed, cx);
+            }
+        })
+        .detach();
+        cx.on_app_quit(|cx| {
+            save_memory(cx);
+            async {}
+        })
+        .detach();
         // A scripted run stays hidden so it doesn't take focus; the runner draws its own frames.
         let hidden = script.is_some() && std::env::var_os("CODEY_WALKTHROUGH_SHOW").is_none();
         if !hidden {
             cx.activate(true);
         }
 
-        let (bounds, display_id) = window_bounds(&memory, kind, window_size, cx);
-        cx.set_global(Remember { path: memory.path, kind, frame: None, tree_width: memory.saved.tree_width, tree: None });
-        cx.on_app_quit(|cx| {
-            save_memory(cx);
-            async {}
-        })
-        .detach();
-        let options = WindowOptions {
-            window_bounds: Some(bounds),
-            display_id,
-            window_min_size: Some(size(px(400.), px(300.))),
-            titlebar: Some(TitlebarOptions {
-                title: Some(title.into()),
-                ..Default::default()
-            }),
-            show: !hidden,
-            focus: !hidden,
-            ..Default::default()
-        };
-
-        let result = gpui_kit::open_window(options, cx, |window, cx| {
-            Theme::sync_system_appearance(Some(window), cx);
-            set_editor_background(cx);
-            cx.new(|cx| {
-                let view = build(window, cx);
-                // Follow the window's frame, to save it at quit.
-                cx.global_mut::<Remember>().frame = Some(current_frame(window, cx));
-                cx.observe_window_bounds(window, |_, window, cx| {
-                    let frame = current_frame(window, cx);
-                    cx.global_mut::<Remember>().frame = Some(frame);
-                })
-                .detach();
-                view
-            })
-        });
-        let window = match result {
-            Ok((window, _)) => window,
-            Err(err) => {
-                eprintln!("codey: failed to open window: {err}");
-                std::process::exit(1);
-            }
-        };
-        match script {
-            #[cfg(feature = "walkthrough")]
-            Some(script) => {
-                // Fades run on the wall clock, so a screenshot taken mid-fade differs
-                // from run to run. Reduced motion makes them snap.
-                cx.set_reduce_motion(true);
-                crate::walkthrough::start(script, window, cx);
-            }
-            #[cfg(not(feature = "walkthrough"))]
-            Some(never) => match never {},
-            None => {
-                let _ = window;
+        if let Some(config) = first {
+            let window = match open_dir_window(config, hidden, cx) {
+                Ok(window) => window,
+                Err(err) => {
+                    eprintln!("codey: failed to open window: {err}");
+                    std::process::exit(1);
+                }
+            };
+            match script {
+                #[cfg(feature = "walkthrough")]
+                Some(script) => {
+                    // Fades run on the wall clock, so a screenshot taken mid-fade differs
+                    // from run to run. Reduced motion makes them snap.
+                    cx.set_reduce_motion(true);
+                    crate::walkthrough::start(script, window, cx);
+                }
+                #[cfg(not(feature = "walkthrough"))]
+                Some(never) => match never {},
+                None => {
+                    let _ = window;
+                }
             }
         }
+
+        if mode == Mode::App {
+            let asked = Rc::new(std::cell::Cell::new(false));
+            let asked_in_loop = asked.clone();
+            cx.spawn(async move |cx| {
+                while let Some(url) = urls.next().await {
+                    asked_in_loop.set(true);
+                    match handoff::parse_url(&url) {
+                        Some(incoming) => open_incoming(incoming, cx).await,
+                        None => eprintln!("codey: can't open {url}"),
+                    }
+                }
+            })
+            .detach();
+            // Started on its own (from Finder, say) rather than for a URL:
+            // ask what to open.
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(LAUNCH_ASK_DELAY).await;
+                if !asked.get() {
+                    cx.update(|cx| {
+                        if cx.windows().is_empty() {
+                            prompt_open(cx);
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
     });
+}
+
+/// How long the app waits at launch for a URL before asking what to open.
+const LAUNCH_ASK_DELAY: Duration = Duration::from_millis(500);
+
+/// The Open panel: folders or files, each opened as `codey PATH` would.
+fn prompt_open(cx: &mut App) {
+    let paths = cx.prompt_for_paths(PathPromptOptions { files: true, directories: true, multiple: true, prompt: Some("Open".into()) });
+    cx.activate(true);
+    cx.spawn(async move |cx| {
+        let Ok(Ok(Some(paths))) = paths.await else { return };
+        for path in paths {
+            open_incoming(handoff::Incoming::Path(path), cx).await;
+        }
+    })
+    .detach();
+}
+
+/// Open what a URL or the Open panel asked for: bring the folder's window
+/// to the front (showing the file, if one was asked for) or open a new
+/// window. Listing and loading run off the main thread. Errors can't reach
+/// a terminal here, so they go to stderr (the system log).
+async fn open_incoming(incoming: handoff::Incoming, cx: &mut AsyncApp) {
+    let request = match incoming {
+        handoff::Incoming::Request(request) => request,
+        handoff::Incoming::Path(path) => match cx.background_spawn(async move { open::request_for_path(&path) }).await {
+            Ok(request) => request,
+            Err(err) => {
+                eprintln!("codey: {err}");
+                return;
+            }
+        },
+    };
+    let existing = cx.update(|cx| {
+        cx.global::<Windows>().open.iter().find(|w| w.root == request.dir).map(|w| (w.handle, w.view.clone()))
+    });
+    if let Some((handle, view)) = existing {
+        let _ = cx.update(|cx| {
+            cx.activate(true);
+            handle.update(cx, |_, window, cx| {
+                if let Some(file) = &request.file {
+                    let _ = view.update(cx, |view, cx| view.show_request(file, request.line, request.diff, window, cx));
+                }
+                window.activate_window();
+            })
+        });
+        return;
+    }
+    // A file that can't be shown (binary, say) still opens its folder, with
+    // the reason in place of the editor, as when it's picked in the tree.
+    let (config, failed_file) = cx
+        .background_spawn(async move {
+            match open::dir_config(request.clone(), None) {
+                Err(_) if request.file.is_some() => {
+                    let failed = request.file.clone().map(|file| (file, request.line, request.diff));
+                    (open::dir_config(handoff::Request { file: None, ..request }, None), failed)
+                }
+                result => (result, None),
+            }
+        })
+        .await;
+    cx.update(|cx| match config {
+        Ok(config) => {
+            cx.activate(true);
+            let handle = match open_dir_window(config, false, cx) {
+                Ok(handle) => handle,
+                Err(err) => return eprintln!("codey: failed to open window: {err}"),
+            };
+            let Some((file, line, diff)) = failed_file else { return };
+            let view = cx.global::<Windows>().open.iter().find(|w| w.handle == handle).map(|w| w.view.clone());
+            let _ = handle.update(cx, |_, window, cx| {
+                if let Some(view) = view {
+                    let _ = view.update(cx, |view, cx| view.show_request(&file, line, diff, window, cx));
+                }
+            });
+        }
+        Err(err) => eprintln!("codey: {err}"),
+    });
+}
+
+/// How far each new window is moved from the saved frame while others are
+/// open, so they don't stack exactly.
+const CASCADE: f32 = 22.;
+
+/// Open a directory window, where its kind's saved frame says (moved a
+/// little when other windows are open).
+fn open_dir_window(config: DirConfig, hidden: bool, cx: &mut App) -> anyhow::Result<AnyWindowHandle> {
+    let (title, kind, window_size) = match &config.start {
+        Some(Start { file, diff: true, .. }) => (file.diff_title.clone(), "diff", DIFF_WINDOW),
+        Some(Start { file, .. }) => (file.title.clone(), "dir", DIR_WINDOW),
+        None => (config.title.clone(), "dir", DIR_WINDOW),
+    };
+    let root = config.root.clone();
+    // Read each time, so a window opens where the last one of its kind closed.
+    let saved = cx.global::<Windows>().path.as_deref().map(state::load).unwrap_or_default();
+    let (mut bounds, display_id) = window_bounds(&saved, kind, window_size, cx);
+    let others = cx.global::<Windows>().open.len();
+    if others > 0 {
+        if let WindowBounds::Windowed(b) = &mut bounds {
+            let step = px(CASCADE * (others % 8) as f32);
+            b.origin = point(b.origin.x + step, b.origin.y + step);
+        }
+    }
+    cx.global_mut::<Windows>().tree_width = saved.tree_width;
+    let options = WindowOptions {
+        window_bounds: Some(bounds),
+        display_id,
+        window_min_size: Some(size(px(400.), px(300.))),
+        titlebar: Some(TitlebarOptions {
+            title: Some(title.into()),
+            ..Default::default()
+        }),
+        show: !hidden,
+        focus: !hidden,
+        ..Default::default()
+    };
+    let (handle, view) = gpui_kit::open_window(options, cx, |window, cx| {
+        Theme::sync_system_appearance(Some(window), cx);
+        set_editor_background(cx);
+        cx.new(|cx| {
+            let view = DirView::new(config, window, cx);
+            // Follow the window's frame, to save it when it closes.
+            let id = window.window_handle().window_id();
+            cx.observe_window_bounds(window, move |_, window, cx| {
+                let frame = current_frame(window, cx);
+                if let Some(w) = cx.global_mut::<Windows>().open.iter_mut().find(|w| w.id == id) {
+                    w.frame = Some(frame);
+                }
+            })
+            .detach();
+            view
+        })
+    })?;
+    let frame = handle.update(cx, |_, window, cx| current_frame(window, cx)).ok();
+    let tree = view.read(cx).split.clone();
+    cx.global_mut::<Windows>().open.push(OpenWindow {
+        id: handle.window_id(),
+        handle,
+        root,
+        kind,
+        frame,
+        tree,
+        view: view.downgrade(),
+    });
+    Ok(handle)
+}
+
+fn set_menus(cx: &mut App) {
+    cx.set_menus([
+        Menu::new("Codey").items([
+            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action("Hide Codey", Hide),
+            MenuItem::separator(),
+            MenuItem::action("Quit Codey", Quit),
+        ]),
+        Menu::new("File").items([
+            MenuItem::action("Open…", Open),
+            MenuItem::action("Go to File…", GoToFile),
+            MenuItem::separator(),
+            MenuItem::action("Close Window", CloseWindow),
+        ]),
+        Menu::new("View").items([
+            MenuItem::action("All Files", ShowAllFiles),
+            MenuItem::action("Changed Files", ShowChangedFiles),
+            MenuItem::separator(),
+            MenuItem::action("Toggle Diff", ToggleDiff),
+        ]),
+        // GPUI makes the menu named "Window" the one macOS lists windows in.
+        Menu::new("Window").items([MenuItem::action("Minimize", Minimize), MenuItem::action("Zoom", Zoom)]),
+    ]);
 }
 
 fn bind_keys(cx: &mut App) {
@@ -356,6 +578,9 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-1", ShowAllFiles, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-shift-o", Open, None),
+        KeyBinding::new("cmd-h", Hide, None),
+        KeyBinding::new("cmd-m", Minimize, None),
     ]);
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([
@@ -366,6 +591,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-1", ShowAllFiles, None),
         KeyBinding::new("ctrl-w", CloseWindow, None),
         KeyBinding::new("ctrl-q", Quit, None),
+        KeyBinding::new("ctrl-shift-o", Open, None),
         KeyBinding::new("alt-f4", CloseWindow, None),
     ]);
 }
@@ -1764,9 +1990,8 @@ impl DirView {
 
         let dir_status: SharedString = status.into();
         let split = cx.new(|_| ResizableState::default());
+        // `open_dir_window` sets the saved width before building the view.
         let tree_width = saved_tree_width(cx);
-        // `launch` sets this up before building the view.
-        cx.global_mut::<Remember>().tree = Some(split.clone());
         let mut view = Self {
             trees,
             mode: ALL_FILES,
@@ -1795,21 +2020,46 @@ impl DirView {
         // at its `--line` if any, selected in the tree and given the keys.
         let focus = match start {
             Some(Start { path, file, diff }) => {
-                view.pane.diff_on = diff;
-                let line = file.initial_line.map(|line| line.min(file.line_count.max(1) as u32));
-                let id = SharedString::from(path);
-                view.show_loaded(id.clone(), Ok(file), false, window, cx);
-                view.select_in_tree(&id, cx);
-                if let Some(line) = line {
-                    let editor = view.pane.editor.clone();
-                    place_at(editor, line as usize - 1, 0, LINE_CONTEXT_ABOVE as f64, window, cx, 0);
-                }
-                view.pane.focus_handle(cx)
+                let line = file.initial_line;
+                view.show_start(path.into(), Ok(file), line, diff, window, cx)
             }
             None => view.trees[ALL_FILES].focus_handle(cx),
         };
         window.defer(cx, move |window, cx| focus.focus(window, cx));
         view
+    }
+
+    /// Show a file asked for from outside (the command line, Finder):
+    /// selected in the tree, at `line`, as a diff with `diff`. Returns what
+    /// should get the keys.
+    fn show_start(
+        &mut self,
+        id: SharedString,
+        loaded: Result<ViewerConfig, String>,
+        line: Option<u32>,
+        diff: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> FocusHandle {
+        self.pane.diff_on = diff;
+        let line = match &loaded {
+            Ok(file) => line.map(|line| line.min(file.line_count.max(1) as u32)),
+            Err(_) => None,
+        };
+        self.show_loaded(id.clone(), loaded, false, window, cx);
+        self.select_in_tree(&id, cx);
+        if let Some(line) = line {
+            let editor = self.pane.editor.clone();
+            place_at(editor, line as usize - 1, 0, LINE_CONTEXT_ABOVE as f64, window, cx, 0);
+        }
+        if self.message.is_some() { self.trees[self.mode].focus_handle(cx) } else { self.pane.focus_handle(cx) }
+    }
+
+    /// The app was asked for a file in this window's folder.
+    fn show_request(&mut self, rel: &str, line: Option<u32>, diff: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let loaded = (self.load)(rel);
+        let focus = self.show_start(rel.to_string().into(), loaded, line, diff, window, cx);
+        focus.focus(window, cx);
     }
 
     /// Select `id` in the shown list, expanding the directories above it.
@@ -2321,6 +2571,14 @@ impl DirView {
         window.remove_window();
     }
 
+    fn minimize(&mut self, _: &Minimize, window: &mut Window, _: &mut Context<Self>) {
+        window.minimize_window();
+    }
+
+    fn zoom(&mut self, _: &Zoom, window: &mut Window, _: &mut Context<Self>) {
+        window.zoom_window();
+    }
+
     fn vi(&mut self, cmd: ViScroll, window: &mut Window, cx: &mut Context<Self>) {
         self.pane.vi(cmd, window, cx);
     }
@@ -2413,6 +2671,8 @@ impl Render for DirView {
             .size_full()
             .relative()
             .on_action(cx.listener(Self::close_window))
+            .on_action(cx.listener(Self::minimize))
+            .on_action(cx.listener(Self::zoom))
             .on_action(cx.listener(Self::go_to_file))
             .on_action(cx.listener(Self::show_all_files))
             .on_action(cx.listener(Self::show_changed_files))

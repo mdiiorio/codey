@@ -17,8 +17,12 @@ codey src/main.rs
 Requires Rust (stable, via [rustup](https://rustup.rs)). macOS is the supported platform for now.
 
 ```
-cargo install --path .
+scripts/bundle.sh --install
 ```
+
+This builds `Codey.app`, copies it to `/Applications` and links `codey` in `~/.cargo/bin` to it. `codey` then hands each folder to the running app and returns at once: one Dock icon, a window per folder, each kept up to date as files change. Folders can also be dropped on the Dock icon, or opened with File › Open… (⌘⇧O).
+
+`cargo install --path .` still works, without the app: each `codey` then runs its own window and returns when it closes.
 
 ## Usage
 
@@ -32,7 +36,7 @@ codey --diff                 # changed files in this git repo vs HEAD, side by s
 codey --diff src/            # same, limited to changes under src/
 ```
 
-`codey` blocks until the window is closed, so it works as a `git difftool`- or `$EDITOR`-style command.
+Running `codey` again for a folder that's already open brings its window to the front (showing the file, if one is given).
 
 **Keys:** ⌘C copy · ⌘A select all · ⌘F find · ⌘W / ⌘Q close. vi navigation: h j k l · w / W next word · / find · ⌃E / ⌃Y scroll a line · ⌃D / ⌃U half page. In a directory: arrow keys (or h j k l) move and expand / collapse; o / Enter opens a file or toggles a directory (g o opens without leaving the tree; moving the selection opens nothing); p / x go to / close the parent; g g / G first / last row; R refreshes; ⌘1 shows and focuses the list of all files, ⌘0 the list of changed files (per git); Esc focuses the file; ⌘O finds a file by name (IntelliJ-style quick open). In `--diff`: F7 / Shift+F7 next / previous change (continuing into the next / previous file); ⌥F7 / ⇧⌥F7 next / previous file.
 
@@ -46,7 +50,7 @@ codey --diff src/            # same, limited to changes under src/
 
 | Code | Meaning |
 |---|---|
-| 0 | Window opened and closed normally |
+| 0 | Opened (handed to the app, or the window closed normally) |
 | 1 | File or directory error (not found, unreadable); with `--diff`, not a git repo or no changes |
 | 2 | Usage error |
 | 3 | Unsupported content (binary or too large) |
@@ -55,7 +59,7 @@ codey --diff src/            # same, limited to changes under src/
 
 ```
 cargo test
-cargo run -- src/main.rs
+cargo run -- src/main.rs   # a binary outside Codey.app runs its own window
 ```
 
 See [SPEC.md](SPEC.md) for the full behaviour and [AGENTS.md](AGENTS.md) for notes on working in the codebase.

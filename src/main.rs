@@ -3,7 +3,9 @@ mod dir;
 mod file;
 mod fuzzy;
 mod git;
+mod handoff;
 mod language;
+mod open;
 mod quick_open;
 mod state;
 mod vi;
@@ -13,12 +15,11 @@ mod watch;
 mod walkthrough;
 
 use std::ffi::OsString;
+use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
-
-use crate::file::LoadedFile;
 
 /// A minimal native read-only source viewer.
 #[derive(Parser, Debug)]
@@ -71,157 +72,74 @@ struct Target {
 }
 
 fn main() -> ExitCode {
+    let bundle = handoff::bundle();
+    // macOS starts the app with no arguments (or an old `-psn_` one) and
+    // stdin not a terminal; `codey` typed with no arguments is a usage error.
+    let user_args = std::env::args_os().skip(1).filter(|a| !a.to_string_lossy().starts_with("-psn_")).count();
+    if bundle.is_some() && user_args == 0 && !std::io::stdin().is_terminal() {
+        viewer::run(None, memory(&None), None, viewer::Mode::App);
+        return ExitCode::SUCCESS;
+    }
+
     let args = Args::parse_from(rewrite_plus_line(std::env::args_os()));
     // Loaded first so a bad script is reported before any other work.
     let script = match load_script(&args) {
         Ok(script) => script,
         Err(code) => return code,
     };
-    if args.diff {
-        return run_diff(&args, script);
-    }
-    let file = args.file.as_deref().expect("clap requires FILE without --diff");
-
-    let Target { path, line: path_line } = resolve_target(file, |p| p.exists());
-    if path.is_dir() {
-        if args.line.is_some() {
+    let lang = open::lang_name(args.lang.map(|l| l.0));
+    let resolved = if args.diff {
+        let path = args.file.clone().unwrap_or_else(|| PathBuf::from("."));
+        open::resolve_diff(&path, lang)
+    } else {
+        let file = args.file.as_deref().expect("clap requires FILE without --diff");
+        let Target { path, line: path_line } = resolve_target(file, |p| p.exists());
+        if path.is_dir() && args.line.is_some() {
             eprintln!("codey: --line needs a file, not a directory");
             return ExitCode::from(2);
         }
-        return run_dir(&path, &args, script, None);
-    }
-    // Messages show the path as typed (minus any `:N` suffix).
-    let loaded = match file::load_path(&path, &path.to_string_lossy()) {
-        Ok(f) => f,
-        Err(err) => {
-            eprintln!("codey: {}: {err}", path.display());
-            return ExitCode::from(err.exit_code() as u8);
+        open::resolve_path(&path, args.line.or(path_line), lang)
+    };
+    let resolved = match resolved {
+        Ok(resolved) => resolved,
+        Err(failure) => {
+            eprintln!("codey: {}", failure.message);
+            return ExitCode::from(failure.code);
         }
     };
-    let canonical = loaded.path.clone();
-    let config = viewer_config(loaded, args.lang.map(|l| l.0), args.line.or(path_line));
-    run_file(&canonical, config, false, &args, script)
-}
 
-/// `codey FILE`: directory mode at the file's git repository (or, outside
-/// one, its directory), with the file open and selected in the tree.
-/// `path` is the file's canonical path.
-fn run_file(path: &Path, file: viewer::ViewerConfig, diff: bool, args: &Args, script: viewer::Script) -> ExitCode {
-    let (root, rel) = file_root(path);
-    run_dir(&root, args, script, Some(viewer::Start { path: rel, file, diff }))
-}
-
-/// The directory to list for the file at `path` (canonical), and the file's
-/// path relative to it with `/` separators.
-fn file_root(path: &Path) -> (PathBuf, String) {
-    let parent = path.parent().unwrap_or(Path::new("/"));
-    let root = git::repo_root(parent).ok().filter(|root| path.starts_with(root)).unwrap_or_else(|| parent.to_path_buf());
-    let rel = path.strip_prefix(&root).unwrap_or(path);
-    let rel: Vec<_> = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect();
-    (root, rel.join("/"))
-}
-
-/// The window frames and tree width saved by earlier runs, read before GPUI
-/// starts (one small file). A scripted run keeps nothing unless
-/// `CODEY_STATE_DIR` points it somewhere, so its screenshots don't depend on
-/// earlier runs.
-fn memory(script: &viewer::Script) -> viewer::Memory {
-    let keep = script.is_none() || std::env::var_os(state::DIR_VAR).is_some();
-    let path = if keep { state::path() } else { None };
-    let saved = path.as_deref().map(state::load).unwrap_or_default();
-    viewer::Memory { path, saved }
-}
-
-/// Everything the window shows for one loaded file.
-fn viewer_config(loaded: LoadedFile, lang: Option<Option<&'static str>>, initial_line: Option<u32>) -> viewer::ViewerConfig {
-    let detected = language::detect(Some(&loaded.path), loaded.first_line(), lang);
-    let line_count = loaded.line_count();
-    let too_large = language::too_large_to_highlight(loaded.text.len(), line_count);
-    let base = git::head_text(&loaded.path);
-    let marks = base.as_deref().map(|base| diff::gutter_marks(base, &loaded.text));
-    viewer::ViewerConfig {
-        title: window_title(&loaded, too_large, false),
-        diff_title: window_title(&loaded, too_large, true),
-        base,
-        language: if too_large { None } else { detected },
-        language_display: language::display_name(detected),
-        line_count,
-        lossy: loaded.lossy,
-        highlighting_off: too_large && detected.is_some(),
-        initial_line,
-        marks,
-        text: loaded.text,
+    // Inside Codey.app: hand the request to the running app (starting it
+    // if needed) and return. A scripted run keeps its window here.
+    if let (Some(app), None) = (&bundle, &script) {
+        return match handoff::send(app, &handoff::to_url(&resolved.request)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("codey: {err}");
+                ExitCode::from(1)
+            }
+        };
     }
-}
 
-/// `codey <DIR>`: list the directory here, before GPUI starts. Files load
-/// later from the window, where an error is shown in place of the file.
-/// `start` is a file, already loaded, to open at launch.
-fn run_dir(path: &Path, args: &Args, script: viewer::Script, start: Option<viewer::Start>) -> ExitCode {
-    let listing = match dir::list(path) {
-        Ok(listing) => listing,
+    // A binary outside a bundle (built by cargo) runs its own window, and
+    // quits when the window closes.
+    let config = match open::dir_config(resolved.request, resolved.start) {
+        Ok(config) => config,
         Err(err) => {
-            eprintln!("codey: {}: {err}", path.display());
+            eprintln!("codey: {err}");
             return ExitCode::from(1);
         }
     };
-    let root = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let title = dir_title(&root);
-    let status = dir_status(&listing);
-    let lang = args.lang.map(|l| l.0);
-    // Read again each time the changed-files tab is shown.
-    // `R` in the tree lists the directory again.
-    let watch_root = root.clone();
-    let reload_root = root.clone();
-    let reload = move || match dir::list(&reload_root) {
-        Ok(listing) => {
-            let status = dir_status(&listing);
-            Ok(viewer::Relisting { status, truncated: listing.truncated, nodes: listing.nodes })
-        }
-        Err(err) => Err(err.to_string()),
-    };
-    let changed_root = root.clone();
-    let changed = move || dir::changed(&changed_root).map_err(|e| e.to_string());
-    let load = move |rel: &str| -> Result<viewer::ViewerConfig, String> {
-        let loaded = file::load_path(&root.join(rel), rel).map_err(|e| e.to_string())?;
-        Ok(viewer_config(loaded, lang, None))
-    };
-    let config = viewer::DirConfig {
-        title,
-        status,
-        root: watch_root,
-        truncated: listing.truncated,
-        nodes: listing.nodes,
-        load: std::sync::Arc::new(load),
-        reload: std::sync::Arc::new(reload),
-        changed: std::sync::Arc::new(changed),
-        start,
-    };
     let memory = memory(&script);
-    viewer::run_dir(config, memory, script);
+    viewer::run(Some(config), memory, script, viewer::Mode::Single);
     ExitCode::SUCCESS
 }
 
-/// `codey — ~/src`.
-fn dir_title(root: &Path) -> String {
-    let name = root.file_name().map_or_else(|| root.display().to_string(), |n| n.to_string_lossy().into_owned());
-    match root.parent() {
-        Some(parent) => format!("{name} — {}", tildify(parent)),
-        None => name,
-    }
-}
-
-/// `128 files · ignored files hidden`, plus a note when the listing was cut short.
-fn dir_status(listing: &dir::Listing) -> String {
-    let n = listing.file_count;
-    let mut s = format!("{n} {}", if n == 1 { "file" } else { "files" });
-    if listing.truncated {
-        s = format!("first {s} shown");
-    }
-    if listing.from_git {
-        s.push_str(" · ignored files hidden");
-    }
-    s
+/// Where window frames and the tree width are kept. A scripted run keeps
+/// nothing unless `CODEY_STATE_DIR` points it somewhere, so its screenshots
+/// don't depend on earlier runs.
+fn memory(script: &viewer::Script) -> viewer::Memory {
+    let keep = script.is_none() || std::env::var_os(state::DIR_VAR).is_some();
+    viewer::Memory { path: if keep { state::path() } else { None } }
 }
 
 /// Read the `--script` file, if one was given.
@@ -237,59 +155,6 @@ fn load_script(args: &Args) -> Result<viewer::Script, ExitCode> {
 #[cfg(not(feature = "walkthrough"))]
 fn load_script(_: &Args) -> Result<viewer::Script, ExitCode> {
     Ok(None)
-}
-
-/// `codey --diff [PATH]`: a directory (default `.`) opens with its first
-/// changed file shown as a diff; a file opens with its diff shown.
-/// Everything that can fail happens here, before GPUI starts.
-fn run_diff(args: &Args, script: viewer::Script) -> ExitCode {
-    let fail = |err: git::GitError| {
-        eprintln!("codey: {err}");
-        ExitCode::from(err.exit_code() as u8)
-    };
-    let path = args.file.clone().unwrap_or_else(|| PathBuf::from("."));
-    let lang = args.lang.map(|l| l.0);
-    if path.is_dir() {
-        let changed = match dir::changed(&path) {
-            Ok(c) => c,
-            Err(e) => return fail(e),
-        };
-        let files = dir::file_paths(&changed.nodes);
-        if files.is_empty() {
-            return fail(git::GitError::NoChanges);
-        }
-        // The first file, in the tree's order, that can be shown and still
-        // differs from `HEAD`.
-        let start = files.into_iter().find_map(|rel| {
-            let loaded = file::load_path(&path.join(&rel), &rel).ok()?;
-            let config = viewer_config(loaded, lang, None);
-            let changed = config.marks.as_ref().is_some_and(|m| !m.is_empty());
-            changed.then_some(viewer::Start { path: rel, file: config, diff: true })
-        });
-        return match start {
-            Some(start) => run_dir(&path, args, script, Some(start)),
-            None => fail(git::GitError::NothingShowable),
-        };
-    }
-    let loaded = match file::load_path(&path, &path.to_string_lossy()) {
-        Ok(f) => f,
-        Err(err) => {
-            eprintln!("codey: {}: {err}", path.display());
-            return ExitCode::from(err.exit_code() as u8);
-        }
-    };
-    let canonical = loaded.path.clone();
-    let config = viewer_config(loaded, lang, None);
-    match &config.marks {
-        None => {
-            // Say why: outside a repository, git missing, or an ignored file.
-            let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-            return fail(git::repo_root(dir).err().unwrap_or(git::GitError::NoChanges));
-        }
-        Some(marks) if marks.is_empty() => return fail(git::GitError::NoChanges),
-        Some(_) => {}
-    }
-    run_file(&canonical, config, true, args, script)
 }
 
 /// Turn `+N` into `--line=N` so clap can parse it.
@@ -322,38 +187,6 @@ fn resolve_target(arg: &Path, exists: impl Fn(&Path) -> bool) -> Target {
         }
     }
     Target { path: arg.to_path_buf(), line: None }
-}
-
-/// `main.rs — ~/src/codey/src`, plus `— diff` with `diff`, plus notes.
-fn window_title(f: &LoadedFile, too_large: bool, diff: bool) -> String {
-    let name = f.path.file_name().map_or_else(|| f.name.clone(), |n| n.to_string_lossy().into_owned());
-    let mut title = match f.path.parent() {
-        Some(parent) => format!("{name} — {}", tildify(parent)),
-        None => name,
-    };
-    if diff {
-        title.push_str(" — diff");
-    }
-    if f.lossy {
-        title.push_str(" — (invalid UTF-8)");
-    }
-    if too_large {
-        title.push_str(" — (highlighting off: large file)");
-    }
-    title
-}
-
-fn tildify(path: &Path) -> String {
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        if let Ok(rest) = path.strip_prefix(&home) {
-            return if rest.as_os_str().is_empty() {
-                "~".into()
-            } else {
-                format!("~/{}", rest.display())
-            };
-        }
-    }
-    path.display().to_string()
 }
 
 #[cfg(test)]
@@ -435,18 +268,6 @@ mod tests {
     }
 
     #[test]
-    fn title_format() {
-        let home = std::env::var("HOME").unwrap();
-        let f = LoadedFile {
-            name: "main.rs".into(),
-            path: PathBuf::from(format!("{home}/src/codey/src/main.rs")),
-            text: String::new(),
-            lossy: true,
-        };
-        assert_eq!(window_title(&f, false, false), "main.rs — ~/src/codey/src — (invalid UTF-8)");
-    }
-
-    #[test]
     fn diff_flag() {
         let a = parse(&["codey", "--diff"]).unwrap();
         assert!(a.diff && a.file.is_none());
@@ -454,26 +275,6 @@ mod tests {
         assert_eq!(a.file.as_deref(), Some(Path::new("src")));
         assert!(parse(&["codey", "--diff", "--lang", "rust"]).is_ok());
         assert_eq!(parse(&["codey", "--diff", "--line", "3"]).unwrap_err().exit_code(), 2);
-    }
-
-    #[test]
-    fn file_root_is_the_repository_or_the_directory() {
-        let tmp = std::env::temp_dir().join(format!("codey-test-root-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(tmp.join("repo/src")).unwrap();
-        std::fs::create_dir_all(tmp.join("plain")).unwrap();
-        let tmp = std::fs::canonicalize(&tmp).unwrap();
-        let git = std::process::Command::new("git").arg("init").arg("-q").current_dir(tmp.join("repo")).status();
-        if git.is_ok_and(|s| s.success()) {
-            let (root, rel) = file_root(&tmp.join("repo/src/a.rs"));
-            assert_eq!((root, rel.as_str()), (tmp.join("repo"), "src/a.rs"));
-        }
-        // Outside a repository (assuming the temp directory isn't in one).
-        if git::repo_root(&tmp).is_err() {
-            let (root, rel) = file_root(&tmp.join("plain/b.rs"));
-            assert_eq!((root, rel.as_str()), (tmp.join("plain"), "b.rs"));
-        }
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

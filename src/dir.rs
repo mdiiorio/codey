@@ -47,10 +47,15 @@ impl fmt::Display for DirError {
     }
 }
 
+/// Whether `list` can read `dir` itself, without listing it.
+pub fn check(dir: &Path) -> Result<(), DirError> {
+    std::fs::read_dir(dir).map(drop).map_err(DirError)
+}
+
 /// List the files under `dir`.
 pub fn list(dir: &Path) -> Result<Listing, DirError> {
     // Fail here if the directory itself can't be read; deeper errors are skipped.
-    std::fs::read_dir(dir).map_err(DirError)?;
+    check(dir)?;
 
     let (mut paths, from_git) = match git::list_files(dir) {
         Ok(paths) => (existing_files(dir, paths), true),

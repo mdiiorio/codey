@@ -8,12 +8,13 @@ codey is a read-only native source viewer built on GPUI. `SPEC.md` is the source
 - `cargo test`: unit tests for the GPUI-free modules and the CLI parsing in `main.rs`, plus `tests/cli.rs`, which runs the binary for errors reported before a window opens.
 - `cargo test --features walkthrough`: also runs `tests/walkthrough.rs`, which drives the real binary and takes screenshots (macOS, needs a logged-in desktop session; about 5 seconds).
 - `cargo build --release`. The first build compiles all of GPUI and takes several minutes. Run it in the background.
+- `scripts/bundle.sh` builds `target/release/Codey.app`; `--install` puts it in `/Applications` and links `codey` to it (ask before installing). Inside the bundle `codey` hands requests to the running app; a cargo-built binary and `--script` runs open their own window, so tests and `cargo run` never touch the installed app.
 
 ## Rules
 
 - Keep codey **fast**. Performance is a feature, not a later cleanup: launch time, scrolling and opening a file should feel instant. Before adding work to launch, file loading or per-frame paths (a git call, a diff, a scan of the text), consider its cost on a large file and in a large repository, bound it (size cutoffs, timeouts, only the visible rows), and measure it with a release build when in doubt. SPEC.md's performance targets are the floor.
-- `file.rs`, `language.rs`, `git.rs`, `diff.rs`, `dir.rs`, `vi.rs`, `fuzzy.rs`, `state.rs` and `watch.rs` must not depend on GPUI.
-- Anything that can fail (arguments, file loading, validation) happens in `main.rs` before GPUI starts, so errors reach the terminal with the right exit code (see SPEC.md).
+- `file.rs`, `language.rs`, `git.rs`, `diff.rs`, `dir.rs`, `vi.rs`, `fuzzy.rs`, `state.rs`, `watch.rs` and `handoff.rs` must not depend on GPUI.
+- Anything that can fail (arguments, file loading, validation) happens in `main.rs` (through `open.rs`) before GPUI starts or the request is handed to the app, so errors reach the terminal with the right exit code (see SPEC.md).
 - `gpui-kit` is pinned to `=0.12.0`. Don't bump it casually: GPUI's API changes between releases.
 
 ## Working with the GPUI API
