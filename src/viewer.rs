@@ -28,6 +28,7 @@ use gpui_kit::base::input::{DiagnosticColors, InputEditorStyle, InputHit, InputH
 use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _;
 
+use crate::index::{self, Index};
 use crate::quick_open::{self, QuickOpen};
 use crate::symbols::{self, Symbol};
 use crate::{diff, dir, git, handoff, open, state, vi, watch};
@@ -68,6 +69,8 @@ actions!(
         ToggleDiff,
         GoToFile,
         GoToSymbol,
+        GoToRepositorySymbol,
+        JumpToDefinition,
     ]
 );
 
@@ -533,6 +536,8 @@ fn set_menus(cx: &mut App) {
             MenuItem::action("Open…", Open),
             MenuItem::action("Go to File…", GoToFile),
             MenuItem::action("Go to Symbol…", GoToSymbol),
+            MenuItem::action("Go to Symbol in Repository…", GoToRepositorySymbol),
+            MenuItem::action("Go to Definition", JumpToDefinition),
             MenuItem::separator(),
             MenuItem::action("Close Window", CloseWindow),
         ]),
@@ -600,6 +605,8 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-d", ToggleDiff, None),
         KeyBinding::new("cmd-o", GoToFile, None),
         KeyBinding::new("cmd-r", GoToSymbol, None),
+        KeyBinding::new("cmd-shift-r", GoToRepositorySymbol, None),
+        KeyBinding::new("cmd-b", JumpToDefinition, None),
         KeyBinding::new("cmd-1", ShowAllFiles, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-q", Quit, None),
@@ -614,6 +621,8 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-d", ToggleDiff, None),
         KeyBinding::new("ctrl-o", GoToFile, None),
         KeyBinding::new("ctrl-r", GoToSymbol, None),
+        KeyBinding::new("ctrl-shift-r", GoToRepositorySymbol, None),
+        KeyBinding::new("ctrl-b", JumpToDefinition, None),
         KeyBinding::new("ctrl-1", ShowAllFiles, None),
         KeyBinding::new("ctrl-w", CloseWindow, None),
         KeyBinding::new("ctrl-q", Quit, None),
@@ -2010,6 +2019,17 @@ pub struct DirView {
     breadcrumb: SharedString,
     /// The file generation and cursor line `breadcrumb` is for.
     breadcrumb_at: Option<(u64, u32)>,
+    /// Every listed file's symbols, for ⇧⌘R and go to definition. Read on
+    /// first use, then again on use after the watcher saw a change.
+    index: Option<Arc<Index>>,
+    /// The watcher saw a change since `index` was read.
+    index_stale: bool,
+    /// Reading the index in the background.
+    index_reading: Option<Task<()>>,
+    /// ⌘B, waiting for the index to be read.
+    definition_wanted: Option<Lookup>,
+    /// The last definitions found for a ⌘-hovered name, followed on ⌘-click.
+    hovered: Option<(Lookup, Vec<usize>)>,
     /// The listed directory, canonical.
     root: std::path::PathBuf,
     /// Sorts what the watcher reports against what the window shows.
@@ -2023,11 +2043,33 @@ pub struct DirView {
 /// save that writes in steps, or a checkout, is taken in once.
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(100);
 
+/// What quick open's panel lists.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PanelKind {
+    /// ⌘O.
+    Files,
+    /// ⌘R.
+    Symbols,
+    /// ⇧⌘R.
+    Repository,
+    /// Go to definition found more than one.
+    Definitions,
+}
+
+/// A name to find the definitions of, and where it was asked for: the
+/// definition there, if it is one, is passed over.
+#[derive(Clone)]
+struct Lookup {
+    name: SharedString,
+    path: SharedString,
+    /// 0-based.
+    line: u32,
+}
+
 /// Quick open (or Go to Symbol) while it is shown.
 struct QuickOpenPanel {
     view: Entity<QuickOpen>,
-    /// It lists symbols (⌘R), not files (⌘O).
-    symbols: bool,
+    kind: PanelKind,
     /// Holds the panel, so focus leaving it can close it.
     focus: FocusHandle,
     /// Where the keyboard was before, to return it on Escape.
@@ -2053,6 +2095,20 @@ impl DirView {
         let (pane, mut subscriptions) = FilePane::new(window, cx, |this: &mut Self| &mut this.pane);
         // The breadcrumb follows the cursor.
         subscriptions.push(cx.observe_in(&pane.editor, window, |this, _, _, cx| this.refresh_breadcrumb(cx)));
+        // ⌘-hover underlines a name with a known definition; ⌘-click goes there.
+        let view = cx.weak_entity();
+        pane.editor.update(cx, |editor, _| {
+            let lsp = editor.lsp_mut();
+            lsp.definition_provider = Some(Rc::new(Definitions { view: view.clone() }));
+            lsp.show_document = Some(Rc::new(move |_, window, cx| {
+                // The editor is being updated: go once it is done.
+                let view = view.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = view.update(cx, |view, cx| view.follow_hovered(window, cx));
+                });
+                true
+            }));
+        });
         // Arrow keys work immediately, starting from the first row.
         trees[ALL_FILES].update(cx, |tree, cx| tree.set_selected_index(Some(0), cx));
 
@@ -2082,6 +2138,11 @@ impl DirView {
             symbols_reading: None,
             breadcrumb: SharedString::default(),
             breadcrumb_at: None,
+            index: None,
+            index_stale: false,
+            index_reading: None,
+            definition_wanted: None,
+            hovered: None,
             _watch: Self::watch(root.clone(), window, cx),
             root,
             classifier,
@@ -2390,7 +2451,10 @@ impl DirView {
         let mut effect = watch::Effect::default();
         for batch in batches {
             let paths = match batch {
-                watch::Batch::Rescan => return watch::Effect::ALL,
+                watch::Batch::Rescan => {
+                    self.index_stale = true;
+                    return watch::Effect::ALL;
+                }
                 watch::Batch::Paths(paths) => paths,
             };
             for path in paths {
@@ -2399,6 +2463,7 @@ impl DirView {
                 }
             }
         }
+        self.index_stale |= effect.any();
         effect
     }
 
@@ -2610,20 +2675,20 @@ impl DirView {
 
     /// ⌘O: show quick open, or give it the keys again if it is shown.
     fn go_to_file(&mut self, _: &GoToFile, window: &mut Window, cx: &mut Context<Self>) {
-        if self.refocus_panel(false, window, cx) {
+        if self.refocus_panel(PanelKind::Files, window, cx) {
             return;
         }
         // The empty field lists the files opened before the shown one.
         let recent = self.recent.iter().filter(|path| Some(*path) != self.open.as_ref()).cloned().collect();
         let view = cx.new(|cx| QuickOpen::new(self.files.clone(), recent, window, cx));
-        self.show_panel(view, false, window, cx);
+        self.show_panel(view, PanelKind::Files, window, cx);
     }
 
     /// ⌘R: list the shown file's symbols, or give the list the keys again
     /// if it is shown. They are read when the file is shown; if that hasn't
     /// finished, the list fills in when it does.
     fn go_to_symbol(&mut self, _: &GoToSymbol, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.showing_file() || self.refocus_panel(true, window, cx) {
+        if !self.showing_file() || self.refocus_panel(PanelKind::Symbols, window, cx) {
             return;
         }
         let list = match self.symbol_language() {
@@ -2638,7 +2703,151 @@ impl DirView {
         };
         let cursor_line = self.pane.editor.read(cx).cursor_position().line;
         let view = cx.new(|cx| QuickOpen::symbols(list, cursor_line, window, cx));
-        self.show_panel(view, true, window, cx);
+        self.show_panel(view, PanelKind::Symbols, window, cx);
+    }
+
+    /// ⇧⌘R: search the symbols of every listed file, or give the list the
+    /// keys again if it is shown. Lists what was read before while reading
+    /// again after a change.
+    fn go_to_repository_symbol(&mut self, _: &GoToRepositorySymbol, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refocus_panel(PanelKind::Repository, window, cx) {
+            return;
+        }
+        self.read_index(window, cx);
+        let index = self.index.clone();
+        let view = cx.new(|cx| QuickOpen::repository(index, window, cx));
+        self.show_panel(view, PanelKind::Repository, window, cx);
+    }
+
+    /// ⌘B: go to the definition of the name at the editor's cursor, or list
+    /// them if there are several.
+    fn jump_to_definition(&mut self, _: &JumpToDefinition, window: &mut Window, cx: &mut Context<Self>) {
+        // The name is at the editor's cursor, so the editor must have the keys.
+        if !self.showing_file() || self.pane.showing_diff() || !self.pane.is_focused(window, cx) {
+            return;
+        }
+        let editor = self.pane.editor.read(cx);
+        let Some((lookup, _)) = self.lookup_at(editor.text(), editor.cursor()) else { return };
+        self.read_index(window, cx);
+        if self.index_reading.is_some() {
+            // Show that it's coming; `index_read` finishes the job.
+            let view = cx.new(|cx| QuickOpen::definitions(lookup.name.clone(), self.index.clone(), None, window, cx));
+            self.show_panel(view, PanelKind::Definitions, window, cx);
+            self.definition_wanted = Some(lookup);
+        } else {
+            let found = self.definitions_of(&lookup);
+            self.show_definitions(lookup, found, window, cx);
+        }
+    }
+
+    /// Go to the one definition found, or list them all (or say there are none).
+    fn show_definitions(&mut self, lookup: Lookup, found: Vec<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.index.clone() else { return };
+        if let [only] = found[..] {
+            let hit = index.hit(only);
+            return self.open_at(hit.path.to_string().into(), hit.symbol.line, window, cx);
+        }
+        let view = cx.new(|cx| QuickOpen::definitions(lookup.name, Some(index), Some(found), window, cx));
+        self.show_panel(view, PanelKind::Definitions, window, cx);
+    }
+
+    /// The name at byte `offset` of `text`, the shown file's, to look up,
+    /// with the columns (in characters) it spans.
+    fn lookup_at(&self, text: &gpui_kit::base::input::Rope, offset: usize) -> Option<(Lookup, Range<u32>)> {
+        let path = self.open.clone()?;
+        let line = text.offset_to_position(offset).line;
+        let start = text.position_to_offset(&Position::new(line, 0));
+        let line_text = text.slice_line(line as usize).to_string();
+        let name = index::identifier_at(&line_text, offset.saturating_sub(start))?;
+        // `name` is a slice of `line_text`.
+        let name_start = name.as_ptr() as usize - line_text.as_ptr() as usize;
+        let from = line_text[..name_start].chars().count() as u32;
+        let columns = from..from + name.chars().count() as u32;
+        Some((Lookup { name: name.to_string().into(), path, line }, columns))
+    }
+
+    /// The symbols named `lookup.name`, those in its file first, leaving out
+    /// the definition it was asked from.
+    fn definitions_of(&self, lookup: &Lookup) -> Vec<usize> {
+        let Some(index) = &self.index else { return Vec::new() };
+        let mut found: Vec<usize> = index
+            .named(&lookup.name)
+            .into_iter()
+            .filter(|&i| {
+                let hit = index.hit(i);
+                !(hit.path == lookup.path.as_ref() && hit.symbol.line == lookup.line)
+            })
+            .collect();
+        found.sort_by_key(|&i| index.hit(i).path != lookup.path.as_ref());
+        found
+    }
+
+    /// Read the index in the background, unless it is current or being read.
+    fn read_index(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.index_reading.is_some() || (self.index.is_some() && !self.index_stale) {
+            return;
+        }
+        self.index_stale = false;
+        let old = self.index.clone();
+        let root = self.root.clone();
+        let files = self.files.as_ref().clone();
+        self.index_reading = Some(cx.spawn_in(window, async move |this, cx| {
+            let index = cx
+                .background_spawn(async move {
+                    let old = old.unwrap_or_default();
+                    Arc::new(old.refresh(&root, &files))
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| this.index_read(index, window, cx));
+        }));
+    }
+
+    /// The index has been read: show it in the panel, and finish a ⌘B that
+    /// waited for it.
+    fn index_read(&mut self, index: Arc<Index>, window: &mut Window, cx: &mut Context<Self>) {
+        self.index_reading = None;
+        self.index = Some(index.clone());
+        let Some(panel) = &self.quick_open else { return };
+        match panel.kind {
+            PanelKind::Repository => {
+                let view = panel.view.clone();
+                view.update(cx, |q, cx| q.set_index(index, None, window, cx));
+            }
+            PanelKind::Definitions => {
+                let Some(lookup) = self.definition_wanted.take() else { return };
+                let found = self.definitions_of(&lookup);
+                if found.len() == 1 {
+                    self.close_quick_open(false, window, cx);
+                    return self.show_definitions(lookup, found, window, cx);
+                }
+                let view = panel.view.clone();
+                view.update(cx, |q, cx| q.set_index(index, Some(found), window, cx));
+            }
+            _ => {}
+        }
+    }
+
+    /// ⌘-click on an underlined name: go to the definitions found for it.
+    fn follow_hovered(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((lookup, found)) = self.hovered.take() else { return };
+        self.close_quick_open(false, window, cx);
+        self.show_definitions(lookup, found, window, cx);
+    }
+
+    /// Show `path` with the cursor on `line` (0-based), in the editor.
+    fn open_at(&mut self, path: SharedString, line: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_quick_open(false, window, cx);
+        if self.open.as_ref() == Some(&path) && self.showing_file() {
+            // The symbol is in the editor: swap it back for the diff pane.
+            if self.pane.showing_diff() {
+                self.pane.toggle(window, cx);
+                self.show_file_title(window, cx);
+            }
+            place_line(&self.pane.editor, line, window, cx);
+            self.pane.focus(window, cx);
+        } else {
+            self.show_request(&path, Some(line + 1), false, window, cx);
+        }
     }
 
     /// The language to read the shown file's symbols as, or why it has none.
@@ -2678,7 +2887,7 @@ impl DirView {
                     return;
                 }
                 this.pane.symbols = Some((generation, found.clone()));
-                if let Some(panel) = this.quick_open.as_ref().filter(|p| p.symbols) {
+                if let Some(panel) = this.quick_open.as_ref().filter(|p| p.kind == PanelKind::Symbols) {
                     panel.view.update(cx, |q, cx| q.set_symbols(quick_open::Symbols::Ready(found), window, cx));
                 }
                 this.refresh_breadcrumb(cx);
@@ -2713,11 +2922,11 @@ impl DirView {
         }
     }
 
-    /// If the panel is shown listing files (or symbols, with `symbols`),
-    /// give it the keys and return true. The other kind is closed.
-    fn refocus_panel(&mut self, symbols: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// If the panel is shown listing `kind`, give it the keys and return
+    /// true. Another kind is closed.
+    fn refocus_panel(&mut self, kind: PanelKind, window: &mut Window, cx: &mut Context<Self>) -> bool {
         match &self.quick_open {
-            Some(panel) if panel.symbols == symbols => {
+            Some(panel) if panel.kind == kind => {
                 panel.view.focus_handle(cx).focus(window, cx);
                 true
             }
@@ -2734,7 +2943,7 @@ impl DirView {
         }
     }
 
-    fn show_panel(&mut self, view: Entity<QuickOpen>, symbols: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_panel(&mut self, view: Entity<QuickOpen>, kind: PanelKind, window: &mut Window, cx: &mut Context<Self>) {
         let return_focus = window.focused(cx);
         let events = cx.subscribe_in(&view, window, |this, _, event: &quick_open::Event, window, cx| match event {
             quick_open::Event::Open(path) => {
@@ -2757,18 +2966,20 @@ impl DirView {
                 place_line(&this.pane.editor, *line, window, cx);
                 this.pane.focus(window, cx);
             }
+            quick_open::Event::OpenAt(path, line) => this.open_at(path.clone(), *line, window, cx),
             quick_open::Event::Dismiss => this.close_quick_open(true, window, cx),
         });
         // A click elsewhere, or a key that moves the keyboard (⌘1, F7), closes it.
         let focus = cx.focus_handle();
         let focus_out = cx.on_focus_out(&focus, window, |this, _, window, cx| this.close_quick_open(false, window, cx));
         view.focus_handle(cx).focus(window, cx);
-        self.quick_open = Some(QuickOpenPanel { view, symbols, focus, return_focus, _subscriptions: [events, focus_out] });
+        self.quick_open = Some(QuickOpenPanel { view, kind, focus, return_focus, _subscriptions: [events, focus_out] });
         cx.notify();
     }
 
     /// Hide quick open, giving the keys back to where they were with `restore`.
     fn close_quick_open(&mut self, restore: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.definition_wanted = None;
         let Some(panel) = self.quick_open.take() else { return };
         if restore {
             match panel.return_focus {
@@ -2902,6 +3113,8 @@ impl Render for DirView {
             .on_action(cx.listener(Self::zoom))
             .on_action(cx.listener(Self::go_to_file))
             .on_action(cx.listener(Self::go_to_symbol))
+            .on_action(cx.listener(Self::go_to_repository_symbol))
+            .on_action(cx.listener(Self::jump_to_definition))
             .on_action(cx.listener(Self::show_all_files))
             .on_action(cx.listener(Self::show_changed_files))
             .on_action(cx.listener(Self::focus_file))
@@ -2958,5 +3171,43 @@ impl Render for DirView {
                 }
             })
             .children(quick_open)
+    }
+}
+
+/// Finds the definitions of a ⌘-hovered name in the index, by name alone,
+/// for the editor's underline and ⌘-click.
+struct Definitions {
+    view: WeakEntity<DirView>,
+}
+
+impl gpui_kit::base::input::DefinitionProvider for Definitions {
+    fn definitions(
+        &self,
+        text: &gpui_kit::base::input::Rope,
+        offset: usize,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<Vec<lsp_types::LocationLink>>> {
+        // The editor is being updated: read it only through `text`.
+        let link = self.view.update(cx, |view, cx| {
+            view.read_index(window, cx);
+            let (lookup, columns) = view.lookup_at(text, offset)?;
+            let found = view.definitions_of(&lookup);
+            if found.is_empty() {
+                return None;
+            }
+            // Where the name is, for the underline.
+            let line = lookup.line;
+            let range = lsp_types::Range::new(Position::new(line, columns.start), Position::new(line, columns.end));
+            view.hovered = Some((lookup, found));
+            // The editor hands this to `show_document`, which goes to `hovered`.
+            Some(lsp_types::LocationLink {
+                origin_selection_range: Some(range),
+                target_uri: "codey:definition".parse().ok()?,
+                target_range: lsp_types::Range::default(),
+                target_selection_range: lsp_types::Range::default(),
+            })
+        });
+        Task::ready(Ok(link.ok().flatten().into_iter().collect()))
     }
 }

@@ -1148,6 +1148,7 @@ dependencies = [
  "futures",
  "gpui-kit",
  "image",
+ "lsp-types",
  "notify",
  "similar",
  "tree-sitter",

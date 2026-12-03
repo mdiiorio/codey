@@ -4,6 +4,7 @@ mod file;
 mod fuzzy;
 mod git;
 mod handoff;
+mod index;
 mod language;
 mod open;
 mod quick_open;

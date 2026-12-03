@@ -1,0 +1,40 @@
+# Go to definition (cmd-b) and Go to Symbol in Repository (cmd-shift-r).
+# Run by tests/walkthrough.rs on a fixture it writes: main.rs calls helper()
+# (defined in lib.rs) and shared() (in lib.rs and other.rs). The window opens
+# main.rs at line 2.
+wait 1
+shot start
+key w
+key cmd-b
+wait 0.5
+shot helper     # lib.rs, the cursor on `pub fn helper`
+key cmd-o
+type main.rs
+key enter
+wait 0.3
+key j
+key j
+key w
+key cmd-b
+wait 0.5
+shot picker     # the two definitions of shared(), lib.rs first
+key enter
+wait 0.3
+shot shared     # lib.rs, the cursor on `pub fn shared`
+key k
+key k
+key w
+key w
+key cmd-b
+wait 0.3
+shot none       # `helper` here is the definition itself: none other found
+key escape
+key cmd-shift-r
+wait 0.3
+type helpr
+wait 0.3
+shot repository # helper, found by a loose query
+key enter
+wait 0.3
+shot repository_jumped
+quit

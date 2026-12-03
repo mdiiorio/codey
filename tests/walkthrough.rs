@@ -736,3 +736,59 @@ fn window_follows_changes_on_disk() {
     assert_eq!(current_line(&deleted, "deleted"), current_line(&edited, "edited"));
     assert!(status_text_end(&deleted) > status_text_end(&edited) + 50, "no note in the status bar");
 }
+
+/// A repository of three files for go to definition.
+fn definition_fixture() -> PathBuf {
+    let repo = out_dir("walkthrough-definition-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("main.rs"), "fn main() {\n    helper();\n    shared();\n}\n").unwrap();
+    std::fs::write(repo.join("lib.rs"), "pub fn helper() {}\n\npub fn shared() {}\n").unwrap();
+    std::fs::write(repo.join("other.rs"), "pub fn shared() {}\n").unwrap();
+    // Its own repository, so the files are listed (this sits in an ignored directory).
+    let ok = Command::new("git").current_dir(&repo).args(["init", "-q"]).status().expect("run git").success();
+    assert!(ok, "git init");
+    repo
+}
+
+#[test]
+fn go_to_definition_and_repository_symbols() {
+    let repo = definition_fixture();
+    let out = out_dir("walkthrough-definition");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/walkthrough/definition.txt");
+    let main = repo.join("main.rs");
+    let run = codey(&[
+        &format!("{}:2", main.display()),
+        "--script",
+        script.to_str().unwrap(),
+        "--script-out",
+        out.to_str().unwrap(),
+    ]);
+    let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
+    assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+    assert!(!results.contains("not handled"), "{results}");
+
+    let shot = |name: &str| image::open(out.join(format!("{name}.png"))).unwrap().to_rgba8();
+    // The tree, whose selection follows the open file.
+    let tree = |image: &RgbaImage| image::imageops::crop_imm(image, 0, 0, 260, image.height() - STATUS_BAR_HEIGHT).to_image();
+    let panel = |image: &RgbaImage| image::imageops::crop_imm(image, 330, 60, 620, 400).to_image();
+    let row = |name: &str| {
+        let (top, line_height) = current_line(&shot(name), name);
+        top / line_height
+    };
+
+    let (start, helper) = (shot("start"), shot("helper"));
+    assert_eq!(row("start"), 1, "main.rs:2 isn't on its second row");
+    assert!(tree(&helper) != tree(&start), "cmd-b didn't open lib.rs");
+    assert_eq!(row("helper"), 0, "cmd-b didn't go to `pub fn helper`");
+    // Two definitions: a list to pick from, and Enter takes the first.
+    assert!(panel(&shot("picker")) != panel(&start), "cmd-b on shared() listed nothing");
+    assert!(tree(&shot("shared")) == tree(&helper), "Enter in the list didn't open lib.rs");
+    assert_eq!(row("shared"), 2, "Enter in the list didn't go to `pub fn shared`");
+    // On a definition, cmd-b says it found no other.
+    assert!(panel(&shot("none")) != panel(&shot("shared")), "cmd-b on a definition showed nothing");
+    // cmd-shift-r finds helper in lib.rs from a loose query.
+    assert!(panel(&shot("repository")) != panel(&shot("none")), "cmd-shift-r listed nothing");
+    let jumped = shot("repository_jumped");
+    assert!(tree(&jumped) == tree(&helper), "Enter in cmd-shift-r didn't open lib.rs");
+    assert_eq!(row("repository_jumped"), 0, "Enter in cmd-shift-r didn't go to `pub fn helper`");
+}
