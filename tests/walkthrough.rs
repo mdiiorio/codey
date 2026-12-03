@@ -834,3 +834,35 @@ fn back_and_forward() {
     assert_eq!(row("last_file"), 2, "ctrl-tab didn't come back to `pub fn shared`");
     assert!(shot("last_again") == shot("back_again"), "ctrl-tab again didn't come back to main.rs as it was");
 }
+
+#[test]
+fn line_start_and_end() {
+    let dir = out_dir("walkthrough-line-edges-dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    let long = |n: usize| (0..n).map(|i| char::from(b'a' + (i % 26) as u8)).collect::<String>();
+    let file = dir.join("long.txt");
+    // Line 3 is longer than line 2.
+    std::fs::write(&file, format!("short\n{}\n{}\nend\n", long(300), long(400))).unwrap();
+    let out = out_dir("walkthrough-line-edges");
+    let script = out_dir("walkthrough-line-edges-script").with_extension("txt");
+    std::fs::write(
+        &script,
+        "wait 1\nkey j\nwait 0.2\nshot line2\nkey $\nwait 0.3\nshot end\nkey j\nwait 0.3\nshot end3\n\
+         key k\nkey 0\nwait 0.3\nshot start\nkey j\nkey $\nwait 0.3\nshot end3_direct\nquit\n",
+    )
+    .unwrap();
+    let run = codey(&[file.to_str().unwrap(), "--script", script.to_str().unwrap(), "--script-out", out.to_str().unwrap()]);
+    let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
+    assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+    assert!(!results.contains("not handled"), "{results}");
+
+    // Long lines hide the current-line band, so compare whole pictures.
+    let shot = |name: &str| image::open(out.join(format!("{name}.png"))).unwrap().to_rgba8();
+    // $ goes to the end of line 2, scrolling the view right.
+    assert!(shot("end") != shot("line2"), "$ didn't scroll to the end of the line");
+    // j after $ goes to the end of the longer line 3, as $ there does.
+    assert!(shot("end3") != shot("end"), "j after $ didn't go on to the end of line 3");
+    assert!(shot("end3") == shot("end3_direct"), "j after $ isn't where $ on line 3 goes");
+    // 0 comes back to the start of line 2, scrolled back.
+    assert!(shot("start") == shot("line2"), "0 didn't go back to the start of the line");
+}

@@ -74,6 +74,8 @@ actions!(
         NavigateBack,
         NavigateForward,
         LastFile,
+        LineStart,
+        LineEnd,
     ]
 );
 
@@ -577,6 +579,9 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-u", HalfPageUp, Some(EDITOR_CONTEXT)),
         KeyBinding::new("w", WordForward, Some(EDITOR_CONTEXT)),
         KeyBinding::new("shift-w", BigWordForward, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("0", LineStart, Some(EDITOR_CONTEXT)),
+        // Shift+4 on a US keyboard: GPUI matches the character typed.
+        KeyBinding::new("$", LineEnd, Some(EDITOR_CONTEXT)),
         // The editor's own find, as ⌘F.
         KeyBinding::new("/", Search, Some(EDITOR_CONTEXT)),
     ]);
@@ -1071,6 +1076,23 @@ impl BlockCursor {
         self.editor.update(cx, |state, cx| state.set_selected_range(to..to, cx));
     }
 
+    /// vi `0` / `$`: the first or last character of the cursor's line (its
+    /// newline, if empty). After `$`, up and down keep to the ends of lines.
+    fn line_edge(&mut self, end: bool, cx: &mut App) {
+        let state = self.editor.read(cx);
+        let text = state.text();
+        let start = text.line_start_offset(text.offset_to_position(state.cursor()).line as usize);
+        let to = if end {
+            let len = text.chars_at(start).take_while(|&c| c != '\n').count();
+            start + text.chars_at(start).take(len.saturating_sub(1)).map(char::len_utf8).sum::<usize>()
+        } else {
+            start
+        };
+        self.goal = end.then_some(usize::MAX);
+        self.moved_to = end.then_some(to);
+        self.editor.update(cx, |state, cx| state.set_selected_range(to..to, cx));
+    }
+
     /// Keep `block` in step with its editor's cursor and focus.
     fn subscribe<V: 'static>(
         editor: &Entity<EditorState>,
@@ -1480,6 +1502,13 @@ impl FilePane {
         match &self.diff {
             Some(diff) if self.showing_diff() => diff.update(cx, |d, cx| d.vertical(down, window, cx)),
             _ => self.block.vertical(down, cx),
+        }
+    }
+
+    fn line_edge(&mut self, end: bool, window: &mut Window, cx: &mut App) {
+        match &self.diff {
+            Some(diff) if self.showing_diff() => diff.update(cx, |d, cx| d.line_edge(end, window, cx)),
+            _ => self.block.line_edge(end, cx),
         }
     }
 
@@ -1899,6 +1928,12 @@ impl DiffPane {
     fn vertical(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(i) = self.focused(window, cx) {
             self.blocks[i].vertical(down, cx);
+        }
+    }
+
+    fn line_edge(&mut self, end: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(i) = self.focused(window, cx) {
+            self.blocks[i].line_edge(end, cx);
         }
     }
 
@@ -3193,6 +3228,10 @@ impl DirView {
     fn vertical(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.pane.vertical(down, window, cx);
     }
+
+    fn line_edge(&mut self, end: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.pane.line_edge(end, window, cx);
+    }
 }
 
 impl Render for DirView {
@@ -3315,6 +3354,8 @@ impl Render for DirView {
             .on_action(cx.listener(|this, _: &BigWordForward, w, cx| this.word(true, w, cx)))
             .on_action(cx.listener(|this, _: &CursorDown, w, cx| this.vertical(true, w, cx)))
             .on_action(cx.listener(|this, _: &CursorUp, w, cx| this.vertical(false, w, cx)))
+            .on_action(cx.listener(|this, _: &LineStart, w, cx| this.line_edge(false, w, cx)))
+            .on_action(cx.listener(|this, _: &LineEnd, w, cx| this.line_edge(true, w, cx)))
             .on_action(cx.listener(|this, _: &NextChange, w, cx| this.change(true, w, cx)))
             .on_action(cx.listener(|this, _: &PreviousChange, w, cx| this.change(false, w, cx)))
             .child(
