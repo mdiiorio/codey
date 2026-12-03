@@ -52,6 +52,8 @@ actions!(
         HalfPageUp,
         WordForward,
         BigWordForward,
+        WordBackward,
+        BigWordBackward,
         CursorDown,
         CursorUp,
         ShowAllFiles,
@@ -579,6 +581,8 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-u", HalfPageUp, Some(EDITOR_CONTEXT)),
         KeyBinding::new("w", WordForward, Some(EDITOR_CONTEXT)),
         KeyBinding::new("shift-w", BigWordForward, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("b", WordBackward, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("shift-b", BigWordBackward, Some(EDITOR_CONTEXT)),
         KeyBinding::new("0", LineStart, Some(EDITOR_CONTEXT)),
         // Shift+4 on a US keyboard: GPUI matches the character typed.
         KeyBinding::new("$", LineEnd, Some(EDITOR_CONTEXT)),
@@ -853,13 +857,21 @@ fn pin_cursor_on_screen(state: &mut EditorState, line_height: f64, window: &mut 
     state.set_cursor_position(Position::new(line.min(last_line) as u32, pos.character), window, cx);
 }
 
-/// vi `w` / `W`: move the cursor to the start of the next word.
-fn word_forward(editor: &Entity<EditorState>, big: bool, window: &mut Window, cx: &mut App) {
+/// vi `w` / `W`: move the cursor to the start of the next word; `b` / `B`
+/// (`back`): to the start of this word or the one before.
+fn word_motion(editor: &Entity<EditorState>, back: bool, big: bool, window: &mut Window, cx: &mut App) {
     editor.update(cx, |state, cx| {
         let text = state.text();
         let at = state.cursor();
-        let steps = vi::next_word_start(text.chars_at(at), big);
-        let to = at + text.chars_at(at).take(steps).map(char::len_utf8).sum::<usize>();
+        let to = if back {
+            // Read backwards only as far as the motion needs.
+            let before = std::iter::successors(previous_char(text, at), |&(from, _)| previous_char(text, from));
+            let steps = vi::previous_word_start(before.clone().map(|(_, c)| c), big);
+            before.take(steps).last().map_or(at, |(from, _)| from)
+        } else {
+            let steps = vi::next_word_start(text.chars_at(at), big);
+            at + text.chars_at(at).take(steps).map(char::len_utf8).sum::<usize>()
+        };
         let pos = text.offset_to_position(to);
         state.set_cursor_position(pos, window, cx);
     });
@@ -1491,10 +1503,10 @@ impl FilePane {
         }
     }
 
-    fn word(&mut self, big: bool, window: &mut Window, cx: &mut App) {
+    fn word(&mut self, back: bool, big: bool, window: &mut Window, cx: &mut App) {
         match &self.diff {
-            Some(diff) if self.showing_diff() => diff.update(cx, |d, cx| d.word(big, window, cx)),
-            _ => word_forward(&self.editor, big, window, cx),
+            Some(diff) if self.showing_diff() => diff.update(cx, |d, cx| d.word(back, big, window, cx)),
+            _ => word_motion(&self.editor, back, big, window, cx),
         }
     }
 
@@ -1919,9 +1931,9 @@ impl DiffPane {
         }
     }
 
-    fn word(&mut self, big: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn word(&mut self, back: bool, big: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(i) = self.focused(window, cx) {
-            word_forward(&self.editors[i].clone(), big, window, cx);
+            word_motion(&self.editors[i].clone(), back, big, window, cx);
         }
     }
 
@@ -3221,8 +3233,8 @@ impl DirView {
         self.pane.vi(cmd, window, cx);
     }
 
-    fn word(&mut self, big: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.pane.word(big, window, cx);
+    fn word(&mut self, back: bool, big: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.pane.word(back, big, window, cx);
     }
 
     fn vertical(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -3350,8 +3362,10 @@ impl Render for DirView {
             .on_action(cx.listener(|this, _: &ScrollLineUp, w, cx| this.vi(ViScroll::Line { down: false }, w, cx)))
             .on_action(cx.listener(|this, _: &HalfPageDown, w, cx| this.vi(ViScroll::HalfPage { down: true }, w, cx)))
             .on_action(cx.listener(|this, _: &HalfPageUp, w, cx| this.vi(ViScroll::HalfPage { down: false }, w, cx)))
-            .on_action(cx.listener(|this, _: &WordForward, w, cx| this.word(false, w, cx)))
-            .on_action(cx.listener(|this, _: &BigWordForward, w, cx| this.word(true, w, cx)))
+            .on_action(cx.listener(|this, _: &WordForward, w, cx| this.word(false, false, w, cx)))
+            .on_action(cx.listener(|this, _: &BigWordForward, w, cx| this.word(false, true, w, cx)))
+            .on_action(cx.listener(|this, _: &WordBackward, w, cx| this.word(true, false, w, cx)))
+            .on_action(cx.listener(|this, _: &BigWordBackward, w, cx| this.word(true, true, w, cx)))
             .on_action(cx.listener(|this, _: &CursorDown, w, cx| this.vertical(true, w, cx)))
             .on_action(cx.listener(|this, _: &CursorUp, w, cx| this.vertical(false, w, cx)))
             .on_action(cx.listener(|this, _: &LineStart, w, cx| this.line_edge(false, w, cx)))

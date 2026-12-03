@@ -866,3 +866,38 @@ fn line_start_and_end() {
     // 0 comes back to the start of line 2, scrolled back.
     assert!(shot("start") == shot("line2"), "0 didn't go back to the start of the line");
 }
+
+#[test]
+fn back_a_word() {
+    let dir = out_dir("walkthrough-word-back-dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("words.txt");
+    std::fs::write(&file, "one\n\nthree four\n").unwrap();
+    let out = out_dir("walkthrough-word-back");
+    let script = out_dir("walkthrough-word-back-script").with_extension("txt");
+    std::fs::write(
+        &script,
+        "wait 1\nkey $\nkey b\nshot four\nkey b\nshot three\nkey b\nshot empty\nkey b\nshot one\n\
+         key j\nkey j\nkey $\nkey shift-b\nshot big\nquit\n",
+    )
+    .unwrap();
+    let target = format!("{}:3", file.display());
+    let run = codey(&[&target, "--script", script.to_str().unwrap(), "--script-out", out.to_str().unwrap()]);
+    let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
+    assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+    assert!(!results.contains("not handled"), "{results}");
+
+    let shot = |name: &str| image::open(out.join(format!("{name}.png"))).unwrap().to_rgba8();
+    let row = |name: &str| {
+        let (top, line_height) = current_line(&shot(name), name);
+        top / line_height
+    };
+    // b from the end of "four": its start, then "three", the empty line, "one".
+    assert_eq!(row("four"), 2, "b left line 3");
+    assert!(shot("three") != shot("four"), "b didn't move back to `three`");
+    assert_eq!(row("three"), 2, "b left line 3 before `three`");
+    assert_eq!(row("empty"), 1, "b didn't stop at the empty line");
+    assert_eq!(row("one"), 0, "b didn't go back to `one`");
+    // B is bound too.
+    assert_eq!(row("big"), 2, "B left line 3");
+}

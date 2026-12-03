@@ -58,6 +58,35 @@ pub fn next_word_start(chars: impl IntoIterator<Item = char>, big: bool) -> usiz
     last
 }
 
+/// vi `b` (or `B` when `big`): how many characters to move back from the
+/// cursor to the start of the word it is in, or of the word before if it is
+/// at a word's start already.
+///
+/// `before` runs backwards from the character before the cursor to the start
+/// of the text. Words are `w`'s; an empty line counts as one, and a line of
+/// blanks doesn't. With no word before, the cursor moves to the start of the text.
+pub fn previous_word_start(before: impl IntoIterator<Item = char>, big: bool) -> usize {
+    let mut chars = before.into_iter().peekable();
+    let mut steps = 0;
+    // Skip blanks, stopping at an empty line: a newline with another newline
+    // (or the start of the text) before it.
+    let word = loop {
+        let Some(c) = chars.next() else { return steps };
+        steps += 1;
+        if class(c, big) != Class::Blank {
+            break class(c, big);
+        }
+        if c == '\n' && chars.peek().is_none_or(|&p| p == '\n') {
+            return steps;
+        }
+    };
+    // Back to the start of that word.
+    while chars.next_if(|&c| class(c, big) == word).is_some() {
+        steps += 1;
+    }
+    steps
+}
+
 /// Whether a cursor between `prev` and `at` (the characters before and under
 /// it; `None` at either end of the text) is past the end of its line and
 /// should step back one character. As in vi's normal mode, the cursor rests on
@@ -131,6 +160,59 @@ mod tests {
     #[test]
     fn blank_only_line_is_skipped() {
         assert_eq!(stops("foo\n  \nbar", false), vec![7, 9]);
+    }
+
+    /// Apply `b` (or `B`) repeatedly from the end of `text`, returning each
+    /// stop as a char index.
+    fn back_stops(text: &str, big: bool) -> Vec<usize> {
+        let chars: Vec<char> = text.chars().collect();
+        let mut at = chars.len();
+        let mut out = Vec::new();
+        while at > 0 {
+            at -= previous_word_start(chars[..at].iter().rev().copied(), big);
+            out.push(at);
+        }
+        out
+    }
+
+    #[test]
+    fn back_by_words_and_punctuation() {
+        // foo.bar(baz) qux
+        // 0  34  78  11 13
+        assert_eq!(back_stops("foo.bar(baz) qux", false), vec![13, 11, 8, 7, 4, 3, 0]);
+        assert_eq!(back_stops("foo.bar(baz) qux", true), vec![13, 0]);
+    }
+
+    #[test]
+    fn back_from_inside_a_word_goes_to_its_start() {
+        // The cursor on the `a` of "bar": back to its `b`, then to "foo".
+        let before: Vec<char> = "foo b".chars().rev().collect();
+        assert_eq!(previous_word_start(before.iter().copied(), false), 1);
+        let before: Vec<char> = "foo ".chars().rev().collect();
+        assert_eq!(previous_word_start(before.iter().copied(), false), 4);
+    }
+
+    #[test]
+    fn back_across_lines() {
+        // `}` at 24, `;` 22, `1` 21, `=` 19, `x` 17, `let` 13, then `{ () a fn`.
+        let text = "fn a() {\n    let x = 1;\n}";
+        assert_eq!(back_stops(text, false), vec![24, 22, 21, 19, 17, 13, 7, 4, 3, 0]);
+    }
+
+    #[test]
+    fn back_stops_at_empty_lines_not_blank_ones() {
+        assert_eq!(back_stops("foo\n\nbar", false), vec![5, 4, 0]);
+        assert_eq!(back_stops("a\n\n\nb", false), vec![4, 3, 2, 0]);
+        assert_eq!(back_stops("foo\n  \nbar", false), vec![7, 0]);
+        // An empty first line.
+        assert_eq!(back_stops("\nb", false), vec![1, 0]);
+    }
+
+    #[test]
+    fn back_with_nothing_before_goes_to_the_start() {
+        assert_eq!(previous_word_start("".chars(), false), 0);
+        assert_eq!(previous_word_start("   ".chars(), false), 3);
+        assert_eq!(back_stops("ünï-x", false), vec![4, 3, 0]);
     }
 
     #[test]
