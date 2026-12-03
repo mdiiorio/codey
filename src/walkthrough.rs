@@ -10,6 +10,8 @@
 //! type <text>         # one keystroke per character, e.g. into a search field (no `#`)
 //! click <x> <y>       # left click, in window points from the top left
 //! shot <name>         # writes <out>/<name>.png
+//! write <path> <text> # replaces a file on disk (`\n` is a newline), for the watcher
+//! remove <path>       # deletes a file on disk
 //! quit
 //! ```
 //!
@@ -37,6 +39,8 @@ enum Command {
     Type(Vec<Keystroke>),
     Click(f32, f32),
     Shot(String),
+    Write(PathBuf, String),
+    Remove(PathBuf),
     Quit,
 }
 
@@ -104,6 +108,12 @@ fn parse_line(line: &str) -> Result<Command, String> {
             }
             Ok(Command::Shot(arg.to_string()))
         }
+        "write" => match arg.split_once(char::is_whitespace) {
+            Some((path, text)) => Ok(Command::Write(path.into(), text.trim_start().replace("\\n", "\n"))),
+            None => Err(format!("write needs a path and text, got '{arg}'")),
+        },
+        "remove" if !arg.is_empty() && !arg.contains(char::is_whitespace) => Ok(Command::Remove(arg.into())),
+        "remove" => Err(format!("remove needs one path, got '{arg}'")),
         "quit" if arg.is_empty() => Ok(Command::Quit),
         _ => Err(format!("unknown command '{line}'")),
     }
@@ -212,6 +222,8 @@ async fn run(command: &Command, out_dir: &Path, window: AnyWindowHandle, cx: &mu
             image.save(&path).map_err(|e| e.to_string())?;
             Ok(path.display().to_string())
         }
+        Command::Write(path, text) => std::fs::write(path, text).map(|_| String::new()).map_err(|e| e.to_string()),
+        Command::Remove(path) => std::fs::remove_file(path).map(|_| String::new()).map_err(|e| e.to_string()),
         Command::Quit => Ok(String::new()),
     }
 }
@@ -245,7 +257,7 @@ mod tests {
 
     #[test]
     fn parses_each_command() {
-        let script = "# comment\n\nwait 0.5\nKEY cmd-f  # trailing\nclick 40 12.5\nshot find_open\nquit\n";
+        let script = "# comment\n\nwait 0.5\nKEY cmd-f  # trailing\nclick 40 12.5\nshot find_open\nwrite a/b.rs x\\ny\nremove a/b.rs\nquit\n";
         let commands: Vec<Command> = parse(script).unwrap().into_iter().map(|(_, c)| c).collect();
         assert_eq!(
             commands,
@@ -254,6 +266,8 @@ mod tests {
                 Command::Key(Keystroke::parse("cmd-f").unwrap()),
                 Command::Click(40.0, 12.5),
                 Command::Shot("find_open".into()),
+                Command::Write("a/b.rs".into(), "x\ny".into()),
+                Command::Remove("a/b.rs".into()),
                 Command::Quit,
             ]
         );
@@ -271,6 +285,9 @@ mod tests {
         assert!(parse("click 10 20 30").is_err());
         assert!(parse("quit now").is_err());
         assert!(parse("type").is_err());
+        assert!(parse("write a.rs").is_err());
+        assert!(parse("remove").is_err());
+        assert!(parse("remove a b").is_err());
     }
 
     #[test]

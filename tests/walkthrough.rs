@@ -492,3 +492,91 @@ fn window_size_and_tree_width_are_remembered() {
     assert!(saved.starts_with("window dir 100 100 900 600"), "saved: {saved}");
     assert!(saved.contains("\ntree 400\n"), "saved: {saved}");
 }
+
+/// The rows of the tree (left of the split) that hold text, as runs of
+/// `(top, bottom)`, below the tab bar.
+fn tree_rows(image: &RgbaImage) -> Vec<(u32, u32)> {
+    let dark = |p: [u8; 4]| (p[0] as u32 + p[1] as u32 + p[2] as u32) < 300;
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for y in 40..image.height() - 30 {
+        if (30..220).any(|x| dark(image.get_pixel(x, y).0)) {
+            match runs.last_mut() {
+                Some(run) if run.1 + 1 == y => run.1 = y,
+                _ => runs.push((y, y)),
+            }
+        }
+    }
+    runs
+}
+
+/// How far right the status bar's text reaches.
+fn status_text_end(image: &RgbaImage) -> u32 {
+    let dark = |p: [u8; 4]| (p[0] as u32 + p[1] as u32 + p[2] as u32) < 450;
+    let ys = image.height() - 20..image.height() - 8;
+    (0..image.width()).rev().find(|&x| ys.clone().any(|y| dark(image.get_pixel(x, y).0))).unwrap_or(0)
+}
+
+#[test]
+fn window_follows_changes_on_disk() {
+    let repo = out_dir("walkthrough-watch-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let ok = Command::new("git")
+            .current_dir(&repo)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .expect("run git")
+            .status
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    let lines: Vec<String> = (1..=120).map(|i| format!("line {i}")).collect();
+    git(&["init", "-q"]);
+    std::fs::write(repo.join("lines.txt"), lines.join("\n") + "\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "base"]);
+
+    let mut edited = lines.clone();
+    edited[59] = "line 60 edited".into();
+    let edited = edited.join("\\n") + "\\n";
+    let out = out_dir("walkthrough-watch");
+    let script = out_dir("walkthrough-watch-script").with_extension("txt");
+    std::fs::write(
+        &script,
+        format!(
+            "wait 1\nshot before\n\
+             write lines.txt {edited}\nwait 0.6\nshot edited\n\
+             write added.txt new\nwait 0.6\nshot added\n\
+             key cmd-0\nwait 0.3\nshot changed\n\
+             write second.txt new\nwait 0.6\nshot changed_live\n\
+             remove lines.txt\nwait 0.6\nshot deleted\nquit\n"
+        ),
+    )
+    .unwrap();
+    // Script paths are relative to the repository.
+    let run = Command::new(env!("CARGO_BIN_EXE_codey"))
+        .current_dir(&repo)
+        .args(["lines.txt:60", "--script", script.to_str().unwrap(), "--script-out", out.to_str().unwrap()])
+        .output()
+        .expect("run codey");
+    let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
+    assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+    let shot = |name: &str| image::open(out.join(format!("{name}.png"))).unwrap().to_rgba8();
+    let (before, edited, added, changed, changed_live, deleted) =
+        (shot("before"), shot("edited"), shot("added"), shot("changed"), shot("changed_live"), shot("deleted"));
+
+    // The edit shows where the cursor was, with its change mark.
+    assert_eq!(current_line(&before, "before"), current_line(&edited, "edited"), "the cursor's line moved");
+    let blue = |p: [u8; 4]| p[2] as i32 > p[0] as i32 + 60 && p[2] > p[1];
+    assert!(gutter_runs(&pane(&before), 32, blue).is_empty(), "a change mark before the edit");
+    assert_eq!(gutter_runs(&pane(&edited), 32, blue).len(), 1, "no change mark after the edit");
+    // A new file joins the All list, and the Changed list while it is shown.
+    assert_eq!(tree_rows(&edited).len(), 1, "All list before the new file");
+    assert_eq!(tree_rows(&added).len(), 2, "All list after the new file");
+    assert_eq!(tree_rows(&changed).len(), 2, "Changed list");
+    assert_eq!(tree_rows(&changed_live).len(), 3, "Changed list after another new file");
+    // Deleted: the text stays, with a note.
+    assert_eq!(current_line(&deleted, "deleted"), current_line(&edited, "edited"));
+    assert!(status_text_end(&deleted) > status_text_end(&edited) + 50, "no note in the status bar");
+}

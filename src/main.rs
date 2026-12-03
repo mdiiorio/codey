@@ -8,6 +8,7 @@ mod quick_open;
 mod state;
 mod vi;
 mod viewer;
+mod watch;
 #[cfg(feature = "walkthrough")]
 mod walkthrough;
 
@@ -170,11 +171,12 @@ fn run_dir(path: &Path, args: &Args, script: viewer::Script, start: Option<viewe
     let lang = args.lang.map(|l| l.0);
     // Read again each time the changed-files tab is shown.
     // `R` in the tree lists the directory again.
+    let watch_root = root.clone();
     let reload_root = root.clone();
     let reload = move || match dir::list(&reload_root) {
         Ok(listing) => {
             let status = dir_status(&listing);
-            Ok((listing.nodes, status))
+            Ok(viewer::Relisting { status, truncated: listing.truncated, nodes: listing.nodes })
         }
         Err(err) => Err(err.to_string()),
     };
@@ -187,10 +189,12 @@ fn run_dir(path: &Path, args: &Args, script: viewer::Script, start: Option<viewe
     let config = viewer::DirConfig {
         title,
         status,
+        root: watch_root,
+        truncated: listing.truncated,
         nodes: listing.nodes,
-        load: Box::new(load),
-        reload: Box::new(reload),
-        changed: Box::new(changed),
+        load: std::sync::Arc::new(load),
+        reload: std::sync::Arc::new(reload),
+        changed: std::sync::Arc::new(changed),
         start,
     };
     let memory = memory(&script);

@@ -3,6 +3,10 @@
 
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::StreamExt as _;
 
 use gpui_kit::component::{
     ActiveTheme, Theme,
@@ -25,7 +29,7 @@ use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _;
 
 use crate::quick_open::{self, QuickOpen};
-use crate::{diff, dir, state, vi};
+use crate::{diff, dir, git, state, vi, watch};
 
 actions!(
     codey,
@@ -904,6 +908,8 @@ struct FilePane {
     /// Counts the files shown, so the diff pane knows when it's out of date.
     generation: u64,
     diff_generation: u64,
+    /// The shown file is gone from disk; its last text stays.
+    deleted: bool,
 }
 
 impl FilePane {
@@ -924,6 +930,7 @@ impl FilePane {
             file: None,
             generation: 0,
             diff_generation: 0,
+            deleted: false,
         };
         (pane, subscriptions)
     }
@@ -950,10 +957,63 @@ impl FilePane {
         self.marks.show(&self.editor, config.marks.as_deref(), cx);
         self.file = Some(config);
         self.generation += 1;
+        self.deleted = false;
         if self.showing_diff() {
             let at = if at_last_change { DiffPlace::LastChange } else { DiffPlace::FirstChange };
             self.refresh_diff(at, window, cx);
         }
+    }
+
+    /// Show `config`, the shown file read again from disk, keeping the cursor
+    /// on the same line and column and the view where it was (in the diff
+    /// pane too). False if nothing changed.
+    fn reload<V: 'static>(&mut self, mut config: ViewerConfig, window: &mut Window, cx: &mut Context<V>) -> bool {
+        let was_deleted = std::mem::take(&mut self.deleted);
+        let Some(old) = &self.file else {
+            self.load(config, false, window, cx);
+            return true;
+        };
+        let same_text = {
+            let text = self.editor.read(cx).text();
+            text.len() == config.text.len() && text.to_string() == config.text
+        };
+        if same_text && old.base == config.base {
+            // Touched, or written with the same bytes.
+            return was_deleted;
+        }
+        let new_language = old.language != config.language;
+        let diff_at = match &self.diff {
+            Some(diff) if self.showing_diff() => Some(diff.read(cx).cursor_line(window, cx)),
+            _ => None,
+        };
+        if !same_text {
+            let text = std::mem::take(&mut config.text);
+            let (pos, scroll) = {
+                let state = self.editor.read(cx);
+                (state.cursor_position(), state.scroll_offset())
+            };
+            self.editor.update(cx, |state, cx| {
+                if new_language {
+                    state.set_highlighter(config.language.unwrap_or(""), cx);
+                }
+                state.set_value(text, window, cx);
+                let last = state.text().lines_len().saturating_sub(1) as u32;
+                // The cursor first: putting it there asks the editor to
+                // reveal it, and the scroll set after this replaces that.
+                move_cursor(state, Position::new(pos.line.min(last), pos.character), cx);
+                state.set_scroll_offset(scroll, cx);
+            });
+        }
+        config.text = String::new();
+        self.marks.show(&self.editor, config.marks.as_deref(), cx);
+        self.file = Some(config);
+        self.generation += 1;
+        if let Some((line, column, from_top)) = diff_at {
+            if self.has_diff() {
+                self.refresh_diff(DiffPlace::Line { line, column, from_top }, window, cx);
+            }
+        }
+        true
     }
 
     /// Bring the diff pane up to date with the shown file and place it.
@@ -1021,10 +1081,11 @@ impl FilePane {
 
     fn status(&self, cx: &App) -> Option<SharedString> {
         let file = self.file.as_ref()?;
-        Some(match &self.diff {
+        let status: SharedString = match &self.diff {
             Some(diff) if self.showing_diff() => diff.read(cx).status.clone(),
             _ => file.status().into(),
-        })
+        };
+        Some(if self.deleted { format!("{status} · deleted on disk").into() } else { status })
     }
 
     /// F7 / Shift+F7 within the shown file. False past its last (or before
@@ -1554,21 +1615,35 @@ fn capitalize(s: &str) -> String {
     }
 }
 
-/// Loads a file by its path relative to the directory.
-pub type LoadFile = Box<dyn Fn(&str) -> Result<ViewerConfig, String>>;
+/// Loads a file by its path relative to the directory. The loaders are
+/// `Send + Sync` so the watcher can run them off the main thread.
+pub type LoadFile = Arc<dyn Fn(&str) -> Result<ViewerConfig, String> + Send + Sync>;
 
-/// Lists the directory again: its tree and status bar text.
-pub type ReloadDir = Box<dyn Fn() -> Result<(Vec<dir::Node>, String), String>>;
+/// A listing of the directory, as the window shows it.
+pub struct Relisting {
+    pub nodes: Vec<dir::Node>,
+    /// Status bar text while no file is shown.
+    pub status: String,
+    /// It was cut off at `dir::MAX_FILES`.
+    pub truncated: bool,
+}
+
+/// Lists the directory again.
+pub type ReloadDir = Arc<dyn Fn() -> Result<Relisting, String> + Send + Sync>;
 
 /// Lists the changed files under the directory, or says why it can't.
-pub type LoadChanged = Box<dyn Fn() -> Result<dir::Changed, String>>;
+pub type LoadChanged = Arc<dyn Fn() -> Result<dir::Changed, String> + Send + Sync>;
 
 pub struct DirConfig {
     /// Window title while no file is shown.
     pub title: String,
     /// Status bar text while no file is shown.
     pub status: String,
+    /// The listed directory, canonical: the watcher's root.
+    pub root: std::path::PathBuf,
     pub nodes: Vec<dir::Node>,
+    /// The listing was cut off at `dir::MAX_FILES`.
+    pub truncated: bool,
     pub load: LoadFile,
     pub reload: ReloadDir,
     pub changed: LoadChanged,
@@ -1645,8 +1720,18 @@ pub struct DirView {
     /// Files opened in this window, most recent first.
     recent: Vec<SharedString>,
     quick_open: Option<QuickOpenPanel>,
+    /// The listed directory, canonical.
+    root: std::path::PathBuf,
+    /// Sorts what the watcher reports against what the window shows.
+    classifier: watch::Classifier,
+    /// Watches the directory while the window is open.
+    _watch: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
+
+/// How long the watcher waits after a change for more before acting, so a
+/// save that writes in steps, or a checkout, is taken in once.
+const WATCH_DEBOUNCE: Duration = Duration::from_millis(100);
 
 /// Quick open while it is shown.
 struct QuickOpenPanel {
@@ -1663,10 +1748,12 @@ const MAX_RECENT: usize = 50;
 
 impl DirView {
     fn new(config: DirConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let DirConfig { title, status, nodes, load, reload, changed, start } = config;
+        let DirConfig { title, status, root, nodes, truncated, load, reload, changed, start } = config;
         let message = if nodes.is_empty() { "No files" } else { "Select a file" };
 
         let files = Rc::new(dir::file_paths(&nodes));
+        let mut classifier = watch::Classifier::new(root.clone());
+        classifier.set_files(&files, truncated);
         let items: Vec<TreeItem> = nodes.into_iter().map(|n| tree_item(n, &|_| false)).collect();
         let all = cx.new(|cx| TreeState::new(cx).items(items));
         let changed_tree = cx.new(|cx| TreeState::new(cx));
@@ -1699,6 +1786,9 @@ impl DirView {
             files,
             recent: Vec::new(),
             quick_open: None,
+            _watch: Self::watch(root.clone(), window, cx),
+            root,
+            classifier,
             _subscriptions: subscriptions,
         };
         // `codey FILE` or `--diff`: the file shown (as a diff with `--diff`),
@@ -1736,18 +1826,8 @@ impl DirView {
     /// read again every time it is shown.
     fn set_mode(&mut self, mode: usize, window: &mut Window, cx: &mut Context<Self>) {
         if mode == CHANGED_FILES {
-            let (items, marks, note) = match (self.load_changed)() {
-                Ok(changed) if changed.nodes.is_empty() => (Vec::new(), Default::default(), Some("No changes".into())),
-                // Changed lists are short, so every directory starts open.
-                Ok(changed) => (changed.nodes.into_iter().map(|n| tree_item(n, &|_| true)).collect(), changed.marks, None),
-                Err(err) => (Vec::new(), Default::default(), Some(capitalize(&err))),
-            };
-            self.marks = Rc::new(marks);
-            self.changed_note = note.map(SharedString::from);
-            self.trees[CHANGED_FILES].update(cx, |tree, cx| {
-                tree.set_items(items, cx);
-                tree.set_selected_index(Some(0), cx);
-            });
+            let changed = (self.load_changed)();
+            self.apply_changed(changed, false, cx);
         }
         self.mode = mode;
         // Keep the shown file selected where the new list has it.
@@ -1857,13 +1937,65 @@ impl DirView {
         if self.mode == CHANGED_FILES {
             return self.set_mode(CHANGED_FILES, window, cx);
         }
-        let (nodes, status) = match (self.reload)() {
-            Ok(listing) => listing,
+        match (self.reload)() {
+            Ok(listing) => {
+                self.apply_listing(listing, cx);
+            }
             Err(err) => {
                 self.status = format!("codey: {err}").into();
-                return cx.notify();
+                cx.notify();
             }
+        }
+    }
+
+    /// Show the changed list `changed` read from git. With `keep` (the
+    /// watcher), directories closed by hand stay closed and the selection
+    /// stays on its file; otherwise every directory is open and the first row
+    /// selected. Unchanged with `keep`, nothing happens.
+    fn apply_changed(&mut self, changed: Result<dir::Changed, String>, keep: bool, cx: &mut Context<Self>) {
+        let (nodes, marks, note) = match changed {
+            Ok(changed) if changed.nodes.is_empty() => (Vec::new(), Default::default(), Some("No changes".to_string())),
+            Ok(changed) => (changed.nodes, changed.marks, None),
+            Err(err) => (Vec::new(), Default::default(), Some(capitalize(&err))),
         };
+        let note = note.map(SharedString::from);
+        if keep && *self.marks == marks && self.changed_note == note {
+            return;
+        }
+        let (closed, selected) = if keep {
+            let tree = self.trees[CHANGED_FILES].read(cx);
+            let closed: std::collections::HashSet<SharedString> = (0..row_count(tree))
+                .filter_map(|i| tree.entry(i))
+                .filter(|e| e.is_folder() && !e.is_expanded())
+                .map(|e| e.item().id.clone())
+                .collect();
+            (closed, tree.selected_entry().map(|e| e.item().id.clone()))
+        } else {
+            Default::default()
+        };
+        // Changed lists are short, so every directory starts open.
+        let items: Vec<TreeItem> = nodes.into_iter().map(|n| tree_item(n, &|path| !closed.contains(path))).collect();
+        self.marks = Rc::new(marks);
+        self.changed_note = note;
+        let open = self.open.clone();
+        self.trees[CHANGED_FILES].update(cx, |tree, cx| {
+            tree.set_items(items, cx);
+            // The selected file, else the open one (it may have just come back).
+            let ix = [selected, open].into_iter().flatten().find_map(|id| tree.index_of(&id)).unwrap_or(0);
+            tree.set_selected_index(Some(ix), cx);
+        });
+        cx.notify();
+    }
+
+    /// Show `listing` in the All list, keeping its open directories and its
+    /// selection where they still exist. False if it lists the same files.
+    fn apply_listing(&mut self, listing: Relisting, cx: &mut Context<Self>) -> bool {
+        let Relisting { nodes, status, truncated } = listing;
+        let paths = dir::file_paths(&nodes);
+        if paths == *self.files {
+            return false;
+        }
+        self.classifier.set_files(&paths, truncated);
         let tree = self.trees[ALL_FILES].read(cx);
         let open: std::collections::HashSet<SharedString> = (0..row_count(tree))
             .filter_map(|i| tree.entry(i))
@@ -1871,7 +2003,7 @@ impl DirView {
             .map(|e| e.item().id.clone())
             .collect();
         let selected = tree.selected_entry().map(|e| e.item().id.clone());
-        self.files = Rc::new(dir::file_paths(&nodes));
+        self.files = Rc::new(paths);
         let items: Vec<TreeItem> = nodes.into_iter().map(|n| tree_item(n, &|path| open.contains(path))).collect();
         self.trees[ALL_FILES].update(cx, |tree, cx| {
             tree.set_items(items, cx);
@@ -1884,6 +2016,127 @@ impl DirView {
             self.status = status.clone();
         }
         self.dir_status = status;
+        cx.notify();
+        true
+    }
+
+    /// Watch the directory, and the git directory when outside it, and keep
+    /// the window up to date: the open file, the All list, and the Changed
+    /// list while it is shown. git and file reads run off the main thread.
+    fn watch(root: std::path::PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn_in(window, async move |this, cx| {
+            let git_root = root.clone();
+            let (git_dir, ignored) = cx
+                .background_spawn(async move {
+                    let git_dir = git::git_dir(&git_root).ok();
+                    let ignored = if git_dir.is_some() { git::ignored_dirs(&git_root).unwrap_or_default() } else { Vec::new() };
+                    (git_dir, ignored)
+                })
+                .await;
+            // Without a watcher the window works as before: R and ⌘0 refresh.
+            let Ok((_watcher, mut events)) = watch::start(&root, git_dir.as_deref()) else { return };
+            if this.update(cx, |view, _| view.classifier.set_git(git_dir, ignored)).is_err() {
+                return;
+            }
+            while let Some(first) = events.next().await {
+                cx.background_executor().timer(WATCH_DEBOUNCE).await;
+                let mut batches = vec![first];
+                while let Ok(batch) = events.try_recv() {
+                    batches.push(batch);
+                }
+                let Ok(effect) = this.update(cx, |view, _| view.classify(batches)) else { return };
+                if effect.any() && Self::catch_up(&this, effect, cx).await.is_err() {
+                    return; // The window is gone.
+                }
+            }
+        })
+    }
+
+    fn classify(&mut self, batches: Vec<watch::Batch>) -> watch::Effect {
+        let open = self.open.clone();
+        let mut seen = std::collections::HashSet::new();
+        let mut effect = watch::Effect::default();
+        for batch in batches {
+            let paths = match batch {
+                watch::Batch::Rescan => return watch::Effect::ALL,
+                watch::Batch::Paths(paths) => paths,
+            };
+            for path in paths {
+                if seen.insert(path.clone()) {
+                    effect |= self.classifier.classify(&path, open.as_deref());
+                }
+            }
+        }
+        effect
+    }
+
+    /// Bring what `effect` names up to date, reading in the background.
+    async fn catch_up(this: &WeakEntity<Self>, effect: watch::Effect, cx: &mut AsyncWindowContext) -> anyhow::Result<()> {
+        let (load, reload, load_changed, open, changed_shown) = this.update(cx, |view, _| {
+            (view.load.clone(), view.reload.clone(), view.load_changed.clone(), view.open.clone(), view.mode == CHANGED_FILES)
+        })?;
+        if effect.tree {
+            let listing = cx.background_spawn(async move { reload() }).await;
+            // A failure keeps the old list; R says why.
+            let changed = match listing {
+                Ok(listing) => this.update(cx, |view, cx| view.apply_listing(listing, cx))?,
+                Err(_) => true,
+            };
+            let git_dir = this.update(cx, |view, _| {
+                view.classifier.settle(changed);
+                view.classifier.git_dir().is_some().then(|| view.root.clone())
+            })?;
+            // Nothing new listed: maybe a new ignored directory, such as a
+            // first build's `target/`. Learn it, so its files pass unseen.
+            if let (false, Some(root)) = (changed, git_dir) {
+                if let Ok(ignored) = cx.background_spawn(async move { git::ignored_dirs(&root) }).await {
+                    this.update(cx, |view, _| view.classifier.set_ignored(ignored))?;
+                }
+            }
+        }
+        if effect.changed && changed_shown {
+            let changed = cx.background_spawn(async move { load_changed() }).await;
+            this.update(cx, |view, cx| view.apply_changed(changed, true, cx))?;
+        }
+        if let (true, Some(id)) = (effect.file, open) {
+            let path = id.to_string();
+            let loaded = cx.background_spawn(async move { load(&path) }).await;
+            this.update_in(cx, |view, window, cx| view.reload_open(id, loaded, window, cx))?;
+        }
+        Ok(())
+    }
+
+    /// Show the open file `id` as read again from disk, if it is still open.
+    /// A file that is gone keeps its text with a note in the status bar; one
+    /// that can no longer be shown says why, as opening it would.
+    fn reload_open(&mut self, id: SharedString, loaded: Result<ViewerConfig, String>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open.as_ref() != Some(&id) {
+            return;
+        }
+        match loaded {
+            Ok(config) if self.message.is_none() => {
+                if !self.pane.reload(config, window, cx) {
+                    return;
+                }
+            }
+            Ok(config) => {
+                self.message = None;
+                self.pane.load(config, false, window, cx);
+            }
+            Err(_) if !self.root.join(id.as_ref()).exists() => {
+                if self.message.is_some() || self.pane.deleted {
+                    return;
+                }
+                self.pane.deleted = true;
+            }
+            Err(err) => {
+                window.set_window_title(&self.title);
+                self.status = self.dir_status.clone();
+                self.message = Some(format!("{id}: {err}").into());
+                return cx.notify();
+            }
+        }
+        self.show_file_title(window, cx);
         cx.notify();
     }
 

@@ -12,7 +12,7 @@ codey is a read-only native source viewer built on GPUI. `SPEC.md` is the source
 ## Rules
 
 - Keep codey **fast**. Performance is a feature, not a later cleanup: launch time, scrolling and opening a file should feel instant. Before adding work to launch, file loading or per-frame paths (a git call, a diff, a scan of the text), consider its cost on a large file and in a large repository, bound it (size cutoffs, timeouts, only the visible rows), and measure it with a release build when in doubt. SPEC.md's performance targets are the floor.
-- `file.rs`, `language.rs`, `git.rs`, `diff.rs`, `dir.rs`, `vi.rs`, `fuzzy.rs` and `state.rs` must not depend on GPUI.
+- `file.rs`, `language.rs`, `git.rs`, `diff.rs`, `dir.rs`, `vi.rs`, `fuzzy.rs`, `state.rs` and `watch.rs` must not depend on GPUI.
 - Anything that can fail (arguments, file loading, validation) happens in `main.rs` before GPUI starts, so errors reach the terminal with the right exit code (see SPEC.md).
 - `gpui-kit` is pinned to `=0.12.0`. Don't bump it casually: GPUI's API changes between releases.
 
@@ -41,7 +41,7 @@ cargo build --features walkthrough
 ./target/debug/codey src/main.rs:40 --script tests/walkthrough/smoke.txt --script-out /tmp/shots
 ```
 
-- Commands, one per line: `wait <seconds>`, `key <keystroke>` (GPUI syntax: `cmd-f`, `pagedown`, `shift-down`), `type <text>` (one keystroke per character, into a focused field), `click <x> <y>` (left click, window points from the top left; these equal screenshot pixels while the window is hidden), `shot <name>`, `quit`. `#` starts a comment.
+- Commands, one per line: `wait <seconds>`, `key <keystroke>` (GPUI syntax: `cmd-f`, `pagedown`, `shift-down`), `type <text>` (one keystroke per character, into a focused field), `click <x> <y>` (left click, window points from the top left; these equal screenshot pixels while the window is hidden), `shot <name>`, `write <path> <text>` and `remove <path>` (change the disk, to test the watcher; `\n` is a newline), `quit`. `#` starts a comment.
 - Output: `<out>/<name>.png` and `<out>/result.txt` with one `ok` or `failed:` line per command. Exit 0 if all succeeded, 1 if any failed, 2 if the script doesn't parse.
 - `tests/walkthrough/vi.txt` and its test show how to assert where the cursor is: find the current-line highlight band in a pixel column right of the text.
 - `--script` also works with a directory (`codey . --script ...`) and with `--diff`, so the diff pane can be checked the same way (`key cmd-d` swaps it with the editor, `key f7` steps to the next change).

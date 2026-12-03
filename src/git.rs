@@ -104,6 +104,23 @@ pub fn list_files(dir: &Path) -> Result<Vec<String>, GitError> {
     Ok(split_z(&out).collect())
 }
 
+/// The repository's git directory, absolute and without symlinks. For a
+/// worktree this is its own directory under the main repository's `.git`,
+/// which holds its `index` and `HEAD`.
+pub fn git_dir(dir: &Path) -> Result<PathBuf, GitError> {
+    let out = git(dir, &["rev-parse", "--absolute-git-dir"])?;
+    let path = PathBuf::from(String::from_utf8_lossy(&out).trim_end_matches(['\n', '\r']));
+    Ok(std::fs::canonicalize(&path).unwrap_or(path))
+}
+
+/// The ignored directories under `dir`, relative to it, each ending in `/`
+/// (`target/`). git stops at an ignored directory, so this stays quick
+/// however much is inside one. Ignored files outside them aren't listed.
+pub fn ignored_dirs(dir: &Path) -> Result<Vec<String>, GitError> {
+    let out = git(dir, &["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--no-empty-directory"])?;
+    Ok(split_z(&out).filter(|p| p.ends_with('/')).collect())
+}
+
 /// `HEAD`, or the empty tree when there are no commits yet.
 fn base(root: &Path) -> &'static str {
     match git(root, &["rev-parse", "--verify", "--quiet", "HEAD"]) {
@@ -267,6 +284,23 @@ mod tests {
         // A pathspec narrows the list.
         let only_bin = changed_files(root, root, Some(Path::new("img.bin"))).unwrap();
         assert_eq!(only_bin.len(), 1);
+    }
+
+    #[test]
+    fn git_dir_and_ignored_dirs() {
+        let Some(repo) = Repo::new("watch") else { return };
+        let root = &repo.0;
+        assert_eq!(git_dir(root).unwrap(), root.join(".git"));
+        repo.write(".gitignore", b"target/\n*.log\n");
+        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+        repo.write("target/debug/out", b"x");
+        repo.write("a.log", b"x");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        repo.write("src/a.rs", b"x");
+        // Only directories: `a.log` is ignored but isn't one.
+        assert_eq!(ignored_dirs(root).unwrap(), ["target/"]);
+        // Relative to a subdirectory.
+        assert!(ignored_dirs(&root.join("src")).unwrap().is_empty());
     }
 
     #[test]
