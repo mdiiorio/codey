@@ -143,7 +143,7 @@ pub enum Mode {
     /// binary outside `Codey.app`, and scripted runs.
     Single,
     /// `Codey.app`: windows open as requests arrive (`codey://` and file
-    /// URLs), and the app keeps running with none open.
+    /// URLs); the app quits when the last one closes.
     App,
 }
 
@@ -243,16 +243,12 @@ fn window_bounds(saved: &state::State, kind: &str, default: Size<Pixels>, cx: &A
     }
 }
 
-/// Run the app: `first` opens at launch. In `Mode::Single` the process
-/// ends when its window closes; in `Mode::App` it keeps running and opens
-/// a window for each URL it is given.
+/// Run the app: `first` opens at launch. In `Mode::App` it also opens a
+/// window for each URL it is given. Either way the process ends when the
+/// last window closes (GPUI doesn't do that by default on macOS).
 pub fn run(first: Option<DirConfig>, memory: Memory, script: Script, mode: Mode) {
-    let quit_mode = match mode {
-        Mode::Single => QuitMode::LastWindowClosed,
-        Mode::App => QuitMode::Explicit,
-    };
     // Without the bundled assets every icon (tree chevrons, the find bar's buttons) draws blank.
-    let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets).with_quit_mode(quit_mode);
+    let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets).with_quit_mode(QuitMode::LastWindowClosed);
     // URLs can arrive before launching finishes, and their callback has no
     // `App`: queue them for a task to open.
     let (urls_tx, mut urls) = futures::channel::mpsc::unbounded::<String>();
@@ -332,6 +328,7 @@ pub fn run(first: Option<DirConfig>, memory: Memory, script: Script, mode: Mode)
                         Some(incoming) => open_incoming(incoming, cx).await,
                         None => eprintln!("codey: can't open {url}"),
                     }
+                    quit_if_no_windows(cx);
                 }
             })
             .detach();
@@ -360,12 +357,25 @@ fn prompt_open(cx: &mut App) {
     let paths = cx.prompt_for_paths(PathPromptOptions { files: true, directories: true, multiple: true, prompt: Some("Open".into()) });
     cx.activate(true);
     cx.spawn(async move |cx| {
-        let Ok(Ok(Some(paths))) = paths.await else { return };
-        for path in paths {
-            open_incoming(handoff::Incoming::Path(path), cx).await;
+        if let Ok(Ok(Some(paths))) = paths.await {
+            for path in paths {
+                open_incoming(handoff::Incoming::Path(path), cx).await;
+            }
         }
+        quit_if_no_windows(cx);
     })
     .detach();
+}
+
+/// GPUI quits as the last window closes; this covers the app ending up
+/// with none without one closing: the Open panel cancelled at launch, or a
+/// request that failed.
+fn quit_if_no_windows(cx: &mut AsyncApp) {
+    cx.update(|cx| {
+        if cx.windows().is_empty() {
+            cx.quit();
+        }
+    });
 }
 
 /// Open what a URL or the Open panel asked for: bring the folder's window

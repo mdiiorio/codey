@@ -35,7 +35,9 @@ $install || exit 0
 app_dir=${CODEY_APP_DIR:-/Applications}
 bin_dir=${CODEY_BIN_DIR:-$HOME/.cargo/bin}
 # The running app keeps the old binary: quit it so the next request starts the new one.
-osascript -e 'tell application id "com.dooproductions.codey" to quit' >/dev/null 2>&1 || true
+if pgrep -qf "$app_dir/Codey.app/Contents/MacOS/codey"; then
+    osascript -e 'tell application id "com.dooproductions.codey" to quit' >/dev/null 2>&1 || true
+fi
 rm -rf "$app_dir/Codey.app"
 ditto "$app" "$app_dir/Codey.app"
 # Register the codey:// scheme and document types with Launch Services.
