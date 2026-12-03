@@ -62,7 +62,7 @@ codey --version
 
 Installed as `Codey.app`, codey is one process with one Dock icon and any number of windows, each watching its folder, running until its last window closes.
 
-- **Bundle:** `scripts/bundle.sh` builds `target/release/Codey.app` (`Info.plist` from `macos/Info.plist`, ad hoc signed); `--install` copies it to `/Applications`, registers it with Launch Services, and links `codey` in `~/.cargo/bin` to the binary inside it. The bundle registers the `codey` URL scheme and offers itself (never as the default) for folders and text files.
+- **Bundle:** `scripts/bundle.sh` builds `target/release/Codey.app` (`Info.plist` from `macos/Info.plist`, the icon built from `macos/icon.png` with `sips` and `iconutil`, ad hoc signed); `--install` copies it to `/Applications`, registers it with Launch Services, and links `codey` in `~/.cargo/bin` to the binary inside it. The bundle registers the `codey` URL scheme and offers itself (never as the default) for folders and text files.
 - **Which role:** the binary checks whether it runs from inside a `.app` bundle (following symlinks). Started by macOS (no arguments, stdin not a terminal; an old-style `-psn_` argument is ignored), it runs as the app. With arguments it is the command line. `codey` typed with no arguments is still a usage error.
 - **Handoff:** after checking, the command line runs `open -a <its bundle> "codey://open?dir=…&file=…&line=…&diff=1&lang=…"`. The values are percent-encoded; `dir` is the canonical directory to list, `file` the path in it (already resolved: a file's repository root, `--diff`'s first changed file). macOS starts the app if needed or passes the URL to the running one, so there is never a second process. If `open` fails, `codey: <message>`, exit 1.
 - **Opening a request:** if a window already shows that directory, it comes to the front, showing the file (if one was asked for) at its line, as a diff with `--diff`. Otherwise listing and loading run off the main thread and a new window opens, its kind's saved frame moved 22 points down and right for each window already open (up to 8). A file that can no longer be shown still opens its folder, with the reason in place of the editor. Other errors (the folder gone since the check) go to stderr.
@@ -261,6 +261,7 @@ tree 300
 codey/
 ├── Cargo.toml
 ├── macos/Info.plist  # the bundle's, with @VERSION@ filled in by scripts/bundle.sh
+├── macos/icon.png    # the app icon, 1024 px; bundle.sh makes codey.icns from it
 ├── scripts/bundle.sh # build (and --install) Codey.app
 └── src/
     ├── main.rs       # clap args, path:N parsing, which role (app, handoff, own window), map errors → exit codes
@@ -382,6 +383,6 @@ Resolved from the earlier open questions:
 
 ## Future
 
-- The app: an icon; reopening the windows open at the last quit; recent folders in the Dock menu.
+- The app: reopening the windows open at the last quit; recent folders in the Dock menu.
 - Watching: keep lines by content rather than by number when lines are added above the view.
 - Diff pane: choosing the base (`--diff <rev>`, staged only); deleted files.

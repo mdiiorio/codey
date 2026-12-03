@@ -10,6 +10,8 @@
 	<string>com.dooproductions.codey</string>
 	<key>CFBundleExecutable</key>
 	<string>codey</string>
+	<key>CFBundleIconFile</key>
+	<string>codey</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>

@@ -26,6 +26,16 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp target/release/codey "$app/Contents/MacOS/codey"
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 sed "s/@VERSION@/$version/g" macos/Info.plist > "$app/Contents/Info.plist"
+# The icon: every size macOS asks for, from the 1024-pixel source.
+iconset=target/release/codey.iconset
+rm -rf "$iconset"
+mkdir -p "$iconset"
+for size in 16 32 128 256 512; do
+    sips -z $size $size macos/icon.png --out "$iconset/icon_${size}x${size}.png" >/dev/null
+    double=$((size * 2))
+    sips -z $double $double macos/icon.png --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns "$iconset" -o "$app/Contents/Resources/codey.icns"
 # Ad hoc signature: enough for macOS to run a bundle built on this machine.
 codesign --force --sign - "$app"
 echo "built $app"
