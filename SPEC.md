@@ -19,7 +19,7 @@ codey --diff [path]
 
 - Editing or saving
 - Tabs, or more than one file shown at once (outside the diff pane)
-- LSP, diagnostics, go-to-definition
+- LSP, diagnostics, go-to-definition (Go to Symbol lists one file's definitions from its syntax; nothing resolves names across files)
 - Diff features beyond the diff pane and the gutter's change marks below (see Future)
 - Settings UI
 
@@ -67,7 +67,7 @@ Installed as `Codey.app`, codey is one process with one Dock icon and any number
 - **Handoff:** after checking, the command line runs `open -a <its bundle> "codey://open?dir=…&file=…&line=…&diff=1&lang=…"`. The values are percent-encoded; `dir` is the canonical directory to list, `file` the path in it (already resolved: a file's repository root, `--diff`'s first changed file). macOS starts the app if needed or passes the URL to the running one, so there is never a second process. If `open` fails, `codey: <message>`, exit 1.
 - **Opening a request:** if a window already shows that directory, it comes to the front, showing the file (if one was asked for) at its line, as a diff with `--diff`. Otherwise listing and loading run off the main thread and a new window opens, its kind's saved frame moved 22 points down and right for each window already open (up to 8). A file that can no longer be shown still opens its folder, with the reason in place of the editor. Other errors (the folder gone since the check) go to stderr.
 - **Finder and the Dock:** a folder or file dropped on the Dock icon, or opened with Open With, opens as `codey PATH` would. Started without a request (from Finder or Spotlight), the app shows the Open panel (folders and files, several at once); cancelling it quits the app.
-- **Windows:** ⌘W closes one; closing the last one quits the app, as does ⌘Q. A request that fails with no window open also quits it, so the app never lingers in the Dock without a window. Menus: Codey (Services, Hide ⌘H, Quit ⌘Q), File (Open… ⌘⇧O, Go to File… ⌘O, Close Window ⌘W), View (All Files ⌘1, Changed Files ⌘0, Toggle Diff ⌘D), Window (Minimize ⌘M, Zoom, and the open windows, listed by macOS).
+- **Windows:** ⌘W closes one; closing the last one quits the app, as does ⌘Q. A request that fails with no window open also quits it, so the app never lingers in the Dock without a window. Menus: Codey (Services, Hide ⌘H, Quit ⌘Q), File (Open… ⌘⇧O, Go to File… ⌘O, Go to Symbol… ⌘R, Close Window ⌘W), View (All Files ⌘1, Changed Files ⌘0, Toggle Diff ⌘D), Window (Minimize ⌘M, Zoom, and the open windows, listed by macOS).
 
 ### Exit codes
 
@@ -105,28 +105,28 @@ In order:
 
 v1 languages. The `--lang` name is the gpui-component highlighter id.
 
-| Language | `--lang` | Extensions | Filenames / shebang |
-|---|---|---|---|
-| Rust | `rust` | `rs` | |
-| Swift | `swift` | `swift` | |
-| C | `c` | `c`, `h` | |
-| C++ | `cpp` | `cc`, `cpp`, `cxx`, `hpp`, `hh`, `hxx` | |
-| Python | `python` | `py` | `python` |
-| JavaScript | `javascript` | `js`, `mjs`, `cjs`, `jsx` | `node` |
-| TypeScript | `typescript` | `ts` | |
-| TSX | `tsx` | `tsx` | |
-| Go | `go` | `go` | |
-| JSON | `json` | `json` | |
-| TOML | `toml` | `toml` | `Cargo.lock` |
-| YAML | `yaml` | `yaml`, `yml` | |
-| Markdown | `markdown` | `md`, `markdown` | |
-| Bash | `bash` | `sh`, `bash`, `zsh` | `.bashrc`, `.zshrc`; `bash`, `sh`, `zsh` |
-| HTML | `html` | `html`, `htm` | |
-| CSS | `css` | `css` | |
-| Makefile | `make` | `mk` | `Makefile`, `makefile`, `GNUmakefile` |
-| CMake | `cmake` | `cmake` | `CMakeLists.txt` |
-| Ruby | `ruby` | `rb` | `ruby` |
-| (none) | `plain` | | |
+| Language | `--lang` | Extensions | Filenames / shebang | Symbols (⌘R) |
+|---|---|---|---|---|
+| Rust | `rust` | `rs` | | tags query + `impl`, trait methods, `const`, `static` |
+| Swift | `swift` | `swift` | | tags query + extensions |
+| C | `c` | `c`, `h` | | tags query |
+| C++ | `cpp` | `cc`, `cpp`, `cxx`, `hpp`, `hh`, `hxx` | | tags query |
+| Python | `python` | `py` | `python` | tags query |
+| JavaScript | `javascript` | `js`, `mjs`, `cjs`, `jsx` | `node` | tags query |
+| TypeScript | `typescript` | `ts` | | JavaScript's + TypeScript's tags queries + enums, type aliases |
+| TSX | `tsx` | `tsx` | | as TypeScript |
+| Go | `go` | `go` | | tags query |
+| JSON | `json` | `json` | | |
+| TOML | `toml` | `toml` | `Cargo.lock` | |
+| YAML | `yaml` | `yaml`, `yml` | | |
+| Markdown | `markdown` | `md`, `markdown` | | headings |
+| Bash | `bash` | `sh`, `bash`, `zsh` | `.bashrc`, `.zshrc`; `bash`, `sh`, `zsh` | functions |
+| HTML | `html` | `html`, `htm` | | |
+| CSS | `css` | `css` | | |
+| Makefile | `make` | `mk` | `Makefile`, `makefile`, `GNUmakefile` | |
+| CMake | `cmake` | `cmake` | `CMakeLists.txt` | |
+| Ruby | `ruby` | `rb` | `ruby` | |
+| (none) | `plain` | | | |
 
 Make, CMake and Ruby were added beyond the original list so that the listed filenames and the `ruby` shebang actually highlight.
 
@@ -174,6 +174,7 @@ Above **10 MB or 500K lines**, show the file as plain text even if a language wa
 | Swap the editor and the diff pane | ⌘D | Ctrl+Shift+D |
 | Next / previous changed file (directory mode) | ⌥F7 / ⇧⌥F7 | Alt+F7 / Shift+Alt+F7 |
 | Quick open: find a file by name | ⌘O | Ctrl+O |
+| Go to Symbol: find a definition in the shown file | ⌘R | Ctrl+R |
 | Scroll | trackpad / wheel / PgUp / PgDn / Home / End | same |
 | vi: cursor left / down / up / right | h / j / k / l | same |
 | vi: next word / next blank-separated word | w / W | same |
@@ -208,6 +209,12 @@ Typing, paste, cut, and undo do nothing.
   - **Empty field:** the files opened earlier in this window, most recent first, without the shown one (at most 50), so Enter goes back to the previous file. With none, the list says `Type part of a file name`; text that matches nothing says `No matching files`.
   - **Keys:** ↓ / ↑ move the selection, stopping at the last and first rows. Enter (or a click on a row) opens the selected file as `o` does: it is shown, selected in the shown tree, and given the keyboard; one that can't be shown leaves the keyboard in the tree. Escape closes the panel and gives the keyboard back to where it was. A click outside the panel, or a key that moves the keyboard elsewhere (⌘1, F7), also closes it. ⌘O while it is shown gives it the keyboard again.
   - **Speed:** matching is done on each keystroke, in the UI thread: about 10 ms on 20,000 files for one character in a release build, under 2 ms once the text is a few characters long.
+- **Go to Symbol:** ⌘R (Ctrl+R elsewhere), with a file shown, opens the quick open panel over the shown file's symbols: its functions, methods, classes, structs, enums, traits and interfaces, `impl` blocks, modules, macros, type aliases, top-level constants and properties, and Markdown headings (see the language table).
+  - **Reading them:** `symbols.rs` parses the file with the language's tree-sitter grammar and runs the `tags.scm` query the grammar ships (the one GitHub's code navigation uses), keeping only its `@definition.*` captures, plus a few patterns of codey's own where it misses things. A name matched by two patterns is one symbol, with the narrower definition's kind. A function directly inside a class, struct, trait, interface, `impl` or extension is a method. Constants and properties inside a function are locals and left out. A symbol's scope is the definitions it sits inside (a Markdown heading's is the headings above it with a lower level). Code that doesn't parse still lists what does.
+  - **When:** on the first ⌘R for a file, in the background; the panel says `Reading symbols…` until they arrive. They are kept until the file changes (a reload by the watcher, or another file). Nothing is read at launch or when a file opens. Reading 200K lines of Rust (57K symbols) takes about 270 ms in a release build, off the main thread. A file over the large-file cutoff says `No symbols: the file is too large`; a language without symbols says `No symbols for TOML`.
+  - **Rows** show the kind (`fn`, `method`, `struct`, `impl`, `h2`…) in a muted column, the name, the scope in muted text (`impl Shape for Square`, `Title › Part one`), and the 1-based line number on the right.
+  - **Empty field:** every symbol in file order, the last one starting at or above the cursor's line selected and scrolled into view. Typing matches the name the way quick open matches a file name (no directory part: `/` is an ordinary character), best first, ties to the shorter name, then the earlier one. With none, the list says `No symbols in this file`; text that matches nothing, `No matching symbols`.
+  - **Keys** are quick open's. Enter (or a click) puts the cursor on the symbol's line, three lines below the top like a `--line` target, and gives the file the keyboard; with the diff pane shown, it swaps back to the editor first. ⌘R while it is shown gives it the keyboard again; ⌘R over quick open (or ⌘O over Go to Symbol) replaces the panel.
 - **Changed files:** ⌥F7 / ⇧⌥F7 open the next / previous file of the Changed list after the open one (in the order it lists them, read from git again), at its first change, passing over files that can't be shown or have no marks, and select it in the shown tree. With no file open they start at the first / last. At either end they do nothing.
 - **Title:** `codey — ~/src` until a file is shown, then that file's normal title. **Status bar:** `18 files · ignored files hidden` (the note only when the list came from git) until a file is shown, then that file's normal status.
 
@@ -275,20 +282,23 @@ codey/
     ├── git.rs        # changed files, a file's HEAD version; via the git CLI
     ├── diff.rs       # line diff → changed ranges and padding per side (and line ↔ row), and gutter change marks
     ├── vi.rs         # vi motions (w, W) over chars
-    ├── fuzzy.rs      # quick open's matching: a query against file names, ranked, with the matched ranges
-    ├── quick_open.rs # the quick open panel: field, rows, keys
+    ├── fuzzy.rs      # quick open's matching: a query against file (or symbol) names, ranked, with the matched ranges
+    ├── quick_open.rs # the quick open panel: field, rows, keys; lists files (⌘O) or symbols (⌘R)
+    ├── symbols.rs    # a file's definitions from its tree-sitter grammar and tags query, with kinds and scopes
     ├── state.rs      # window frames and tree width saved between runs: the file, and whether a frame fits
     ├── watch.rs      # the directory watcher, and what a changed path means for the window
     ├── viewer.rs     # DirView (tree + file); FilePane swaps an editor and a DiffPane (two linked editors)
     └── walkthrough.rs  # dev-only script runner (`walkthrough` feature): keystrokes in, screenshots out
 ```
 
-- `file.rs`, `language.rs`, `git.rs`, `diff.rs`, `dir.rs`, `vi.rs`, `fuzzy.rs`, `state.rs`, `watch.rs` and `handoff.rs` have no GPUI dependency and are unit-tested.
+- `file.rs`, `language.rs`, `git.rs`, `diff.rs`, `dir.rs`, `vi.rs`, `fuzzy.rs`, `symbols.rs`, `state.rs`, `watch.rs` and `handoff.rs` have no GPUI dependency and are unit-tested.
 - `main.rs` does everything that can fail *before* calling into GPUI or handing off, so errors always reach the terminal.
 
 ## Cargo.toml
 
 `gpui-kit` is pinned exactly (`=0.12.0`) and `Cargo.lock` is committed, because GPUI makes breaking changes often. Features: `tree-sitter` plus one `tree-sitter-<lang>` per language in the table (`markdown` also needs `tree-sitter-markdown-inline`; JSON is built into `tree-sitter`). The release profile uses thin LTO.
+
+`tree-sitter` and the grammar crates for the languages with symbols (`tree-sitter-rust`, `-swift`, `-c`, `-cpp`, `-python`, `-javascript`, `-typescript`, `-go`, `-bash`, `-md`) are also listed directly, at the versions gpui-kit already compiles, so `symbols.rs` can use their grammars and `TAGS_QUERY` without GPUI. Keep their versions in step with `Cargo.lock` when gpui-kit changes, so each crate is compiled once.
 
 The optional `walkthrough` feature adds the `--script` and `--script-out` flags for UI testing (see Testing). It enables GPUI's `test-support` feature and is not part of a release build.
 
@@ -317,7 +327,8 @@ The optional `walkthrough` feature adds the `--script` and `--script-out` flags 
 - Saved state: format and parse round-trip (display id, maximized); bad lines skipped, the rest kept; tree width clamped; a frame fits its display only if large enough and with its title bar on screen; saving merges with the kinds already in the file and creates its directory.
 - Watching: a changed path sorted into reading the shown file again, listing again and reading the changed list again: the shown file (even if ignored); an edited listed file and a directory; files and directories appearing and going; `.gitignore`; ignored directories, `.git` and paths outside; the git directory's `index` and `HEAD` and nothing else in it; a cut-off listing passing over unknown files; a path that listing again didn't list passed over until a `.gitignore` changes.
 - Handoff: requests round-trip through the URL (spaces, `&`, `%`, non-UTF-8 directories); `file://` URLs with and without a host; unknown schemes, a missing or relative `dir`, line 0 and bad escapes are refused; a bundle is found only with `Contents/MacOS` and an `Info.plist`.
-- Quick open matching: characters in order ignoring case; only the name, not the directory; word starts and humps; whole names and prefixes first; ties by name then path length; a `/` matching the directory; byte ranges with non-ASCII names, merged when adjacent; very long names.
+- Symbols: every language's query compiles; per language (Rust, Python, TypeScript and TSX, JavaScript, Go, C and C++, Swift, Bash, Markdown), the kinds, names, lines and scopes found, including methods inside `impl`s, classes and extensions, trait and protocol methods, locals left out, and heading levels; code that doesn't parse.
+- Quick open matching: characters in order ignoring case; only the name, not the directory; word starts and humps; whole names and prefixes first; ties by name then path length; a `/` matching the directory; byte ranges with non-ASCII names, merged when adjacent; very long names; symbol names matched whole.
 - `tests/cli.rs` runs the binary: `--line` with a directory → exit 2.
 
 **Walkthrough (`cargo test --features walkthrough`):**
@@ -335,7 +346,7 @@ A build with the `walkthrough` feature accepts `--script <file>` and `--script-o
 | `remove <path>` | Delete a file on disk. |
 | `quit` | End the run. A script also ends after its last line. |
 
-The window stays hidden unless `CODEY_WALKTHROUGH_SHOW` is set. `tests/walkthrough.rs` runs `tests/walkthrough/smoke.txt` against a fixture and checks that every command succeeds, that each screenshot is highlighted (many distinct colours), and that page down and find each change the picture. It also runs `tests/walkthrough/vi.txt` and finds the current-line highlight (a full-width band in a column right of the text) in each screenshot, to check where the cursor lands: j/l/w on line 5, ⌃E pinning it to the top row, ⌃Y to the bottom row above the status bar, and / moving focus to the find bar (the band disappears). A diff test commits the fixture to a temporary repository, changes a line, runs `--diff` there (the tree, then the two sides) and checks that the removed-line band on the left and the added-line band on the right sit at the same height at launch, after ↓ then w, which once threw the sides out of step, and after ⌘D to the editor (no removed-line band left) and ⌘D back (the change at the same height as before), and that the changed word on that line has a darker band than the line on both sides. It also runs `tests/walkthrough/tree.txt` against a fixture directory and checks that moving the selection opens nothing while g o, o and a click open files, highlighted, that clicking a directory changes the tree, that ⌘0 and the All tab swap the list, that Esc and ⌘1 move the keys between the file and the tree, and that the tree keys (j, k, h, l, o, g o, p, x, g g, G, R) do what they say. No key in the script may go unhandled. A state test seeds a state file through `CODEY_STATE_DIR` (a directory window at 900×600 and a 400-point tree), opens a directory, and checks that the screenshot has the 900×600 proportions, that the tree ends 400 points in, and that the same values are saved back. A line test opens `sample.rs:60` and checks that the tree is shown and the current-line band is on the fourth row (three lines of context above line 60). A quick open test runs `tests/walkthrough/quick_open.txt` against the fixture directory and checks that ⌘O draws the panel, typing lists matches, Enter opens the selected one, the empty field lists the file opened before, Escape closes the panel and gives the file back the keys, ↓ moves the selection and stops at the last row, and a click outside closes it. A gutter test opens a fixture changed against its commit (two lines added, one modified, one removed) and checks for one green, one blue and one red mark in the gutter, in that order, the green twice the height of the blue and the red shorter than a line. A watch test commits a 120-line file to a temporary repository, opens it at line 60, and changes the disk from the script: rewriting line 60 keeps the current-line band where it was and adds one blue mark and a change letter in the All list; a new file adds a row and a letter to the All list, and a row to the Changed list while it is shown; deleting the open file keeps the band and lengthens the status bar text (the note). A deleted-file test deletes the committed fixture, opens it from the Changed list and checks for its letter, highlighted text with one long red gutter mark, and, after ⌘D, removed bands on the `HEAD` side and none on the other. A letters test opens a repository with a modified and an untracked file and checks that the All list shows a letter level with each, without anything else happening first. The hidden window is never active, and GPUI sends no focus or blur events to an inactive window, so drawing that follows them (the block cursor, closing quick open when focus leaves it) isn't covered: a click outside quick open closes it through the click itself. A scripted run turns on reduced motion so that fades snap; without it a screenshot taken mid-fade differs from run to run. Repeat runs on one machine give identical screenshots. They are not compared to stored images, because that is untested across machines.
+The window stays hidden unless `CODEY_WALKTHROUGH_SHOW` is set. `tests/walkthrough.rs` runs `tests/walkthrough/smoke.txt` against a fixture and checks that every command succeeds, that each screenshot is highlighted (many distinct colours), and that page down and find each change the picture. It also runs `tests/walkthrough/vi.txt` and finds the current-line highlight (a full-width band in a column right of the text) in each screenshot, to check where the cursor lands: j/l/w on line 5, ⌃E pinning it to the top row, ⌃Y to the bottom row above the status bar, and / moving focus to the find bar (the band disappears). A diff test commits the fixture to a temporary repository, changes a line, runs `--diff` there (the tree, then the two sides) and checks that the removed-line band on the left and the added-line band on the right sit at the same height at launch, after ↓ then w, which once threw the sides out of step, and after ⌘D to the editor (no removed-line band left) and ⌘D back (the change at the same height as before), and that the changed word on that line has a darker band than the line on both sides. It also runs `tests/walkthrough/tree.txt` against a fixture directory and checks that moving the selection opens nothing while g o, o and a click open files, highlighted, that clicking a directory changes the tree, that ⌘0 and the All tab swap the list, that Esc and ⌘1 move the keys between the file and the tree, and that the tree keys (j, k, h, l, o, g o, p, x, g g, G, R) do what they say. No key in the script may go unhandled. A state test seeds a state file through `CODEY_STATE_DIR` (a directory window at 900×600 and a 400-point tree), opens a directory, and checks that the screenshot has the 900×600 proportions, that the tree ends 400 points in, and that the same values are saved back. A line test opens `sample.rs:60` and checks that the tree is shown and the current-line band is on the fourth row (three lines of context above line 60). A quick open test runs `tests/walkthrough/quick_open.txt` against the fixture directory and checks that ⌘O draws the panel, typing lists matches, Enter opens the selected one, the empty field lists the file opened before, Escape closes the panel and gives the file back the keys, ↓ moves the selection and stops at the last row, and a click outside closes it. A symbols test runs `tests/walkthrough/symbols.txt` on `sample.rs` and checks that ⌘R draws the outline, typing narrows it, Enter puts `struct Shape10` on the fourth row, ⌘R again selects the symbol at the cursor (the list scrolls), Escape closes the panel and gives the file back the keys, and ⌘R over quick open replaces it with the symbols. A gutter test opens a fixture changed against its commit (two lines added, one modified, one removed) and checks for one green, one blue and one red mark in the gutter, in that order, the green twice the height of the blue and the red shorter than a line. A watch test commits a 120-line file to a temporary repository, opens it at line 60, and changes the disk from the script: rewriting line 60 keeps the current-line band where it was and adds one blue mark and a change letter in the All list; a new file adds a row and a letter to the All list, and a row to the Changed list while it is shown; deleting the open file keeps the band and lengthens the status bar text (the note). A deleted-file test deletes the committed fixture, opens it from the Changed list and checks for its letter, highlighted text with one long red gutter mark, and, after ⌘D, removed bands on the `HEAD` side and none on the other. A letters test opens a repository with a modified and an untracked file and checks that the All list shows a letter level with each, without anything else happening first. The hidden window is never active, and GPUI sends no focus or blur events to an inactive window, so drawing that follows them (the block cursor, closing quick open when focus leaves it) isn't covered: a click outside quick open closes it through the click itself. A scripted run turns on reduced motion so that fades snap; without it a screenshot taken mid-fade differs from run to run. Repeat runs on one machine give identical screenshots. They are not compared to stored images, because that is untested across machines.
 
 **Manual acceptance:**
 1. `codey src/main.rs` opens the repository's tree with `src/main.rs` selected and shown, highlighted, with line numbers, and comes to the front.
@@ -363,9 +374,10 @@ The window stays hidden unless `CODEY_WALKTHROUGH_SHOW` is set. `tests/walkthrou
 23. In `codey src/main.rs` (edited), ⌘D swaps the editor for the diff pane with the cursor's line at the same height, and ⌘D again swaps back the same way; the title gains and loses `— diff`; the tree doesn't change. With the tree focused, ⌘D swaps the right side and the tree keeps the keys. With the pane on, opening another file in the tree shows it as a diff. ⌘D on a file outside git does nothing.
 24. Resize and move `codey .`, drag the tree's divider, quit with ⌘Q, and run it again: it opens where it was, at that size, with the tree at that width; `codey src/main.rs` opens at the same size; `codey --diff` keeps its own size. The same after closing with the red button and with ⌘W. With the window on a second display, unplug it and relaunch: the window opens centred on the main display.
 25. In `codey .`, ⌘O and part of a file name list it with the typed letters in bold; ↓ / ↑ and Enter open another match; ⌘O again with an empty field lists the file before, and Enter returns to it; Escape returns the keys to the tree or the file; clicking the editor closes the panel. The editor's block cursor disappears while the panel has the keyboard.
-26. With `codey src/main.rs` open and scrolled, save the file from another editor (one that saves by writing a new file and renaming it, such as Vim, and one that writes in place): the text updates within a moment, the cursor and view stay on the same line, and the change marks follow; the same with the diff pane shown. `git commit` the file: its marks disappear. Delete it: the text stays and the status bar says `deleted on disk`; restore it with `git checkout`: it is shown again. Create a file: it appears in the All list without R; with the Changed list shown, it appears there too. Run `cargo build` with the window open: the tree doesn't flicker and the app stays idle afterwards.
-27. After `scripts/bundle.sh --install`: `codey .` returns to the shell at once and a window opens; Codey has one Dock icon. `codey .` again brings that window forward instead of opening a second; `codey src/main.rs:40` there shows the file at line 40; `codey ~/other` opens a second window, offset from the first, still one Dock icon. The Window menu lists both. ⌘W one: the app keeps running; ⌘W the other: the app quits and leaves the Dock. `codey nope.rs` still prints its error and exits 1 without starting the app.
-28. With Codey not running, double-clicking it in Finder shows the Open panel, and cancelling it quits the app. With a window open, dropping a folder on the Dock icon opens it.
+26. In `codey src/viewer.rs`, ⌘R lists its symbols with the one at the cursor selected; typing `gtsym` finds `go_to_symbol`, and Enter jumps there with the editor focused; ⌘R on `SPEC.md` lists its headings, on `Cargo.toml` says there are none. With the diff pane on, ⌘R and Enter swap back to the editor at the symbol. Opening the panel on a 200K-line file shows `Reading symbols…` only briefly and doesn't stall typing in the field.
+27. With `codey src/main.rs` open and scrolled, save the file from another editor (one that saves by writing a new file and renaming it, such as Vim, and one that writes in place): the text updates within a moment, the cursor and view stay on the same line, and the change marks follow; the same with the diff pane shown. `git commit` the file: its marks disappear. Delete it: the text stays and the status bar says `deleted on disk`; restore it with `git checkout`: it is shown again. Create a file: it appears in the All list without R; with the Changed list shown, it appears there too. Run `cargo build` with the window open: the tree doesn't flicker and the app stays idle afterwards.
+28. After `scripts/bundle.sh --install`: `codey .` returns to the shell at once and a window opens; Codey has one Dock icon. `codey .` again brings that window forward instead of opening a second; `codey src/main.rs:40` there shows the file at line 40; `codey ~/other` opens a second window, offset from the first, still one Dock icon. The Window menu lists both. ⌘W one: the app keeps running; ⌘W the other: the app quits and leaves the Dock. `codey nope.rs` still prints its error and exits 1 without starting the app.
+29. With Codey not running, double-clicking it in Finder shows the Open panel, and cancelling it quits the app. With a window open, dropping a folder on the Dock icon opens it.
 
 ## Platforms
 

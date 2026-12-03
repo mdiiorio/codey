@@ -262,6 +262,47 @@ fn quick_open_finds_and_opens_files() {
 }
 
 #[test]
+fn go_to_symbol_lists_and_jumps_to_symbols() {
+    let out = out_dir("walkthrough-symbols");
+    let run = codey(&[
+        "tests/walkthrough/sample.rs",
+        "--script",
+        "tests/walkthrough/symbols.txt",
+        "--script-out",
+        out.to_str().unwrap(),
+    ]);
+    let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
+    assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+    for line in results.lines() {
+        assert!(line.contains("-> ok"), "{results}");
+    }
+    assert!(!results.contains("not handled"), "{results}");
+
+    let shot = |name: &str| image::open(out.join(format!("{name}.png"))).unwrap().to_rgba8();
+    assert!(shot("outline") != shot("start"), "cmd-r drew nothing");
+    assert!(shot("typed") != shot("outline"), "typing changed nothing");
+    // Enter put `pub struct Shape10` (line 137) on the fourth row, as a --line target.
+    let jumped = shot("jumped");
+    let (top, line_height) = current_line(&jumped, "jumped");
+    assert_eq!(top / line_height, 3, "jumped: band at y={top}, line height {line_height}");
+    assert!(pane(&jumped) != pane(&shot("start")), "Enter didn't move the view");
+    // The second cmd-r selects the symbol at the cursor, so the list scrolls.
+    assert!(shot("again") != shot("outline"), "the outline didn't follow the cursor");
+    // Where the panel floats. The caret blinks, so whole frames can differ;
+    // it sits left of this area.
+    let panel = |image: &RgbaImage| image::imageops::crop_imm(image, 330, 60, 620, 400).to_image();
+    let closed = shot("closed");
+    assert!(panel(&closed) == panel(&jumped), "Escape left the panel drawn");
+    assert_eq!(current_line(&closed, "closed"), (top, line_height), "Escape moved the cursor");
+    // cmd-r over quick open swaps the panel, and Escape gives the file the keys back.
+    assert!(panel(&shot("switched")) != panel(&shot("files")), "cmd-r didn't replace quick open");
+    assert!(panel(&shot("switched")) == panel(&shot("again")), "cmd-r over quick open drew another list");
+    let closed_again = shot("closed_again");
+    assert!(panel(&closed_again) == panel(&jumped), "Escape after the swap left the panel drawn");
+    assert_eq!(current_line(&closed_again, "closed_again"), (top, line_height), "the file lost the keys");
+}
+
+#[test]
 fn file_opens_in_its_repository_at_the_line() {
     let out = out_dir("walkthrough-line");
     let script = out_dir("walkthrough-line-script").with_extension("txt");

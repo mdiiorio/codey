@@ -13,7 +13,7 @@ codey is a read-only native source viewer built on GPUI. `SPEC.md` is the source
 ## Rules
 
 - Keep codey **fast**. Performance is a feature, not a later cleanup: launch time, scrolling and opening a file should feel instant. Before adding work to launch, file loading or per-frame paths (a git call, a diff, a scan of the text), consider its cost on a large file and in a large repository, bound it (size cutoffs, timeouts, only the visible rows), and measure it with a release build when in doubt. SPEC.md's performance targets are the floor.
-- `file.rs`, `language.rs`, `git.rs`, `diff.rs`, `dir.rs`, `vi.rs`, `fuzzy.rs`, `state.rs`, `watch.rs` and `handoff.rs` must not depend on GPUI.
+- `file.rs`, `language.rs`, `git.rs`, `diff.rs`, `dir.rs`, `vi.rs`, `fuzzy.rs`, `symbols.rs`, `state.rs`, `watch.rs` and `handoff.rs` must not depend on GPUI.
 - Anything that can fail (arguments, file loading, validation) happens in `main.rs` (through `open.rs`) before GPUI starts or the request is handed to the app, so errors reach the terminal with the right exit code (see SPEC.md).
 - `gpui-kit` is pinned to `=0.12.0`. Don't bump it casually: GPUI's API changes between releases.
 
@@ -32,6 +32,7 @@ codey is a read-only native source viewer built on GPUI. `SPEC.md` is the source
 2. Add the feature to `Cargo.toml`.
 3. Add one row to `LANGUAGES` in `language.rs`. The `id` must match the highlighter id exactly; it is also the `--lang` value.
 4. Update the language table in SPEC.md. The `every_extension_maps_to_its_language` test covers the new extensions automatically.
+5. Optional, for Go to Symbol (⌘R): add the grammar crate to Cargo.toml at the version already in `Cargo.lock`, a row to `grammar()` in `symbols.rs` (its `TAGS_QUERY` if it ships one, else a few `@definition.*` patterns), and a test there. The `every_query_compiles` test checks the query.
 
 ## Verifying the UI
 

@@ -1,0 +1,24 @@
+# Go to Symbol (cmd-r) on sample.rs. Run by tests/walkthrough.rs, which
+# checks each shot.
+wait 1
+shot start
+key cmd-r
+wait 0.5
+shot outline    # every symbol in file order, the trait (where the cursor is) selected
+type Shape10
+shot typed      # struct Shape10 first
+key enter
+wait 0.5
+shot jumped     # the cursor on `pub struct Shape10`, the fourth row of the view
+key cmd-r
+wait 0.3
+shot again      # the outline again, with struct Shape10 selected
+key escape
+shot closed     # the panel gone, the view as it was
+key cmd-o
+shot files      # quick open
+key cmd-r
+shot switched   # cmd-r swapped it for the symbols
+key escape
+shot closed_again
+quit

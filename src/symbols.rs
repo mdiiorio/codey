@@ -1,0 +1,597 @@
+//! The symbols of a file (functions, types, headings) for the symbol picker
+//! (⌘R). No GPUI dependency.
+//!
+//! The text is parsed with the language's tree-sitter grammar and searched
+//! with the `tags.scm` query that ships with the grammar (the one GitHub's code
+//! navigation uses), plus a few patterns of our own where it misses things
+//! (Rust `impl` blocks, TypeScript enums, Bash functions, Markdown headings).
+//! Only the `@definition.*` captures are used; the `@reference.*` patterns are
+//! turned off.
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use tree_sitter::{Language, Node, Parser, Query, QueryCursor, StreamingIterator};
+
+/// What a symbol is, as shown in the picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Function,
+    Method,
+    Class,
+    Struct,
+    Enum,
+    Union,
+    Interface,
+    Trait,
+    /// A Rust `impl` block.
+    Impl,
+    /// A Swift `extension`.
+    Extension,
+    Module,
+    Macro,
+    Type,
+    Constant,
+    Property,
+    /// A Markdown heading of this level (1 to 6).
+    Heading(u8),
+}
+
+impl Kind {
+    /// The short label shown before the name.
+    pub fn tag(self) -> &'static str {
+        match self {
+            Kind::Function => "fn",
+            Kind::Method => "method",
+            Kind::Class => "class",
+            Kind::Struct => "struct",
+            Kind::Enum => "enum",
+            Kind::Union => "union",
+            Kind::Interface => "interface",
+            Kind::Trait => "trait",
+            Kind::Impl => "impl",
+            Kind::Extension => "extension",
+            Kind::Module => "module",
+            Kind::Macro => "macro",
+            Kind::Type => "type",
+            Kind::Constant => "const",
+            Kind::Property => "property",
+            Kind::Heading(level) => ["h1", "h2", "h3", "h4", "h5", "h6"][usize::from(level.clamp(1, 6)) - 1],
+        }
+    }
+
+    fn is_function(self) -> bool {
+        matches!(self, Kind::Function | Kind::Method)
+    }
+
+    /// A function directly inside one of these is a method.
+    fn holds_methods(self) -> bool {
+        matches!(
+            self,
+            Kind::Class | Kind::Struct | Kind::Enum | Kind::Union | Kind::Interface | Kind::Trait | Kind::Impl | Kind::Extension
+        )
+    }
+}
+
+/// One symbol.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Symbol {
+    pub name: String,
+    pub kind: Kind,
+    /// 0-based line of the name.
+    pub line: u32,
+    /// The symbols it is inside, outermost first, joined with ` › `
+    /// (`impl Viewer`, `Outer › Inner`); empty at the top level.
+    pub scope: String,
+}
+
+/// Separates the levels of a symbol's scope.
+pub const SCOPE_SEPARATOR: &str = " › ";
+
+/// Rust: `impl` blocks (a reference in the tags query), trait methods without
+/// a body, constants and statics.
+const RUST_EXTRA: &str = r#"
+(impl_item type: (_) @name) @definition.impl
+(function_signature_item name: (identifier) @name) @definition.method
+(const_item name: (identifier) @name) @definition.constant
+(static_item name: (identifier) @name) @definition.constant
+"#;
+
+/// Swift: an extension's name is a type, not the identifier the tags query
+/// looks for.
+const SWIFT_EXTRA: &str = r#"
+(class_declaration name: (user_type) @name) @definition.class
+"#;
+
+/// TypeScript adds to JavaScript's query (upstream uses the two together);
+/// neither has enums or type aliases.
+const TYPESCRIPT_EXTRA: &str = r#"
+(enum_declaration name: (identifier) @name) @definition.enum
+(type_alias_declaration name: (type_identifier) @name) @definition.type
+"#;
+
+/// tree-sitter-bash ships no tags query.
+const BASH: &str = r#"
+(function_definition name: (word) @name) @definition.function
+"#;
+
+/// Markdown headings. Their scope comes from the levels of the headings
+/// above them (see `extract`), not from tree-sitter-md's sections, which nest
+/// a setext heading under the heading before it whatever its level.
+const MARKDOWN: &str = r#"
+(atx_heading heading_content: (_) @name) @definition.heading
+(setext_heading heading_content: (_) @name) @definition.heading
+"#;
+
+/// The grammar and query sources for a highlighter language id (see
+/// `language::LANGUAGES`), keyed by a `'static` copy of the id.
+fn grammar(id: &str) -> Option<(&'static str, Language, Vec<&'static str>)> {
+    let (key, language, sources): (&'static str, Language, Vec<&'static str>) = match id {
+        "rust" => ("rust", tree_sitter_rust::LANGUAGE.into(), vec![tree_sitter_rust::TAGS_QUERY, RUST_EXTRA]),
+        "swift" => ("swift", tree_sitter_swift::LANGUAGE.into(), vec![tree_sitter_swift::TAGS_QUERY, SWIFT_EXTRA]),
+        "c" => ("c", tree_sitter_c::LANGUAGE.into(), vec![tree_sitter_c::TAGS_QUERY]),
+        "cpp" => ("cpp", tree_sitter_cpp::LANGUAGE.into(), vec![tree_sitter_cpp::TAGS_QUERY]),
+        "python" => ("python", tree_sitter_python::LANGUAGE.into(), vec![tree_sitter_python::TAGS_QUERY]),
+        "javascript" => ("javascript", tree_sitter_javascript::LANGUAGE.into(), vec![tree_sitter_javascript::TAGS_QUERY]),
+        "typescript" => (
+            "typescript",
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            vec![tree_sitter_javascript::TAGS_QUERY, tree_sitter_typescript::TAGS_QUERY, TYPESCRIPT_EXTRA],
+        ),
+        "tsx" => (
+            "tsx",
+            tree_sitter_typescript::LANGUAGE_TSX.into(),
+            vec![tree_sitter_javascript::TAGS_QUERY, tree_sitter_typescript::TAGS_QUERY, TYPESCRIPT_EXTRA],
+        ),
+        "go" => ("go", tree_sitter_go::LANGUAGE.into(), vec![tree_sitter_go::TAGS_QUERY]),
+        "bash" => ("bash", tree_sitter_bash::LANGUAGE.into(), vec![BASH]),
+        "markdown" => ("markdown", tree_sitter_md::LANGUAGE.into(), vec![MARKDOWN]),
+        _ => return None,
+    };
+    Some((key, language, sources))
+}
+
+/// Whether `id` has symbols.
+pub fn supported(id: &str) -> bool {
+    grammar(id).is_some()
+}
+
+struct Compiled {
+    language: Language,
+    query: Query,
+}
+
+/// The compiled query for `id`, made on first use. `None` if the language has
+/// no symbols, or (a bug, caught by the tests) its query doesn't compile.
+fn compiled(id: &str) -> Option<Arc<Compiled>> {
+    static CACHE: OnceLock<Mutex<HashMap<&'static str, Option<Arc<Compiled>>>>> = OnceLock::new();
+    let (key, language, sources) = grammar(id)?;
+    let mut cache = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .entry(key)
+        .or_insert_with(|| {
+            let source = sources.join("\n");
+            let mut query = match Query::new(&language, &source) {
+                Ok(query) => query,
+                Err(err) => {
+                    eprintln!("codey: the {key} symbols query doesn't compile: {err}");
+                    return None;
+                }
+            };
+            // Only definitions are listed: skip matching the references.
+            for i in 0..query.pattern_count() {
+                let text = &source[query.start_byte_for_pattern(i)..query.end_byte_for_pattern(i)];
+                if !text.contains("@definition.") {
+                    query.disable_pattern(i);
+                }
+            }
+            Some(Arc::new(Compiled { language, query }))
+        })
+        .clone()
+}
+
+/// A definition as matched, before nesting is worked out.
+struct Found {
+    name: String,
+    kind: Kind,
+    line: u32,
+    /// Where the name starts: two patterns matching one name are one symbol.
+    name_start: usize,
+    /// The definition's bytes, for nesting.
+    range: Range<usize>,
+    pattern: usize,
+    /// A qualifier written in the code (`Foo::bar` in C++).
+    qualifier: Option<String>,
+}
+
+/// The symbols of `text` in language `id`, in the order they appear. `None`
+/// if the language has no symbols.
+pub fn extract(id: &str, text: &str) -> Option<Vec<Symbol>> {
+    let compiled = compiled(id)?;
+    let mut parser = Parser::new();
+    parser.set_language(&compiled.language).ok()?;
+    let tree = parser.parse(text, None)?;
+    let query = &compiled.query;
+    let names = query.capture_names();
+    let name_ix = query.capture_index_for_name("name");
+    let qualifier_ix = query.capture_index_for_name("local.scope");
+    let bytes = text.as_bytes();
+
+    let mut found: Vec<Found> = Vec::new();
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches(query, tree.root_node(), bytes);
+    while let Some(m) = matches.next() {
+        let mut def = None;
+        let mut name = None;
+        let mut qualifier = None;
+        for capture in m.captures {
+            let ix = Some(capture.index);
+            if ix == name_ix {
+                name = Some(capture.node);
+            } else if ix == qualifier_ix {
+                qualifier = Some(node_text(capture.node, text).to_string());
+            } else if let Some(what) = names[capture.index as usize].strip_prefix("definition.") {
+                def = Some((capture.node, what));
+            }
+        }
+        let (Some((node, what)), Some(name_node)) = (def, name) else { continue };
+        let kind = kind(what, node, name_node, text);
+        let name = match kind {
+            Kind::Impl => impl_name(node, text),
+            _ => first_line(node_text(name_node, text)),
+        };
+        if name.is_empty() {
+            continue;
+        }
+        found.push(Found {
+            name,
+            kind,
+            line: name_node.start_position().row as u32,
+            name_start: name_node.start_byte(),
+            range: node.byte_range(),
+            pattern: m.pattern_index,
+            qualifier,
+        });
+    }
+
+    // One name matched by several patterns is one symbol: keep the tightest
+    // definition (Swift's method pattern captures the whole class), then the
+    // first pattern (Rust's method pattern comes before its function one).
+    found.sort_by_key(|f| (f.name_start, f.range.len(), f.pattern));
+    found.dedup_by_key(|f| f.name_start);
+    // Outer definitions before the ones inside them.
+    found.sort_by_key(|f| (f.range.start, std::cmp::Reverse(f.range.end), f.name_start));
+
+    let mut symbols = Vec::with_capacity(found.len());
+    // The definitions enclosing the current one: (end, index into `found`).
+    let mut open: Vec<(usize, usize)> = Vec::new();
+    let mut keep = vec![true; found.len()];
+    // Markdown: the headings above the current one with a lower level.
+    let mut headings: Vec<(u8, String)> = Vec::new();
+    for i in 0..found.len() {
+        let range = found[i].range.clone();
+        while open.last().is_some_and(|&(end, _)| end <= range.start) {
+            open.pop();
+        }
+        let ancestors: Vec<usize> = open.iter().map(|&(_, j)| j).filter(|&j| keep[j]).collect();
+        let mut kind = found[i].kind;
+        if kind == Kind::Function && ancestors.last().is_some_and(|&j| found[j].kind.holds_methods()) {
+            kind = Kind::Method;
+        }
+        // Locals: a variable inside a function isn't worth listing.
+        if matches!(kind, Kind::Constant | Kind::Property) && ancestors.iter().any(|&j| found[j].kind.is_function()) {
+            keep[i] = false;
+            continue;
+        }
+        let mut scope: Vec<String> = ancestors.iter().map(|&j| scope_label(&found[j])).collect();
+        if let Kind::Heading(level) = kind {
+            while headings.last().is_some_and(|&(l, _)| l >= level) {
+                headings.pop();
+            }
+            scope = headings.iter().map(|(_, name)| name.clone()).collect();
+            headings.push((level, found[i].name.clone()));
+        }
+        if scope.is_empty() {
+            scope.extend(found[i].qualifier.clone());
+        }
+        found[i].kind = kind;
+        symbols.push((found[i].name_start, Symbol { name: found[i].name.clone(), kind, line: found[i].line, scope: scope.join(SCOPE_SEPARATOR) }));
+        open.push((range.end, i));
+    }
+    symbols.sort_by_key(|(start, _)| *start);
+    Some(symbols.into_iter().map(|(_, s)| s).collect())
+}
+
+/// How a symbol appears in the scope of the ones inside it.
+fn scope_label(found: &Found) -> String {
+    match found.kind {
+        Kind::Impl => format!("impl {}", found.name),
+        Kind::Extension => format!("extension {}", found.name),
+        _ => found.name.clone(),
+    }
+}
+
+/// The kind for a `@definition.<what>` capture on `node`, made more precise
+/// where the query lumps things together (Rust's structs and enums are all
+/// "class").
+fn kind(what: &str, node: Node, name: Node, text: &str) -> Kind {
+    match what {
+        "function" => Kind::Function,
+        "method" => Kind::Method,
+        "class" => match node.kind() {
+            "struct_item" | "struct_specifier" => Kind::Struct,
+            "enum_item" | "enum_specifier" => Kind::Enum,
+            "union_item" | "declaration" | "union_specifier" => Kind::Union,
+            "type_item" => Kind::Type,
+            // Swift: `class`, `struct`, `enum`, `actor` and `extension` are
+            // all class declarations.
+            "class_declaration" => match node.child_by_field_name("declaration_kind").map(|k| node_text(k, text)) {
+                Some("struct") => Kind::Struct,
+                Some("enum") => Kind::Enum,
+                Some("extension") => Kind::Extension,
+                _ => Kind::Class,
+            },
+            _ => Kind::Class,
+        },
+        "interface" => if node.kind() == "trait_item" { Kind::Trait } else { Kind::Interface },
+        "module" => Kind::Module,
+        "macro" => Kind::Macro,
+        "type" => match node.kind() {
+            "enum_specifier" => Kind::Enum,
+            // Go
+            "type_spec" => match node.child_by_field_name("type").map(|t| t.kind()) {
+                Some("struct_type") => Kind::Struct,
+                Some("interface_type") => Kind::Interface,
+                _ => Kind::Type,
+            },
+            _ => Kind::Type,
+        },
+        "enum" => Kind::Enum,
+        "constant" => Kind::Constant,
+        "property" => Kind::Property,
+        "impl" => Kind::Impl,
+        "heading" => Kind::Heading(heading_level(name)),
+        _ => Kind::Type,
+    }
+}
+
+/// A Markdown heading's level, from the heading node holding its text.
+fn heading_level(content: Node) -> u8 {
+    let Some(heading) = content.parent() else { return 1 };
+    let mut cursor = heading.walk();
+    for child in heading.children(&mut cursor) {
+        let kind = child.kind();
+        if let Some(level) = kind.strip_prefix("atx_h").and_then(|rest| rest.strip_suffix("_marker")) {
+            return level.parse().unwrap_or(1);
+        }
+        match kind {
+            "setext_h1_underline" => return 1,
+            "setext_h2_underline" => return 2,
+            _ => {}
+        }
+    }
+    1
+}
+
+/// `Viewer`, or `Display for Viewer`.
+fn impl_name(node: Node, text: &str) -> String {
+    let ty = node.child_by_field_name("type").map_or("", |n| node_text(n, text));
+    match node.child_by_field_name("trait") {
+        Some(t) => format!("{} for {}", node_text(t, text), ty),
+        None => ty.to_string(),
+    }
+}
+
+fn node_text<'a>(node: Node, text: &'a str) -> &'a str {
+    text.get(node.byte_range()).unwrap_or("")
+}
+
+/// The first line, trimmed: a name can span lines (a Markdown heading).
+fn first_line(s: &str) -> String {
+    s.trim().lines().next().unwrap_or("").trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::language::LANGUAGES;
+
+    /// `kind name @line [scope]` for each symbol.
+    fn outline(id: &str, text: &str) -> Vec<String> {
+        extract(id, text)
+            .expect("supported")
+            .into_iter()
+            .map(|s| {
+                let scope = if s.scope.is_empty() { String::new() } else { format!(" [{}]", s.scope) };
+                format!("{} {} @{}{}", s.kind.tag(), s.name, s.line, scope)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_query_compiles() {
+        for lang in LANGUAGES {
+            if supported(lang.id) {
+                assert!(compiled(lang.id).is_some(), "{}", lang.id);
+            }
+        }
+        assert!(extract("toml", "a = 1").is_none());
+        assert!(extract("nope", "").is_none());
+    }
+
+    #[test]
+    fn rust() {
+        let src = "\
+mod util {}
+pub struct Viewer { a: u32 }
+enum Mode { A }
+trait Show { fn show(&self); }
+const MAX: usize = 3;
+impl Viewer {
+    fn new() -> Self { const LOCAL: u8 = 1; todo!() }
+}
+impl Show for Viewer {
+    fn show(&self) {}
+}
+fn main() {}
+macro_rules! m { () => {} }
+";
+        assert_eq!(
+            outline("rust", src),
+            [
+                "module util @0",
+                "struct Viewer @1",
+                "enum Mode @2",
+                "trait Show @3",
+                "method show @3 [Show]",
+                "const MAX @4",
+                "impl Viewer @5",
+                "method new @6 [impl Viewer]",
+                "impl Show for Viewer @8",
+                "method show @9 [impl Show for Viewer]",
+                "fn main @11",
+                "macro m @12",
+            ]
+        );
+    }
+
+    #[test]
+    fn python() {
+        let src = "\
+LIMIT = 3
+class Shape:
+    def area(self):
+        x = 1
+        def inner(): pass
+def main(): pass
+";
+        assert_eq!(
+            outline("python", src),
+            ["const LIMIT @0", "class Shape @1", "method area @2 [Shape]", "fn inner @4 [Shape › area]", "fn main @5"]
+        );
+    }
+
+    #[test]
+    fn typescript() {
+        let src = "\
+interface Shape { area(): number }
+enum Color { Red }
+type Id = string;
+class Square implements Shape {
+  area() { return 1 }
+}
+function main() {}
+const go = () => {};
+";
+        let found = outline("typescript", src);
+        for want in [
+            "interface Shape @0",
+            "enum Color @1",
+            "type Id @2",
+            "class Square @3",
+            "method area @4 [Square]",
+            "fn main @6",
+            "fn go @7",
+        ] {
+            assert!(found.iter().any(|f| f == want), "{want} not in {found:#?}");
+        }
+        assert_eq!(outline("tsx", "function App() { return <div/> }"), ["fn App @0"]);
+    }
+
+    #[test]
+    fn javascript() {
+        let src = "class A {\n  constructor() {}\n  run() {}\n}\nfunction f() {}\n";
+        assert_eq!(outline("javascript", src), ["class A @0", "method run @2 [A]", "fn f @4"]);
+    }
+
+    #[test]
+    fn go() {
+        let src = "\
+package main
+type Point struct { X int }
+type Shape interface { Area() int }
+func (p Point) Area() int { return 0 }
+func main() {}
+";
+        assert_eq!(
+            outline("go", src),
+            ["struct Point @1", "interface Shape @2", "method Area @3", "fn main @4"]
+        );
+    }
+
+    #[test]
+    fn c_and_cpp() {
+        let c = "struct point { int x; };\ntypedef int id;\nint main(void) { return 0; }\n";
+        assert_eq!(outline("c", c), ["struct point @0", "type id @1", "fn main @2"]);
+        let cpp = "class Shape {\n  int area();\n};\nint Shape::area() { return 0; }\n";
+        assert_eq!(outline("cpp", cpp), ["class Shape @0", "method area @1 [Shape]", "method area @3 [Shape]"]);
+    }
+
+    #[test]
+    fn swift() {
+        let src = "\
+struct Point {
+    var x: Int
+    func length() -> Int { let tmp = 1; return tmp }
+}
+extension Point {
+    func twice() {}
+}
+protocol Drawable { func draw() }
+func main() {}
+";
+        assert_eq!(
+            outline("swift", src),
+            [
+                "struct Point @0",
+                "property x @1 [Point]",
+                "method length @2 [Point]",
+                "extension Point @4",
+                "method twice @5 [extension Point]",
+                "interface Drawable @7",
+                "method draw @7 [Drawable]",
+                "fn main @8",
+            ]
+        );
+    }
+
+    #[test]
+    fn bash() {
+        assert_eq!(outline("bash", "greet() { echo hi; }\nfunction bye { :; }\n"), ["fn greet @0", "fn bye @1"]);
+    }
+
+    #[test]
+    fn markdown() {
+        let src = "# Title\n\nText.\n\n## Part one\n\n### Detail\n\n## Part two\n\nSetext\n------\n";
+        assert_eq!(
+            outline("markdown", src),
+            [
+                "h1 Title @0",
+                "h2 Part one @4 [Title]",
+                "h3 Detail @6 [Title › Part one]",
+                "h2 Part two @8 [Title]",
+                "h2 Setext @10 [Title]",
+            ]
+        );
+    }
+
+    #[test]
+    fn broken_code_still_lists_what_parses() {
+        let found = outline("rust", "fn ok() {}\nfn broken( {\n");
+        assert_eq!(found.first().map(String::as_str), Some("fn ok @0"));
+    }
+
+    /// Timing on a 200K-line file. Run with
+    /// `cargo test --release symbols::tests::large_file -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn large_file() {
+        let sample = include_str!("../tests/walkthrough/sample.rs");
+        let copies = 200_000 / sample.lines().count() + 1;
+        let text = sample.repeat(copies);
+        let start = std::time::Instant::now();
+        let found = extract("rust", &text).unwrap();
+        println!("{} lines, {} symbols in {:?}", text.lines().count(), found.len(), start.elapsed());
+    }
+}

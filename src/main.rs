@@ -8,6 +8,7 @@ mod language;
 mod open;
 mod quick_open;
 mod state;
+mod symbols;
 mod vi;
 mod viewer;
 mod watch;

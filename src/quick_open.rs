@@ -1,5 +1,6 @@
 //! Quick open (⌘O): a field over the files of the All list, matched by
-//! name (see `fuzzy`), with the best matches listed below it.
+//! name (see `fuzzy`), with the best matches listed below it. The same panel
+//! lists the shown file's symbols for Go to Symbol (⌘R).
 
 use std::ops::Range;
 use std::rc::Rc;
@@ -13,6 +14,7 @@ use gpui_kit::component::{
 use gpui_kit::*;
 
 use crate::fuzzy;
+use crate::symbols::Symbol;
 
 actions!(quick_open, [SelectNext, SelectPrevious, Open, Dismiss]);
 
@@ -24,6 +26,8 @@ const CONTEXT: &str = "QuickOpen";
 const MAX_ROWS: usize = 500;
 const ROW_HEIGHT: Pixels = px(26.);
 const FONT_SIZE: Pixels = px(13.);
+/// The column of symbol kinds (`fn`, `struct`).
+const TAG_WIDTH: Pixels = px(64.);
 pub const PANEL_WIDTH: Pixels = px(640.);
 const PANEL_HEIGHT: Pixels = px(400.);
 
@@ -40,7 +44,19 @@ pub fn bind_keys(cx: &mut App) {
 pub enum Event {
     /// Open this file (relative to the directory).
     Open(SharedString),
+    /// Go to this line (0-based) of the shown file.
+    GoTo(u32),
     Dismiss,
+}
+
+/// The shown file's symbols, for Go to Symbol.
+#[derive(Clone)]
+pub enum Symbols {
+    /// Still being read in the background.
+    Loading,
+    Ready(Rc<Vec<Symbol>>),
+    /// Why there are none to list (no symbols for the language, too large).
+    Unavailable(SharedString),
 }
 
 pub struct QuickOpen {
@@ -62,8 +78,28 @@ impl QuickOpen {
     /// `files` are matched; `recent` (most recent first) are listed while
     /// the field is empty.
     pub fn new(files: Rc<Vec<String>>, recent: Vec<SharedString>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("File name"));
-        let rows = Rows { files, recent, rows: Vec::new(), selected: None, searching: false };
+        Self::with_source(Source::Files { files, recent }, "File name", window, cx)
+    }
+
+    /// Go to Symbol over `symbols`. The empty field lists them all in file
+    /// order, with the one the cursor (on line `cursor_line`) is in selected.
+    pub fn symbols(symbols: Symbols, cursor_line: u32, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::with_source(Source::Symbols { symbols, cursor_line }, "Symbol name", window, cx)
+    }
+
+    /// The symbols have been read.
+    pub fn set_symbols(&mut self, symbols: Symbols, window: &mut Window, cx: &mut Context<Self>) {
+        self.list.update(cx, |list, _| {
+            if let Source::Symbols { symbols: shown, .. } = &mut list.delegate_mut().source {
+                *shown = symbols;
+            }
+        });
+        self.search(window, cx);
+    }
+
+    fn with_source(source: Source, placeholder: &'static str, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let rows = Rows { source, rows: Vec::new(), selected: None, searching: false, first: 0 };
         let list = cx.new(|cx| ListState::new(rows, window, cx));
         let subscriptions = [
             cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
@@ -88,9 +124,13 @@ impl QuickOpen {
         let query = self.input.read(cx).value().to_string();
         self.list.update(cx, |list, cx| {
             list.delegate_mut().search(&query);
-            let first = (!list.delegate().rows.is_empty()).then(IndexPath::default);
+            let rows = &list.delegate().rows;
+            let first = (!rows.is_empty()).then(|| IndexPath::new(list.delegate().first.min(rows.len() - 1)));
             list.set_selected_index(first, window, cx);
-            list.scroll_to_item(IndexPath::default(), ScrollStrategy::Top, window, cx);
+            match first {
+                Some(ix) if ix.row > 0 => list.scroll_to_item(ix, ScrollStrategy::Center, window, cx),
+                _ => list.scroll_to_item(IndexPath::default(), ScrollStrategy::Top, window, cx),
+            }
             cx.notify();
         });
     }
@@ -111,9 +151,12 @@ impl QuickOpen {
     }
 
     fn open_row(&mut self, row: usize, cx: &mut Context<Self>) {
-        if let Some(path) = self.list.read(cx).delegate().rows.get(row).map(|r| r.path.clone()) {
-            cx.emit(Event::Open(path));
-        }
+        let event = match self.list.read(cx).delegate().rows.get(row) {
+            Some(Row::File { path, .. }) => Event::Open(path.clone()),
+            Some(Row::Symbol { line, .. }) => Event::GoTo(*line),
+            None => return,
+        };
+        cx.emit(event);
     }
 
     fn open(&mut self, _: &Open, _: &mut Window, cx: &mut Context<Self>) {
@@ -146,33 +189,78 @@ impl Render for QuickOpen {
     }
 }
 
-/// The list's rows: the matches, or the recent files.
+/// What the panel lists.
+enum Source {
+    Files { files: Rc<Vec<String>>, recent: Vec<SharedString> },
+    Symbols { symbols: Symbols, cursor_line: u32 },
+}
+
+/// The list's rows: the matches, or (with an empty field) the recent files
+/// or all the symbols.
 struct Rows {
-    files: Rc<Vec<String>>,
-    recent: Vec<SharedString>,
+    source: Source,
     rows: Vec<Row>,
     selected: Option<usize>,
     /// The field has text in it.
     searching: bool,
+    /// The row selected after a search.
+    first: usize,
 }
 
-struct Row {
-    path: SharedString,
-    /// Byte ranges of the matched characters in the file name.
-    name_ranges: Vec<Range<usize>>,
+enum Row {
+    File {
+        path: SharedString,
+        /// Byte ranges of the matched characters in the file name.
+        name_ranges: Vec<Range<usize>>,
+    },
+    Symbol {
+        tag: &'static str,
+        name: SharedString,
+        scope: SharedString,
+        /// 0-based.
+        line: u32,
+        /// Byte ranges of the matched characters in the name.
+        name_ranges: Vec<Range<usize>>,
+    },
+}
+
+fn symbol_row(symbol: &Symbol, name_ranges: Vec<Range<usize>>) -> Row {
+    Row::Symbol {
+        tag: symbol.kind.tag(),
+        name: symbol.name.clone().into(),
+        scope: symbol.scope.clone().into(),
+        line: symbol.line,
+        name_ranges,
+    }
 }
 
 impl Rows {
     fn search(&mut self, query: &str) {
         self.searching = !query.trim().is_empty();
-        self.rows = if self.searching {
-            fuzzy::search(&self.files, query)
+        self.first = 0;
+        self.rows = match &self.source {
+            Source::Files { files, .. } if self.searching => fuzzy::search(files, query)
                 .into_iter()
                 .take(MAX_ROWS)
-                .map(|m| Row { path: self.files[m.index].clone().into(), name_ranges: m.name_ranges })
-                .collect()
-        } else {
-            self.recent.iter().map(|path| Row { path: path.clone(), name_ranges: Vec::new() }).collect()
+                .map(|m| Row::File { path: files[m.index].clone().into(), name_ranges: m.name_ranges })
+                .collect(),
+            Source::Files { recent, .. } => {
+                recent.iter().map(|path| Row::File { path: path.clone(), name_ranges: Vec::new() }).collect()
+            }
+            Source::Symbols { symbols: Symbols::Ready(symbols), .. } if self.searching => {
+                let names: Vec<&str> = symbols.iter().map(|s| s.name.as_str()).collect();
+                fuzzy::search_names(&names, query)
+                    .into_iter()
+                    .take(MAX_ROWS)
+                    .map(|m| symbol_row(&symbols[m.index], m.name_ranges))
+                    .collect()
+            }
+            Source::Symbols { symbols: Symbols::Ready(symbols), cursor_line } => {
+                // The last symbol starting at or above the cursor.
+                self.first = symbols.iter().rposition(|s| s.line <= *cursor_line).unwrap_or(0);
+                symbols.iter().map(|s| symbol_row(s, Vec::new())).collect()
+            }
+            Source::Symbols { .. } => Vec::new(),
         };
     }
 }
@@ -187,18 +275,30 @@ impl ListDelegate for Rows {
     fn render_item(&mut self, ix: IndexPath, _: &mut Window, cx: &mut Context<ListState<Self>>) -> Option<ListItem> {
         let row = self.rows.get(ix.row)?;
         let theme = cx.theme();
-        let (dir, name) = fuzzy::split(&row.path);
         let matched = HighlightStyle { color: Some(theme.list_highlight_foreground), font_weight: Some(FontWeight::BOLD), ..Default::default() };
-        let name = StyledText::new(SharedString::from(name.to_string())).with_highlights(row.name_ranges.iter().map(|r| (r.clone(), matched)));
-        let dir = (!dir.is_empty()).then(|| div().min_w_0().truncate().text_color(theme.muted_foreground).child(dir.to_string()));
-        Some(
-            ListItem::new(ix.row)
-                .h(ROW_HEIGHT)
-                .py_0()
-                .px_3()
-                .selected(self.selected == Some(ix.row))
-                .child(h_flex().gap_2().text_size(FONT_SIZE).child(div().flex_none().child(name)).children(dir)),
-        )
+        let content = match row {
+            Row::File { path, name_ranges } => {
+                let (dir, name) = fuzzy::split(path);
+                let name = StyledText::new(SharedString::from(name.to_string())).with_highlights(name_ranges.iter().map(|r| (r.clone(), matched)));
+                let dir = (!dir.is_empty()).then(|| div().min_w_0().truncate().text_color(theme.muted_foreground).child(dir.to_string()));
+                h_flex().gap_2().text_size(FONT_SIZE).child(div().flex_none().child(name)).children(dir)
+            }
+            Row::Symbol { tag, name, scope, line, name_ranges } => {
+                let name = StyledText::new(name.clone()).with_highlights(name_ranges.iter().map(|r| (r.clone(), matched)));
+                let muted = theme.muted_foreground;
+                let scope = (!scope.is_empty()).then(|| div().min_w_0().truncate().text_color(muted).child(scope.clone()));
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .text_size(FONT_SIZE)
+                    .child(div().flex_none().w(TAG_WIDTH).text_xs().text_color(muted).child(*tag))
+                    .child(div().flex_none().max_w(relative(0.6)).truncate().child(name))
+                    .children(scope)
+                    .child(div().flex_1())
+                    .child(div().flex_none().text_xs().text_color(muted).child((line + 1).to_string()))
+            }
+        };
+        Some(ListItem::new(ix.row).h(ROW_HEIGHT).py_0().px_3().selected(self.selected == Some(ix.row)).child(content))
     }
 
     fn set_selected_index(&mut self, ix: Option<IndexPath>, _: &mut Window, _: &mut Context<ListState<Self>>) {
@@ -206,7 +306,14 @@ impl ListDelegate for Rows {
     }
 
     fn render_empty(&mut self, _: &mut Window, cx: &mut Context<ListState<Self>>) -> impl IntoElement {
-        let note = if self.searching { "No matching files" } else { "Type part of a file name" };
+        let note: SharedString = match (&self.source, self.searching) {
+            (Source::Files { .. }, true) => "No matching files".into(),
+            (Source::Files { .. }, false) => "Type part of a file name".into(),
+            (Source::Symbols { symbols: Symbols::Loading, .. }, _) => "Reading symbols…".into(),
+            (Source::Symbols { symbols: Symbols::Unavailable(why), .. }, _) => why.clone(),
+            (Source::Symbols { .. }, true) => "No matching symbols".into(),
+            (Source::Symbols { .. }, false) => "No symbols in this file".into(),
+        };
         div().p_3().text_size(FONT_SIZE).text_color(cx.theme().muted_foreground).child(note)
     }
 }

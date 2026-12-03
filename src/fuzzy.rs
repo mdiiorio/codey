@@ -69,6 +69,26 @@ pub fn search(paths: &[String], query: &str) -> Vec<Match> {
     matches
 }
 
+/// The names that match `query`, best first, scored as file names are (a
+/// `/` is just a character here). Ties go to the shorter name, then the
+/// earlier one. `name_ranges` are byte ranges in the whole name.
+pub fn search_names<S: AsRef<str>>(names: &[S], query: &str) -> Vec<Match> {
+    let query: Vec<char> = query.chars().filter(|c| !c.is_whitespace()).map(fold).collect();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut matches: Vec<Match> = names
+        .iter()
+        .enumerate()
+        .filter_map(|(index, name)| {
+            let (score, name_ranges) = score(name.as_ref(), &query)?;
+            Some(Match { index, score, name_ranges })
+        })
+        .collect();
+    matches.sort_by_key(|m| (Reverse(m.score), names[m.index].as_ref().len(), m.index));
+    matches
+}
+
 /// A path's directory (empty at the top) and file name.
 pub fn split(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or(("", path))
@@ -276,5 +296,16 @@ mod tests {
         let paths = paths(&[&name]);
         assert_eq!(search(&paths, "end").len(), 1);
         assert!(search(&paths, "dne").is_empty());
+    }
+
+    #[test]
+    fn names_match_whole() {
+        let names = ["open_file", "show_file", "fn", "Part one / two", "OpenFile"];
+        let found: Vec<&str> = search_names(&names, "of").into_iter().map(|m| names[m.index]).collect();
+        assert_eq!(found, ["OpenFile", "open_file", "show_file"]);
+        // A `/` is part of the name, not a directory.
+        assert_eq!(search_names(&names, "one/").len(), 1);
+        assert_eq!(search_names(&names, "sf")[0].name_ranges, vec![0..1, 5..6]);
+        assert!(search_names(&names, " ").is_empty());
     }
 }

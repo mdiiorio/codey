@@ -29,6 +29,7 @@ use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _;
 
 use crate::quick_open::{self, QuickOpen};
+use crate::symbols::{self, Symbol};
 use crate::{diff, dir, git, handoff, open, state, vi, watch};
 
 actions!(
@@ -66,6 +67,7 @@ actions!(
         TreeRefresh,
         ToggleDiff,
         GoToFile,
+        GoToSymbol,
     ]
 );
 
@@ -530,6 +532,7 @@ fn set_menus(cx: &mut App) {
         Menu::new("File").items([
             MenuItem::action("Open…", Open),
             MenuItem::action("Go to File…", GoToFile),
+            MenuItem::action("Go to Symbol…", GoToSymbol),
             MenuItem::separator(),
             MenuItem::action("Close Window", CloseWindow),
         ]),
@@ -596,6 +599,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-0", ShowChangedFiles, None),
         KeyBinding::new("cmd-d", ToggleDiff, None),
         KeyBinding::new("cmd-o", GoToFile, None),
+        KeyBinding::new("cmd-r", GoToSymbol, None),
         KeyBinding::new("cmd-1", ShowAllFiles, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-q", Quit, None),
@@ -609,6 +613,7 @@ fn bind_keys(cx: &mut App) {
         // Ctrl+D is vi's half page down.
         KeyBinding::new("ctrl-shift-d", ToggleDiff, None),
         KeyBinding::new("ctrl-o", GoToFile, None),
+        KeyBinding::new("ctrl-r", GoToSymbol, None),
         KeyBinding::new("ctrl-1", ShowAllFiles, None),
         KeyBinding::new("ctrl-w", CloseWindow, None),
         KeyBinding::new("ctrl-q", Quit, None),
@@ -1172,6 +1177,9 @@ struct FilePane {
     diff_generation: u64,
     /// The shown file is gone from disk; its last text stays.
     deleted: bool,
+    /// The shown file's symbols, read on the first ⌘R, with the `generation`
+    /// they were read for.
+    symbols: Option<(u64, Rc<Vec<Symbol>>)>,
 }
 
 impl FilePane {
@@ -1193,6 +1201,7 @@ impl FilePane {
             generation: 0,
             diff_generation: 0,
             deleted: false,
+            symbols: None,
         };
         (pane, subscriptions)
     }
@@ -2008,9 +2017,11 @@ pub struct DirView {
 /// save that writes in steps, or a checkout, is taken in once.
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(100);
 
-/// Quick open while it is shown.
+/// Quick open (or Go to Symbol) while it is shown.
 struct QuickOpenPanel {
     view: Entity<QuickOpen>,
+    /// It lists symbols (⌘R), not files (⌘O).
+    symbols: bool,
     /// Holds the panel, so focus leaving it can close it.
     focus: FocusHandle,
     /// Where the keyboard was before, to return it on Escape.
@@ -2582,14 +2593,83 @@ impl DirView {
 
     /// ⌘O: show quick open, or give it the keys again if it is shown.
     fn go_to_file(&mut self, _: &GoToFile, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(panel) = &self.quick_open {
-            panel.view.focus_handle(cx).focus(window, cx);
+        if self.refocus_panel(false, window, cx) {
             return;
         }
-        let return_focus = window.focused(cx);
         // The empty field lists the files opened before the shown one.
         let recent = self.recent.iter().filter(|path| Some(*path) != self.open.as_ref()).cloned().collect();
         let view = cx.new(|cx| QuickOpen::new(self.files.clone(), recent, window, cx));
+        self.show_panel(view, false, window, cx);
+    }
+
+    /// ⌘R: list the shown file's symbols, read in the background the first
+    /// time, or give the list the keys again if it is shown.
+    fn go_to_symbol(&mut self, _: &GoToSymbol, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.showing_file() || self.refocus_panel(true, window, cx) {
+            return;
+        }
+        let Some(file) = &self.pane.file else { return };
+        let generation = self.pane.generation;
+        let mut read = None;
+        let list = if file.highlighting_off {
+            quick_open::Symbols::Unavailable("No symbols: the file is too large".into())
+        } else if let Some(lang) = file.language.filter(|lang| symbols::supported(lang)) {
+            match &self.pane.symbols {
+                Some((g, found)) if *g == generation => quick_open::Symbols::Ready(found.clone()),
+                _ => {
+                    read = Some(lang);
+                    quick_open::Symbols::Loading
+                }
+            }
+        } else {
+            quick_open::Symbols::Unavailable(format!("No symbols for {}", file.language_display).into())
+        };
+        let cursor_line = self.pane.editor.read(cx).cursor_position().line;
+        let view = cx.new(|cx| QuickOpen::symbols(list, cursor_line, window, cx));
+        self.show_panel(view, true, window, cx);
+        if let Some(lang) = read {
+            let text = self.pane.editor.read(cx).text().to_string();
+            cx.spawn_in(window, async move |this, cx| {
+                let found = cx.background_spawn(async move { symbols::extract(lang, &text).unwrap_or_default() }).await;
+                let found = Rc::new(found);
+                let _ = this.update_in(cx, |this, window, cx| {
+                    // The file may have changed or been swapped meanwhile.
+                    if this.pane.generation != generation {
+                        return;
+                    }
+                    this.pane.symbols = Some((generation, found.clone()));
+                    if let Some(panel) = this.quick_open.as_ref().filter(|p| p.symbols) {
+                        panel.view.update(cx, |q, cx| q.set_symbols(quick_open::Symbols::Ready(found), window, cx));
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// If the panel is shown listing files (or symbols, with `symbols`),
+    /// give it the keys and return true. The other kind is closed.
+    fn refocus_panel(&mut self, symbols: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match &self.quick_open {
+            Some(panel) if panel.symbols == symbols => {
+                panel.view.focus_handle(cx).focus(window, cx);
+                true
+            }
+            Some(_) => {
+                // Keep where the keys were before the first panel.
+                let return_focus = self.quick_open.as_ref().and_then(|p| p.return_focus.clone());
+                self.close_quick_open(false, window, cx);
+                if let Some(focus) = return_focus {
+                    focus.focus(window, cx);
+                }
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn show_panel(&mut self, view: Entity<QuickOpen>, symbols: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let return_focus = window.focused(cx);
         let events = cx.subscribe_in(&view, window, |this, _, event: &quick_open::Event, window, cx| match event {
             quick_open::Event::Open(path) => {
                 this.close_quick_open(false, window, cx);
@@ -2601,13 +2681,23 @@ impl DirView {
                     this.trees[this.mode].update(cx, |tree, cx| tree.focus(window, cx));
                 }
             }
+            quick_open::Event::GoTo(line) => {
+                this.close_quick_open(false, window, cx);
+                // The symbol is in the editor: swap it back for the diff pane.
+                if this.pane.showing_diff() {
+                    this.pane.toggle(window, cx);
+                    this.show_file_title(window, cx);
+                }
+                place_line(&this.pane.editor, *line, window, cx);
+                this.pane.focus(window, cx);
+            }
             quick_open::Event::Dismiss => this.close_quick_open(true, window, cx),
         });
         // A click elsewhere, or a key that moves the keyboard (⌘1, F7), closes it.
         let focus = cx.focus_handle();
         let focus_out = cx.on_focus_out(&focus, window, |this, _, window, cx| this.close_quick_open(false, window, cx));
         view.focus_handle(cx).focus(window, cx);
-        self.quick_open = Some(QuickOpenPanel { view, focus, return_focus, _subscriptions: [events, focus_out] });
+        self.quick_open = Some(QuickOpenPanel { view, symbols, focus, return_focus, _subscriptions: [events, focus_out] });
         cx.notify();
     }
 
@@ -2745,6 +2835,7 @@ impl Render for DirView {
             .on_action(cx.listener(Self::minimize))
             .on_action(cx.listener(Self::zoom))
             .on_action(cx.listener(Self::go_to_file))
+            .on_action(cx.listener(Self::go_to_symbol))
             .on_action(cx.listener(Self::show_all_files))
             .on_action(cx.listener(Self::show_changed_files))
             .on_action(cx.listener(Self::focus_file))

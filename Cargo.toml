@@ -32,6 +32,19 @@ similar = "2"
 # Both already come with gpui-kit; listed to use them directly.
 notify = "9"
 futures = "0.3"
+# Symbols (src/symbols.rs). The same crates and versions gpui-kit's
+# highlighter compiles; listed to use their grammars and tags queries.
+tree-sitter = "0.26"
+tree-sitter-bash = "0.23"
+tree-sitter-c = "0.24"
+tree-sitter-cpp = "0.23"
+tree-sitter-go = "0.23"
+tree-sitter-javascript = "0.23"
+tree-sitter-md = "0.5"
+tree-sitter-python = "0.23"
+tree-sitter-rust = "0.24"
+tree-sitter-swift = "0.7"
+tree-sitter-typescript = "0.23"
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 
 [features]
