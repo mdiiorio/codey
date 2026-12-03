@@ -268,6 +268,9 @@ fn quick_open_finds_and_opens_files() {
     // Down moves the selection and stops at the last row; Enter opens the selected row.
     assert!(shot("second") != shot("both"), "down didn't move the selection");
     assert!(shot("second_again") == shot("second"), "down on the last row moved the selection");
+    // cmd-k and cmd-j move it like up and down.
+    assert!(shot("up_k") == shot("both"), "cmd-k didn't select the first row again");
+    assert!(shot("down_j") == shot("second"), "cmd-j didn't select the second row again");
     assert!(pane(&shot("guide_again")) == pane(&guide), "Enter on the second row didn't open guide.md");
     assert!(shot("clicked") == shot("guide_again"), "a click outside left the panel open");
 }
@@ -299,6 +302,11 @@ fn go_to_symbol_lists_and_jumps_to_symbols() {
     assert!(pane(&jumped) != pane(&shot("start")), "Enter didn't move the view");
     // The second cmd-r selects the symbol at the cursor, so the list scrolls.
     assert!(shot("again") != shot("outline"), "the outline didn't follow the cursor");
+    // Page down moves a page of rows, further than down; page up comes back.
+    assert!(shot("down1") != shot("again"), "down didn't move the selection");
+    assert!(shot("paged") != shot("again"), "pagedown didn't move the selection");
+    assert!(shot("paged") != shot("down1"), "pagedown moved only one row");
+    assert!(shot("paged_back") != shot("paged"), "pageup didn't move the selection");
     // Where the panel floats. The caret blinks, so whole frames can differ;
     // it sits left of this area.
     let panel = |image: &RgbaImage| image::imageops::crop_imm(image, 330, 60, 620, 400).to_image();

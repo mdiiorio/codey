@@ -29,6 +29,10 @@ key down
 shot second     # guide.md selected
 key down
 shot second_again  # down on the last row stays there
+key cmd-k
+shot up_k       # cmd-k selects alpha.rs again
+key cmd-j
+shot down_j     # cmd-j selects guide.md again
 key enter
 wait 0.5
 shot guide_again   # guide.md shown

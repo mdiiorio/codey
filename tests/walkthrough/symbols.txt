@@ -13,6 +13,13 @@ shot jumped     # the cursor on `pub struct Shape10`, the fourth row of the view
 key cmd-r
 wait 0.3
 shot again      # the outline again, with struct Shape10 selected
+key down
+shot down1      # one row further
+key up
+key pagedown
+shot paged      # a page further
+key pageup
+shot paged_back # back up a page
 key escape
 shot closed     # the panel gone, the view as it was
 key cmd-o

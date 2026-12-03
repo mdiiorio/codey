@@ -20,7 +20,7 @@ use crate::fuzzy;
 use crate::index::{Hit, Index};
 use crate::symbols::Symbol;
 
-actions!(quick_open, [SelectNext, SelectPrevious, Open, Dismiss]);
+actions!(quick_open, [SelectNext, SelectPrevious, SelectPageDown, SelectPageUp, Open, Dismiss]);
 
 /// The panel's key context. Its keys are bound on the field inside it, which
 /// would otherwise take them (a one-line field swallows ↑ and ↓).
@@ -40,8 +40,21 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("down", SelectNext, Some(&field)),
         KeyBinding::new("up", SelectPrevious, Some(&field)),
+        KeyBinding::new("pagedown", SelectPageDown, Some(&field)),
+        KeyBinding::new("pageup", SelectPageUp, Some(&field)),
         KeyBinding::new("enter", Open, Some(&field)),
         KeyBinding::new("escape", Dismiss, Some(&field)),
+    ]);
+    // vi's j / k, with the modifier so the letters still type.
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([
+        KeyBinding::new("cmd-j", SelectNext, Some(&field)),
+        KeyBinding::new("cmd-k", SelectPrevious, Some(&field)),
+    ]);
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([
+        KeyBinding::new("ctrl-j", SelectNext, Some(&field)),
+        KeyBinding::new("ctrl-k", SelectPrevious, Some(&field)),
     ]);
 }
 
@@ -202,13 +215,21 @@ impl QuickOpen {
         });
     }
 
-    /// ↓ / ↑: select the next or previous row, stopping at the ends.
-    fn select(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// ↓ / ↑: select the next or previous row (or, with `page`, the row a
+    /// page of visible rows away), stopping at the ends.
+    fn select(&mut self, down: bool, page: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.list.update(cx, |list, cx| {
             let Some(last) = list.delegate().rows.len().checked_sub(1) else { return };
+            let step = if page {
+                // The rows that fit in the list as last drawn.
+                let height = list.scroll_handle().bounds().size.height;
+                ((height / ROW_HEIGHT).floor() as usize).max(1)
+            } else {
+                1
+            };
             let row = match list.selected_index() {
-                Some(ix) if down => (ix.row + 1).min(last),
-                Some(ix) => ix.row.saturating_sub(1),
+                Some(ix) if down => (ix.row + step).min(last),
+                Some(ix) => ix.row.saturating_sub(step),
                 None => 0,
             };
             list.set_selected_index(Some(IndexPath::new(row)), window, cx);
@@ -240,8 +261,10 @@ impl Render for QuickOpen {
         let field = Input::new(&self.input).prefix(Icon::new(IconName::Search).text_color(theme.muted_foreground)).appearance(false);
         v_flex()
             .key_context(CONTEXT)
-            .on_action(cx.listener(|this, _: &SelectNext, w, cx| this.select(true, w, cx)))
-            .on_action(cx.listener(|this, _: &SelectPrevious, w, cx| this.select(false, w, cx)))
+            .on_action(cx.listener(|this, _: &SelectNext, w, cx| this.select(true, false, w, cx)))
+            .on_action(cx.listener(|this, _: &SelectPrevious, w, cx| this.select(false, false, w, cx)))
+            .on_action(cx.listener(|this, _: &SelectPageDown, w, cx| this.select(true, true, w, cx)))
+            .on_action(cx.listener(|this, _: &SelectPageUp, w, cx| this.select(false, true, w, cx)))
             .on_action(cx.listener(Self::open))
             .on_action(cx.listener(|_, _: &Dismiss, _, cx| cx.emit(Event::Dismiss)))
             .w_full()
