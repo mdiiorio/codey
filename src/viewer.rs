@@ -71,6 +71,9 @@ actions!(
         GoToSymbol,
         GoToRepositorySymbol,
         JumpToDefinition,
+        NavigateBack,
+        NavigateForward,
+        LastFile,
     ]
 );
 
@@ -538,6 +541,9 @@ fn set_menus(cx: &mut App) {
             MenuItem::action("Go to Symbol…", GoToSymbol),
             MenuItem::action("Go to Symbol in Repository…", GoToRepositorySymbol),
             MenuItem::action("Go to Definition", JumpToDefinition),
+            MenuItem::action("Back", NavigateBack),
+            MenuItem::action("Forward", NavigateForward),
+            MenuItem::action("Last File", LastFile),
             MenuItem::separator(),
             MenuItem::action("Close Window", CloseWindow),
         ]),
@@ -599,6 +605,8 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", FocusFile, Some(TREE_CONTEXT)),
     ]);
     quick_open::bind_keys(cx);
+    // Ctrl+Tab on every platform, as in browsers and IDEs.
+    cx.bind_keys([KeyBinding::new("ctrl-tab", LastFile, None)]);
     #[cfg(target_os = "macos")]
     cx.bind_keys([
         KeyBinding::new("cmd-0", ShowChangedFiles, None),
@@ -607,6 +615,11 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-r", GoToSymbol, None),
         KeyBinding::new("cmd-shift-r", GoToRepositorySymbol, None),
         KeyBinding::new("cmd-b", JumpToDefinition, None),
+        KeyBinding::new("cmd-[", NavigateBack, None),
+        KeyBinding::new("cmd-]", NavigateForward, None),
+        // The editor's own ⌘[ / ⌘] (outdent, indent) would win there otherwise.
+        KeyBinding::new("cmd-[", NavigateBack, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("cmd-]", NavigateForward, Some(EDITOR_CONTEXT)),
         KeyBinding::new("cmd-1", ShowAllFiles, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-q", Quit, None),
@@ -623,6 +636,9 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-r", GoToSymbol, None),
         KeyBinding::new("ctrl-shift-r", GoToRepositorySymbol, None),
         KeyBinding::new("ctrl-b", JumpToDefinition, None),
+        // Alt+←/→ move by word in the editor.
+        KeyBinding::new("ctrl-alt-left", NavigateBack, None),
+        KeyBinding::new("ctrl-alt-right", NavigateForward, None),
         KeyBinding::new("ctrl-1", ShowAllFiles, None),
         KeyBinding::new("ctrl-w", CloseWindow, None),
         KeyBinding::new("ctrl-q", Quit, None),
@@ -736,6 +752,18 @@ fn jump_to_change(editor: &Entity<EditorState>, marks: &ChangeMarks, down: bool,
             true
         }
         None => false,
+    }
+}
+
+/// Add `place` to the end of `history`, unless it is where the last one is,
+/// dropping the oldest past `MAX_HISTORY`.
+fn push_place(history: &mut Vec<Place>, place: Place) {
+    if history.last().is_some_and(|last| last.same_as(&place)) {
+        history.pop();
+    }
+    history.push(place);
+    if history.len() > MAX_HISTORY {
+        history.remove(0);
     }
 }
 
@@ -980,6 +1008,16 @@ impl BlockCursor {
                 self.line_end.clear(cx);
             }
         }
+    }
+
+    /// The editor's text was replaced, which stretches the block over the
+    /// new text: take it away, and draw it again at the next refresh even
+    /// if the cursor is on the same character as before (two files that
+    /// start alike).
+    fn text_replaced(&mut self, cx: &mut App) {
+        self.shown = None;
+        self.decorations.clear(cx);
+        self.line_end.clear(cx);
     }
 
     /// As in vi's normal mode, keep the cursor on its line's last character
@@ -1233,6 +1271,7 @@ impl FilePane {
             state.set_highlighter(config.language.unwrap_or(""), cx);
             state.set_value(text, window, cx);
         });
+        self.block.text_replaced(cx);
         // After `set_value`, so the ranges are offsets into the new text.
         self.marks.show(&self.editor, config.marks.as_deref(), cx);
         self.file = Some(config);
@@ -1283,6 +1322,7 @@ impl FilePane {
                 move_cursor(state, Position::new(pos.line.min(last), pos.character), cx);
                 state.set_scroll_offset(scroll, cx);
             });
+            self.block.text_replaced(cx);
         }
         config.text = String::new();
         self.marks.show(&self.editor, config.marks.as_deref(), cx);
@@ -1360,6 +1400,31 @@ impl FilePane {
 
     fn focus(&self, window: &mut Window, cx: &mut App) {
         self.focus_handle(cx).focus(window, cx);
+    }
+
+    /// The cursor's line (0-based) and column, and how many rows below the
+    /// top of the view its line is: in the diff pane, if shown, as ⌘D takes it.
+    fn cursor_line(&self, window: &Window, cx: &App) -> (usize, u32, f64) {
+        match &self.diff {
+            Some(diff) if self.showing_diff() => diff.read(cx).cursor_line(window, cx),
+            _ => {
+                let state = self.editor.read(cx);
+                let pos = state.cursor_position();
+                let from_top =
+                    state.line_height().map_or(0.0, |lh| f64::from(pos.line) + state.scroll_y_f64() / f64::from(f32::from(lh)));
+                (pos.line as usize, pos.character, from_top)
+            }
+        }
+    }
+
+    /// Put the cursor on `line` (0-based) at `column`, that line `from_top`
+    /// rows below the top of the view: in the diff pane, if shown.
+    fn place<V: 'static>(&mut self, line: usize, column: u32, from_top: f64, window: &mut Window, cx: &mut Context<V>) {
+        if self.showing_diff() {
+            self.refresh_diff(DiffPlace::Line { line, column, from_top }, window, cx);
+        } else {
+            place_at(self.editor.clone(), line, column, from_top, window, cx, 0);
+        }
     }
 
     fn title(&self) -> Option<&str> {
@@ -1646,6 +1711,7 @@ impl DiffPane {
                 state.set_value(text, window, cx);
                 state.set_spacer_provider(Some(provider.clone()), cx);
             });
+            self.blocks[i].text_replaced(cx);
             self.decorations[i].set_provider(provider, cx);
             // After `set_value`, so the ranges are offsets into the new text.
             self.inline[i].set(words, cx);
@@ -2012,6 +2078,13 @@ pub struct DirView {
     files: Rc<Vec<String>>,
     /// Files opened in this window, most recent first.
     recent: Vec<SharedString>,
+    /// Where the cursor was in each file of `recent` when another replaced
+    /// it, for Ctrl+Tab to come back to.
+    left_at: std::collections::HashMap<SharedString, Place>,
+    /// Where ⌘[ goes back to: the places jumps left, the last one last.
+    back: Vec<Place>,
+    /// Where ⌘] goes forward to, after ⌘[: the last one last.
+    forward: Vec<Place>,
     quick_open: Option<QuickOpenPanel>,
     /// Reading the shown file's symbols, for the file `generation` given.
     symbols_reading: Option<(u64, Task<()>)>,
@@ -2080,6 +2153,27 @@ struct QuickOpenPanel {
 /// Files kept for quick open's empty field.
 const MAX_RECENT: usize = 50;
 
+/// Places kept for ⌘[ (and for ⌘]).
+const MAX_HISTORY: usize = 100;
+
+/// A place in a file to go back to: the cursor, and where its line was on screen.
+#[derive(Clone, Debug)]
+struct Place {
+    path: SharedString,
+    /// 0-based.
+    line: usize,
+    column: u32,
+    /// Rows from the top of the view to the cursor's line.
+    from_top: f64,
+}
+
+impl Place {
+    /// Close enough to `other` not to keep both.
+    fn same_as(&self, other: &Place) -> bool {
+        self.path == other.path && self.line == other.line
+    }
+}
+
 impl DirView {
     fn new(config: DirConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let DirConfig { title, status, root, nodes, truncated, load, reload, changed, start } = config;
@@ -2134,6 +2228,9 @@ impl DirView {
             tree_width,
             files,
             recent: Vec::new(),
+            left_at: Default::default(),
+            back: Vec::new(),
+            forward: Vec::new(),
             quick_open: None,
             symbols_reading: None,
             breadcrumb: SharedString::default(),
@@ -2189,6 +2286,7 @@ impl DirView {
 
     /// The app was asked for a file in this window's folder.
     fn show_request(&mut self, rel: &str, line: Option<u32>, diff: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.record_jump(window, cx);
         let loaded = (self.load)(rel);
         let focus = self.show_start(rel.to_string().into(), loaded, line, diff, window, cx);
         focus.focus(window, cx);
@@ -2562,6 +2660,7 @@ impl DirView {
         if self.open.as_ref() == Some(&id) {
             return;
         }
+        self.record_jump(window, cx);
         let loaded = (self.load)(&id);
         self.show_loaded(id, loaded, false, window, cx);
     }
@@ -2576,6 +2675,9 @@ impl DirView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(here) = self.here(window, cx).filter(|here| here.path != id) {
+            self.left_at.insert(here.path.clone(), here);
+        }
         match loaded {
             Ok(config) => {
                 self.message = None;
@@ -2591,6 +2693,8 @@ impl DirView {
         self.recent.retain(|path| *path != id);
         self.recent.insert(0, id.clone());
         self.recent.truncate(MAX_RECENT);
+        let recent = &self.recent;
+        self.left_at.retain(|path, _| recent.contains(path));
         self.open = Some(id);
         if self.message.is_none() {
             self.read_symbols(window, cx);
@@ -2665,11 +2769,88 @@ impl DirView {
                 continue;
             }
             let id = SharedString::from(path.clone());
+            self.record_jump(window, cx);
             self.show_loaded(id.clone(), Ok(config), at_last_change, window, cx);
             self.pane.place_on_change(!at_last_change, window, cx);
             self.select_in_tree(&id, cx);
             self.pane.focus(window, cx);
             return;
+        }
+    }
+
+    /// Where the cursor is in the shown file, if one is shown.
+    fn here(&self, window: &Window, cx: &App) -> Option<Place> {
+        let path = self.open.clone().filter(|_| self.showing_file())?;
+        let (line, column, from_top) = self.pane.cursor_line(window, cx);
+        Some(Place { path, line, column, from_top })
+    }
+
+    /// About to jump elsewhere: keep where the cursor is for ⌘[. A new jump
+    /// forgets the places ⌘[ left.
+    fn record_jump(&mut self, window: &Window, cx: &App) {
+        let Some(here) = self.here(window, cx) else { return };
+        self.forward.clear();
+        push_place(&mut self.back, here);
+    }
+
+    /// ⌘[ / ⌘]: go to the last place in `back` (or `forward`), keeping this
+    /// one in the other, so the other key comes back here.
+    fn navigate(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let here = self.here(window, cx);
+        let (from, to) = if back { (&mut self.back, &mut self.forward) } else { (&mut self.forward, &mut self.back) };
+        // A place the cursor is already at is no step at all.
+        let place = loop {
+            let Some(place) = from.pop() else { return };
+            if !here.as_ref().is_some_and(|h| h.same_as(&place)) {
+                break place;
+            }
+        };
+        if let Some(here) = here {
+            push_place(to, here);
+        }
+        self.close_quick_open(false, window, cx);
+        if self.open.as_ref() != Some(&place.path) || !self.showing_file() {
+            let loaded = (self.load)(&place.path);
+            self.show_loaded(place.path.clone(), loaded, false, window, cx);
+            self.select_in_tree(&place.path, cx);
+        }
+        if self.message.is_some() {
+            self.trees[self.mode].update(cx, |tree, cx| tree.focus(window, cx));
+            return;
+        }
+        self.pane.place(place.line, place.column, place.from_top, window, cx);
+        self.pane.focus(window, cx);
+    }
+
+    fn navigate_back(&mut self, _: &NavigateBack, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate(true, window, cx);
+    }
+
+    fn navigate_forward(&mut self, _: &NavigateForward, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate(false, window, cx);
+    }
+
+    /// Open `path`, select it in the tree, and give it the keys (the tree
+    /// keeps them if it can't be shown), as quick open's Enter does.
+    fn go_to_path(&mut self, path: SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_quick_open(false, window, cx);
+        self.show_file(path.clone(), window, cx);
+        self.select_in_tree(&path, cx);
+        if self.message.is_none() {
+            self.pane.focus(window, cx);
+        } else {
+            self.trees[self.mode].update(cx, |tree, cx| tree.focus(window, cx));
+        }
+    }
+
+    /// Ctrl+Tab: the file opened before the shown one, so pressing it again
+    /// comes back.
+    fn last_file(&mut self, _: &LastFile, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.recent.iter().find(|path| Some(*path) != self.open.as_ref()).cloned() else { return };
+        let place = self.left_at.get(&path).cloned();
+        self.go_to_path(path, window, cx);
+        if let Some(place) = place.filter(|_| self.message.is_none()) {
+            self.pane.place(place.line, place.column, place.from_top, window, cx);
         }
     }
 
@@ -2838,6 +3019,7 @@ impl DirView {
     fn open_at(&mut self, path: SharedString, line: u32, window: &mut Window, cx: &mut Context<Self>) {
         self.close_quick_open(false, window, cx);
         if self.open.as_ref() == Some(&path) && self.showing_file() {
+            self.record_jump(window, cx);
             // The symbol is in the editor: swap it back for the diff pane.
             if self.pane.showing_diff() {
                 self.pane.toggle(window, cx);
@@ -2946,18 +3128,10 @@ impl DirView {
     fn show_panel(&mut self, view: Entity<QuickOpen>, kind: PanelKind, window: &mut Window, cx: &mut Context<Self>) {
         let return_focus = window.focused(cx);
         let events = cx.subscribe_in(&view, window, |this, _, event: &quick_open::Event, window, cx| match event {
-            quick_open::Event::Open(path) => {
-                this.close_quick_open(false, window, cx);
-                this.show_file(path.clone(), window, cx);
-                this.select_in_tree(path, cx);
-                if this.message.is_none() {
-                    this.pane.focus(window, cx);
-                } else {
-                    this.trees[this.mode].update(cx, |tree, cx| tree.focus(window, cx));
-                }
-            }
+            quick_open::Event::Open(path) => this.go_to_path(path.clone(), window, cx),
             quick_open::Event::GoTo(line) => {
                 this.close_quick_open(false, window, cx);
+                this.record_jump(window, cx);
                 // The symbol is in the editor: swap it back for the diff pane.
                 if this.pane.showing_diff() {
                     this.pane.toggle(window, cx);
@@ -3115,6 +3289,9 @@ impl Render for DirView {
             .on_action(cx.listener(Self::go_to_symbol))
             .on_action(cx.listener(Self::go_to_repository_symbol))
             .on_action(cx.listener(Self::jump_to_definition))
+            .on_action(cx.listener(Self::navigate_back))
+            .on_action(cx.listener(Self::navigate_forward))
+            .on_action(cx.listener(Self::last_file))
             .on_action(cx.listener(Self::show_all_files))
             .on_action(cx.listener(Self::show_changed_files))
             .on_action(cx.listener(Self::focus_file))

@@ -737,9 +737,10 @@ fn window_follows_changes_on_disk() {
     assert!(status_text_end(&deleted) > status_text_end(&edited) + 50, "no note in the status bar");
 }
 
-/// A repository of three files for go to definition.
-fn definition_fixture() -> PathBuf {
-    let repo = out_dir("walkthrough-definition-repo");
+/// A repository of three files for go to definition, in its own directory
+/// `name`, as tests run at once.
+fn definition_fixture(name: &str) -> PathBuf {
+    let repo = out_dir(name);
     std::fs::create_dir_all(&repo).unwrap();
     std::fs::write(repo.join("main.rs"), "fn main() {\n    helper();\n    shared();\n}\n").unwrap();
     std::fs::write(repo.join("lib.rs"), "pub fn helper() {}\n\npub fn shared() {}\n").unwrap();
@@ -752,7 +753,7 @@ fn definition_fixture() -> PathBuf {
 
 #[test]
 fn go_to_definition_and_repository_symbols() {
-    let repo = definition_fixture();
+    let repo = definition_fixture("walkthrough-definition-repo");
     let out = out_dir("walkthrough-definition");
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/walkthrough/definition.txt");
     let main = repo.join("main.rs");
@@ -791,4 +792,45 @@ fn go_to_definition_and_repository_symbols() {
     let jumped = shot("repository_jumped");
     assert!(tree(&jumped) == tree(&helper), "Enter in cmd-shift-r didn't open lib.rs");
     assert_eq!(row("repository_jumped"), 0, "Enter in cmd-shift-r didn't go to `pub fn helper`");
+}
+
+#[test]
+fn back_and_forward() {
+    let repo = definition_fixture("walkthrough-navigate-repo");
+    let out = out_dir("walkthrough-navigate");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/walkthrough/navigate.txt");
+    let main = repo.join("main.rs");
+    let run = codey(&[
+        &format!("{}:2", main.display()),
+        "--script",
+        script.to_str().unwrap(),
+        "--script-out",
+        out.to_str().unwrap(),
+    ]);
+    let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
+    assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+    assert!(!results.contains("not handled"), "{results}");
+
+    let shot = |name: &str| image::open(out.join(format!("{name}.png"))).unwrap().to_rgba8();
+    let tree = |image: &RgbaImage| image::imageops::crop_imm(image, 0, 0, 260, image.height() - STATUS_BAR_HEIGHT).to_image();
+    let row = |name: &str| {
+        let (top, line_height) = current_line(&shot(name), name);
+        top / line_height
+    };
+    let (start, helper) = (tree(&shot("start")), tree(&shot("helper")));
+    assert!(helper != start, "cmd-b didn't open lib.rs");
+    // Back to main.rs, where the cursor was; forward to lib.rs again.
+    assert!(tree(&shot("back")) == start, "cmd-[ didn't go back to main.rs");
+    assert_eq!(row("back"), 1, "cmd-[ didn't put the cursor back on line 2");
+    assert!(tree(&shot("forward")) == helper, "cmd-] didn't go forward to lib.rs");
+    assert_eq!(row("forward"), 0, "cmd-] didn't go to `pub fn helper`");
+    // A new jump forgets what cmd-[ left, and cmd-[ goes back to where it left from.
+    assert_eq!(row("shared"), 2, "the second jump didn't reach `pub fn shared`");
+    assert!(shot("no_forward") == shot("shared"), "cmd-] after a new jump went somewhere");
+    assert!(tree(&shot("back_again")) == start, "cmd-[ didn't go back to main.rs");
+    assert_eq!(row("back_again"), 2, "cmd-[ didn't put the cursor back on line 3");
+    // Ctrl+Tab swaps between the last two files, each where it was left.
+    assert!(tree(&shot("last_file")) == helper, "ctrl-tab didn't open lib.rs");
+    assert_eq!(row("last_file"), 2, "ctrl-tab didn't come back to `pub fn shared`");
+    assert!(shot("last_again") == shot("back_again"), "ctrl-tab again didn't come back to main.rs as it was");
 }

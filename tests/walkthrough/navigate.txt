@@ -1,0 +1,36 @@
+# Back and forward (cmd-[ and cmd-]) after go to definition. Run by
+# tests/walkthrough.rs on the definition fixture, opening main.rs at line 2.
+wait 1
+shot start
+key w
+key cmd-b
+wait 0.5
+shot helper     # lib.rs, the cursor on `pub fn helper`
+key cmd-[
+wait 0.3
+shot back       # main.rs again, the cursor on line 2
+key cmd-]
+wait 0.3
+shot forward    # lib.rs again, on `pub fn helper`
+key cmd-[
+wait 0.3
+key j
+key w
+key cmd-b
+wait 0.5
+key enter
+wait 0.3
+shot shared     # lib.rs, on `pub fn shared`: a new jump
+key cmd-]
+wait 0.3
+shot no_forward # nothing to go forward to: still on `pub fn shared`
+key cmd-[
+wait 0.3
+shot back_again # main.rs, the cursor on line 3, where the jump left
+key ctrl-tab
+wait 0.3
+shot last_file  # lib.rs, on `pub fn shared`, where it was left
+key ctrl-tab
+wait 0.3
+shot last_again # main.rs again, on line 3
+quit
