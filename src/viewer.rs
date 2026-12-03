@@ -267,6 +267,7 @@ pub fn run(first: Option<DirConfig>, memory: Memory, script: Script, mode: Mode)
     }
     app.run(move |cx| {
         gpui_kit::init(cx);
+        fix_cpp_highlights();
         pick_fonts(cx);
         bind_keys(cx);
         set_menus(cx);
@@ -850,6 +851,21 @@ fn set_editor_background(cx: &mut App) {
 /// The background behind code, for drawing the block cursor's character.
 fn editor_background(theme: &Theme) -> Hsla {
     theme.highlight_theme.style.editor_background.unwrap_or(theme.background)
+}
+
+/// tree-sitter-cpp's highlight query only covers what C++ adds to C: upstream
+/// expects it to be used after tree-sitter-c's query (see the grammar's
+/// `tree-sitter.json`), but gpui-component registers it alone, so C++ files get
+/// no comments, strings, numbers or most keywords. Register the two together.
+/// The C++ query goes last because later captures win.
+fn fix_cpp_highlights() {
+    use gpui_kit::component::highlighter::LanguageRegistry;
+    let registry = LanguageRegistry::singleton();
+    let (Some(c), Some(mut cpp)) = (registry.language("c"), registry.language("cpp")) else {
+        return;
+    };
+    cpp.highlights = format!("{}\n{}", c.highlights, cpp.highlights).into();
+    registry.register("cpp", &cpp);
 }
 
 /// Use the preferred code and UI fonts where the system has them, else the theme's.
