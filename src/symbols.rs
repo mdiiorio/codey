@@ -30,10 +30,14 @@ pub enum Kind {
     /// A Swift `extension`.
     Extension,
     Module,
+    /// A C++ namespace.
+    Namespace,
     Macro,
     Type,
     Constant,
     Property,
+    /// A C or C++ struct or class member variable.
+    Field,
     /// A Markdown heading of this level (1 to 6).
     Heading(u8),
 }
@@ -53,10 +57,12 @@ impl Kind {
             Kind::Impl => "impl",
             Kind::Extension => "extension",
             Kind::Module => "module",
+            Kind::Namespace => "namespace",
             Kind::Macro => "macro",
             Kind::Type => "type",
             Kind::Constant => "const",
             Kind::Property => "property",
+            Kind::Field => "field",
             Kind::Heading(level) => ["h1", "h2", "h3", "h4", "h5", "h6"][usize::from(level.clamp(1, 6)) - 1],
         }
     }
@@ -104,6 +110,26 @@ const SWIFT_EXTRA: &str = r#"
 (class_declaration name: (user_type) @name) @definition.class
 "#;
 
+/// C and C++ member variables, which the tags queries leave out. Only plain,
+/// pointer, reference and array declarators: Unreal's `UPROPERTY(Transient)`
+/// parses as a field named `Transient` with a parenthesized declarator.
+const C_FIELDS: &str = r#"
+(field_declaration declarator: (field_identifier) @name) @definition.field
+(field_declaration declarator: (pointer_declarator declarator: (field_identifier) @name)) @definition.field
+(field_declaration declarator: (pointer_declarator declarator: (pointer_declarator declarator: (field_identifier) @name))) @definition.field
+(field_declaration declarator: (array_declarator declarator: (field_identifier) @name)) @definition.field
+"#;
+
+/// C++ adds reference members (`int& Ref;`), which C's grammar doesn't have.
+const CPP_REFERENCE_FIELDS: &str = r#"
+(field_declaration declarator: (reference_declarator (field_identifier) @name)) @definition.field
+"#;
+
+/// C++: namespaces, so the functions in them get a scope.
+const CPP_EXTRA: &str = r#"
+(namespace_definition name: (_) @name) @definition.namespace
+"#;
+
 /// TypeScript adds to JavaScript's query (upstream uses the two together);
 /// neither has enums or type aliases.
 const TYPESCRIPT_EXTRA: &str = r#"
@@ -130,8 +156,8 @@ fn grammar(id: &str) -> Option<(&'static str, Language, Vec<&'static str>)> {
     let (key, language, sources): (&'static str, Language, Vec<&'static str>) = match id {
         "rust" => ("rust", tree_sitter_rust::LANGUAGE.into(), vec![tree_sitter_rust::TAGS_QUERY, RUST_EXTRA]),
         "swift" => ("swift", tree_sitter_swift::LANGUAGE.into(), vec![tree_sitter_swift::TAGS_QUERY, SWIFT_EXTRA]),
-        "c" => ("c", tree_sitter_c::LANGUAGE.into(), vec![tree_sitter_c::TAGS_QUERY]),
-        "cpp" => ("cpp", tree_sitter_cpp::LANGUAGE.into(), vec![tree_sitter_cpp::TAGS_QUERY]),
+        "c" => ("c", tree_sitter_c::LANGUAGE.into(), vec![tree_sitter_c::TAGS_QUERY, C_FIELDS]),
+        "cpp" => ("cpp", tree_sitter_cpp::LANGUAGE.into(), vec![tree_sitter_cpp::TAGS_QUERY, C_FIELDS, CPP_REFERENCE_FIELDS, CPP_EXTRA]),
         "python" => ("python", tree_sitter_python::LANGUAGE.into(), vec![tree_sitter_python::TAGS_QUERY]),
         "javascript" => ("javascript", tree_sitter_javascript::LANGUAGE.into(), vec![tree_sitter_javascript::TAGS_QUERY]),
         "typescript" => (
@@ -150,6 +176,15 @@ fn grammar(id: &str) -> Option<(&'static str, Language, Vec<&'static str>)> {
         _ => return None,
     };
     Some((key, language, sources))
+}
+
+/// The language to read `path`'s symbols as, given its highlighter language
+/// `id`. A `.h` file is highlighted as C, but C++ headers are common and
+/// C++'s grammar parses C too, while C's grammar loses C++ classes. So a
+/// header's symbols are read as C++.
+pub fn language_for(id: &'static str, path: &str) -> &'static str {
+    let header = path.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("h"));
+    if id == "c" && header { "cpp" } else { id }
 }
 
 /// Whether `id` has symbols.
@@ -217,6 +252,7 @@ pub fn extract(id: &str, text: &str) -> Option<Vec<Symbol>> {
     let name_ix = query.capture_index_for_name("name");
     let qualifier_ix = query.capture_index_for_name("local.scope");
     let bytes = text.as_bytes();
+    let c_family = matches!(id, "c" | "cpp");
 
     let mut found: Vec<Found> = Vec::new();
     let mut cursor = QueryCursor::new();
@@ -236,12 +272,21 @@ pub fn extract(id: &str, text: &str) -> Option<Vec<Symbol>> {
             }
         }
         let (Some((node, what)), Some(name_node)) = (def, name) else { continue };
+        // `class Foo;` only says Foo exists.
+        if matches!(node.kind(), "class_specifier" | "struct_specifier") && node.child_by_field_name("body").is_none() {
+            continue;
+        }
         let kind = kind(what, node, name_node, text);
         let name = match kind {
             Kind::Impl => impl_name(node, text),
             _ => first_line(node_text(name_node, text)),
         };
-        if name.is_empty() {
+        if name.is_empty() || (c_family && kind.is_function() && macro_like(&name)) {
+            continue;
+        }
+        // A macro read as a field's type (`UPROPERTY(...) Foo` without a
+        // separating semicolon).
+        if kind == Kind::Field && node.child_by_field_name("type").is_some_and(|t| macro_like(node_text(t, text))) {
             continue;
         }
         found.push(Found {
@@ -274,7 +319,10 @@ pub fn extract(id: &str, text: &str) -> Option<Vec<Symbol>> {
         while open.last().is_some_and(|&(end, _)| end <= range.start) {
             open.pop();
         }
-        let ancestors: Vec<usize> = open.iter().map(|&(_, j)| j).filter(|&j| keep[j]).collect();
+        // One with the same range and kind is a sibling (`int A, B;` is one
+        // declaration); Swift's protocol methods have their protocol's range.
+        let same = |j: usize| found[j].range == range && found[j].kind == found[i].kind;
+        let ancestors: Vec<usize> = open.iter().map(|&(_, j)| j).filter(|&j| keep[j] && !same(j)).collect();
         let mut kind = found[i].kind;
         if kind == Kind::Function && ancestors.last().is_some_and(|&j| found[j].kind.holds_methods()) {
             kind = Kind::Method;
@@ -301,6 +349,17 @@ pub fn extract(id: &str, text: &str) -> Option<Vec<Symbol>> {
     }
     symbols.sort_by_key(|(start, _)| *start);
     Some(symbols.into_iter().map(|(_, s)| s).collect())
+}
+
+/// A C or C++ "function" that is really a macro invocation the grammar
+/// can't tell from a declaration, such as Unreal's `UPROPERTY()`,
+/// `GENERATED_BODY()` and `DECLARE_DELEGATE_OneParam(...)`: by convention
+/// macros are upper case, so a name in capitals, or starting with a word in
+/// capitals and an underscore. A real function named that way (`IO()`) is
+/// left out too.
+fn macro_like(name: &str) -> bool {
+    let caps = |s: &str| s.chars().any(|c| c.is_ascii_uppercase()) && s.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+    caps(name) || name.split_once('_').is_some_and(|(first, _)| first.len() >= 2 && caps(first))
 }
 
 /// How a symbol appears in the scope of the ones inside it.
@@ -349,8 +408,10 @@ fn kind(what: &str, node: Node, name: Node, text: &str) -> Kind {
         },
         "enum" => Kind::Enum,
         "constant" => Kind::Constant,
+        "field" => Kind::Field,
         "property" => Kind::Property,
         "impl" => Kind::Impl,
+        "namespace" => Kind::Namespace,
         "heading" => Kind::Heading(heading_level(name)),
         _ => Kind::Type,
     }
@@ -523,7 +584,7 @@ func main() {}
     #[test]
     fn c_and_cpp() {
         let c = "struct point { int x; };\ntypedef int id;\nint main(void) { return 0; }\n";
-        assert_eq!(outline("c", c), ["struct point @0", "type id @1", "fn main @2"]);
+        assert_eq!(outline("c", c), ["struct point @0", "field x @0 [point]", "type id @1", "fn main @2"]);
         let cpp = "class Shape {\n  int area();\n};\nint Shape::area() { return 0; }\n";
         assert_eq!(outline("cpp", cpp), ["class Shape @0", "method area @1 [Shape]", "method area @3 [Shape]"]);
     }
@@ -554,6 +615,84 @@ func main() {}
                 "fn main @8",
             ]
         );
+    }
+
+    #[test]
+    fn headers_are_read_as_cpp() {
+        assert_eq!(language_for("c", "src/unit.h"), "cpp");
+        assert_eq!(language_for("c", "UNIT.H"), "cpp");
+        assert_eq!(language_for("c", "src/unit.c"), "c");
+        assert_eq!(language_for("rust", "weird.h"), "rust");
+        // A C header still lists its C definitions.
+        let header = "struct point { int x; };\ntypedef int id;\nint area(struct point p);\n";
+        assert_eq!(outline(language_for("c", "point.h"), header), ["struct point @0", "field x @0 [point]", "type id @1", "fn area @2"]);
+        let ns = "namespace Formations {\nint Slot(int i);\n}\n";
+        assert_eq!(outline("cpp", ns), ["namespace Formations @0", "fn Slot @1 [Formations]"]);
+        let class = "class Unit : public Base {\npublic:\n  void Tick(float Delta);\n};\n";
+        assert_eq!(outline(language_for("c", "unit.h"), class), ["class Unit @0", "method Tick @2 [Unit]"]);
+    }
+
+    #[test]
+    fn unreal_macros_and_forward_declarations_are_left_out() {
+        let src = "\
+class AOther;
+struct FOther;
+UCLASS()
+class AUnit : public AActor
+{
+\tGENERATED_BODY()
+public:
+\tUFUNCTION(BlueprintCallable)
+\tvoid Fire();
+\tDECLARE_MULTICAST_DELEGATE_OneParam(FOnHit, float);
+\tUPROPERTY(Transient)
+\tfloat Health = 1.0f;
+\tint GetHP() const;
+};
+";
+        let found = outline("cpp", src);
+        assert!(found.iter().any(|f| f == "method Fire @8 [AUnit]"), "{found:#?}");
+        assert!(found.iter().any(|f| f == "method GetHP @12 [AUnit]"), "{found:#?}");
+        assert!(found.iter().any(|f| f == "field Health @11 [AUnit]"), "{found:#?}");
+        for gone in ["AOther", "FOther", "GENERATED_BODY", "UFUNCTION", "UPROPERTY", "DECLARE_MULTICAST_DELEGATE_OneParam", "Transient", "BlueprintCallable"] {
+            assert!(!found.iter().any(|f| f.contains(&format!(" {gone} "))), "{gone} listed: {found:#?}");
+        }
+        assert!(macro_like("UPROPERTY") && macro_like("DECLARE_DELEGATE_OneParam") && macro_like("IO"));
+        assert!(!macro_like("GetHP") && !macro_like("Tick") && !macro_like("do_thing") && !macro_like("A_b"));
+    }
+
+    #[test]
+    fn c_and_cpp_fields() {
+        let cpp = "\
+class Panel {
+\tTObjectPtr<UFont> Font;
+\tTArray<TObjectPtr<UTextBlock>> Cells;
+\tint32 Built = INDEX_NONE;
+\tUTextBlock* Raw;
+\tchar** Names;
+\tint Grid[4];
+\tint& Ref;
+\tint A, B;
+\tvoid Apply();
+};
+";
+        assert_eq!(
+            outline("cpp", cpp),
+            [
+                "class Panel @0",
+                "field Font @1 [Panel]",
+                "field Cells @2 [Panel]",
+                "field Built @3 [Panel]",
+                "field Raw @4 [Panel]",
+                "field Names @5 [Panel]",
+                "field Grid @6 [Panel]",
+                "field Ref @7 [Panel]",
+                "field A @8 [Panel]",
+                "field B @8 [Panel]",
+                "method Apply @9 [Panel]",
+            ]
+        );
+        assert_eq!(outline("c", "struct point { int x; int *next; };\n"), ["struct point @0", "field x @0 [point]", "field next @0 [point]"]);
     }
 
     #[test]

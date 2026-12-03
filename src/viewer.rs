@@ -2613,7 +2613,11 @@ impl DirView {
         let mut read = None;
         let list = if file.highlighting_off {
             quick_open::Symbols::Unavailable("No symbols: the file is too large".into())
-        } else if let Some(lang) = file.language.filter(|lang| symbols::supported(lang)) {
+        } else if let Some(lang) = file
+            .language
+            .map(|lang| symbols::language_for(lang, self.open.as_deref().unwrap_or("")))
+            .filter(|lang| symbols::supported(lang))
+        {
             match &self.pane.symbols {
                 Some((g, found)) if *g == generation => quick_open::Symbols::Ready(found.clone()),
                 _ => {
