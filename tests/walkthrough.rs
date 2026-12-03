@@ -460,6 +460,42 @@ fn gutter_marks_changes_against_head() {
 }
 
 #[test]
+fn deleted_file_shows_its_head_text_as_removed() {
+    let repo = git_fixture("walkthrough-deleted-repo", |sample| sample.to_string());
+    std::fs::remove_file(repo.join("sample.rs")).unwrap();
+    let out = out_dir("walkthrough-deleted");
+    let script = out_dir("walkthrough-deleted-script").with_extension("txt");
+    std::fs::write(&script, "wait 1\nkey cmd-0\nwait 0.3\nkey o\nwait 1\nshot open\nkey cmd-d\nwait 0.5\nshot diff\nquit\n").unwrap();
+    let run = codey(&[repo.to_str().unwrap(), "--script", script.to_str().unwrap(), "--script-out", out.to_str().unwrap()]);
+    let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
+    assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+    let shot = |name: &str| image::open(out.join(format!("{name}.png"))).unwrap().to_rgba8();
+    let (open, diff) = (shot("open"), shot("diff"));
+
+    // Listed as changed, with its letter (the name is dimmed, so `tree_rows`
+    // doesn't see it).
+    assert_eq!(letter_rows(&open).len(), 1, "no letter for the deleted file");
+    // Its text is shown with one red mark down every visible line.
+    assert!(distinct_colours(&pane(&open)) > 10, "no highlighted text");
+    let red = |p: [u8; 4]| p[0] as i32 > p[1] as i32 + 60 && p[0] as i32 > p[2] as i32 + 60;
+    let removed = gutter_runs(&pane(&open), 48, red);
+    assert_eq!(removed.len(), 1, "one removal mark expected, found {removed:?}");
+    assert!(removed[0].1 - removed[0].0 > 500, "the removal mark is short: {removed:?}");
+    // The diff pane: removed bands on the HEAD side, nothing on the other.
+    let pane = pane(&diff);
+    let half = pane.width() / 2;
+    let banded = |x: u32| (0..pane.height()).filter(|&y| red_band(pane.get_pixel(x, y).0)).count();
+    assert!(banded(half - 40) > 500, "HEAD side not banded: {} rows", banded(half - 40));
+    assert_eq!(banded(pane.width() - 40), 0, "the working-tree side has bands");
+}
+
+/// The pale red behind a removed line in the diff pane.
+fn red_band(p: [u8; 4]) -> bool {
+    let (r, g, b) = (p[0] as i32, p[1] as i32, p[2] as i32);
+    r > 200 && r > g + 15 && r > b + 20
+}
+
+#[test]
 fn window_size_and_tree_width_are_remembered() {
     let state_dir = out_dir("walkthrough-state");
     std::fs::create_dir_all(&state_dir).unwrap();
@@ -507,6 +543,42 @@ fn tree_rows(image: &RgbaImage) -> Vec<(u32, u32)> {
         }
     }
     runs
+}
+
+/// The rows of the tree that hold a change letter (`M`, `U`, ...), right of
+/// the names, as runs of `(top, bottom)`.
+fn letter_rows(image: &RgbaImage) -> Vec<(u32, u32)> {
+    let ink = |p: [u8; 4]| (p[0] as u32 + p[1] as u32 + p[2] as u32) < 450;
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for y in 40..image.height() - 30 {
+        if (222..256).any(|x| ink(image.get_pixel(x, y).0)) {
+            match runs.last_mut() {
+                Some(run) if run.1 + 1 == y => run.1 = y,
+                _ => runs.push((y, y)),
+            }
+        }
+    }
+    runs
+}
+
+#[test]
+fn all_list_shows_change_letters_from_launch() {
+    let repo = git_fixture("walkthrough-letters-repo", |sample| format!("{sample}// edited\n"));
+    std::fs::write(repo.join("untracked.txt"), "new\n").unwrap();
+    let out = out_dir("walkthrough-letters");
+    let script = out_dir("walkthrough-letters-script").with_extension("txt");
+    std::fs::write(&script, "wait 1\nshot all\nquit\n").unwrap();
+    let run = codey(&[repo.to_str().unwrap(), "--script", script.to_str().unwrap(), "--script-out", out.to_str().unwrap()]);
+    let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
+    assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+    let all = image::open(out.join("all.png")).unwrap().to_rgba8();
+    // Two files, both changed: a letter level with each name.
+    let (names, letters) = (tree_rows(&all), letter_rows(&all));
+    assert_eq!(names.len(), 2, "tree rows: {names:?}");
+    assert_eq!(letters.len(), 2, "letters: {letters:?}");
+    for ((top, bottom), (ltop, lbottom)) in names.iter().zip(&letters) {
+        assert!(ltop < bottom && top < lbottom, "letter {ltop}..{lbottom} not level with {top}..{bottom}");
+    }
 }
 
 /// How far right the status bar's text reaches.
@@ -576,6 +648,10 @@ fn window_follows_changes_on_disk() {
     assert_eq!(tree_rows(&added).len(), 2, "All list after the new file");
     assert_eq!(tree_rows(&changed).len(), 2, "Changed list");
     assert_eq!(tree_rows(&changed_live).len(), 3, "Changed list after another new file");
+    // The All list's change letters follow too: none, then the edit's, then the new file's.
+    assert!(letter_rows(&before).is_empty(), "a letter before the edit");
+    assert_eq!(letter_rows(&edited).len(), 1, "no letter after the edit");
+    assert_eq!(letter_rows(&added).len(), 2, "no letter for the new file");
     // Deleted: the text stays, with a note.
     assert_eq!(current_line(&deleted, "deleted"), current_line(&edited, "edited"));
     assert!(status_text_end(&deleted) > status_text_end(&edited) + 50, "no note in the status bar");

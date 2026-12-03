@@ -70,8 +70,7 @@ pub fn resolve_diff(path: &Path, lang: Option<String>) -> Result<Resolved, Failu
         // The first file, in the tree's order, that can be shown and still
         // differs from `HEAD`.
         let start = files.into_iter().find_map(|rel| {
-            let loaded = file::load_path(&path.join(&rel), &rel).ok()?;
-            let config = viewer_config(loaded, parsed, None);
+            let config = load_rel(path, &rel, parsed, None).ok()?;
             let changed = config.marks.as_ref().is_some_and(|m| !m.is_empty());
             changed.then_some((rel, config))
         });
@@ -129,16 +128,53 @@ pub fn file_root(path: &Path) -> (PathBuf, String) {
     (root, rel.join("/"))
 }
 
+/// The file `rel` under `root`, for a window listing `root`. A file gone
+/// from the working tree that `HEAD` has is shown as its `HEAD` version,
+/// marked as removed.
+fn load_rel(root: &Path, rel: &str, lang: Option<Option<&'static str>>, line: Option<u32>) -> Result<ViewerConfig, String> {
+    let path = root.join(rel);
+    let err = match file::load_path(&path, rel) {
+        Ok(loaded) => return Ok(viewer_config(loaded, lang, line)),
+        Err(err) => err,
+    };
+    // Only for a file that is really gone, not one that can't be read.
+    if path.symlink_metadata().is_ok() {
+        return Err(err.to_string());
+    }
+    let Some((text, lossy)) = git::deleted_text(&path) else { return Err(err.to_string()) };
+    let loaded = LoadedFile { name: rel.to_string(), path, text, lossy };
+    Ok(config_with_base(loaded, lang, line, Gone::Deleted))
+}
+
+/// Whether a file is on disk or only in `HEAD`.
+enum Gone {
+    /// On disk: compare it with `HEAD`.
+    OnDisk,
+    /// Deleted: the loaded text is its `HEAD` version.
+    Deleted,
+}
+
 /// Everything the window shows for one loaded file.
 pub fn viewer_config(loaded: LoadedFile, lang: Option<Option<&'static str>>, initial_line: Option<u32>) -> ViewerConfig {
+    config_with_base(loaded, lang, initial_line, Gone::OnDisk)
+}
+
+fn config_with_base(loaded: LoadedFile, lang: Option<Option<&'static str>>, initial_line: Option<u32>, gone: Gone) -> ViewerConfig {
     let detected = language::detect(Some(&loaded.path), loaded.first_line(), lang);
     let line_count = loaded.line_count();
     let too_large = language::too_large_to_highlight(loaded.text.len(), line_count);
-    let base = git::head_text(&loaded.path);
-    let marks = base.as_deref().map(|base| diff::gutter_marks(base, &loaded.text));
+    let deleted = matches!(gone, Gone::Deleted);
+    let (base, marks) = if deleted {
+        (Some(loaded.text.clone()), Some(diff::removed_marks(&loaded.text)))
+    } else {
+        let base = git::head_text(&loaded.path);
+        let marks = base.as_deref().map(|base| diff::gutter_marks(base, &loaded.text));
+        (base, marks)
+    };
     ViewerConfig {
-        title: window_title(&loaded, too_large, false),
-        diff_title: window_title(&loaded, too_large, true),
+        title: window_title(&loaded, too_large, false, deleted),
+        diff_title: window_title(&loaded, too_large, true, deleted),
+        deleted,
         base,
         language: if too_large { None } else { detected },
         language_display: language::display_name(detected),
@@ -160,8 +196,8 @@ pub fn dir_config(request: Request, start: Option<ViewerConfig>) -> Result<DirCo
     let start = match (file, start) {
         (Some(rel), Some(config)) => Some(viewer::Start { path: rel, file: config, diff }),
         (Some(rel), None) => {
-            let loaded = file::load_path(&root.join(&rel), &rel).map_err(|e| format!("{rel}: {e}"))?;
-            Some(viewer::Start { path: rel, file: viewer_config(loaded, lang, line), diff })
+            let file = load_rel(&root, &rel, lang, line).map_err(|e| format!("{rel}: {e}"))?;
+            Some(viewer::Start { path: rel, file, diff })
         }
         (None, _) => None,
     };
@@ -180,10 +216,7 @@ pub fn dir_config(request: Request, start: Option<ViewerConfig>) -> Result<DirCo
     let changed_root = root.clone();
     let changed = move || dir::changed(&changed_root).map_err(|e| e.to_string());
     let load_root = root.clone();
-    let load = move |rel: &str| -> Result<ViewerConfig, String> {
-        let loaded = file::load_path(&load_root.join(rel), rel).map_err(|e| e.to_string())?;
-        Ok(viewer_config(loaded, lang, None))
-    };
+    let load = move |rel: &str| load_rel(&load_root, rel, lang, None);
     Ok(DirConfig {
         title,
         status,
@@ -220,7 +253,7 @@ fn dir_status(listing: &dir::Listing) -> String {
 }
 
 /// `main.rs — ~/src/codey/src`, plus `— diff` with `diff`, plus notes.
-fn window_title(f: &LoadedFile, too_large: bool, diff: bool) -> String {
+fn window_title(f: &LoadedFile, too_large: bool, diff: bool, deleted: bool) -> String {
     let name = f.path.file_name().map_or_else(|| f.name.clone(), |n| n.to_string_lossy().into_owned());
     let mut title = match f.path.parent() {
         Some(parent) => format!("{name} — {}", tildify(parent)),
@@ -228,6 +261,9 @@ fn window_title(f: &LoadedFile, too_large: bool, diff: bool) -> String {
     };
     if diff {
         title.push_str(" — diff");
+    }
+    if deleted {
+        title.push_str(" — (deleted)");
     }
     if f.lossy {
         title.push_str(" — (invalid UTF-8)");
@@ -264,7 +300,8 @@ mod tests {
             text: String::new(),
             lossy: true,
         };
-        assert_eq!(window_title(&f, false, false), "main.rs — ~/src/codey/src — (invalid UTF-8)");
+        assert_eq!(window_title(&f, false, false, false), "main.rs — ~/src/codey/src — (invalid UTF-8)");
+        assert_eq!(window_title(&f, false, true, true), "main.rs — ~/src/codey/src — diff — (deleted) — (invalid UTF-8)");
     }
 
     #[test]

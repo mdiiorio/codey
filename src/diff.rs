@@ -192,6 +192,9 @@ pub enum MarkKind {
     Modified,
     /// Lines were removed here; the mark's range is empty.
     Deleted,
+    /// Lines that are shown but gone from the working tree: the `HEAD`
+    /// version of a deleted file.
+    Removed,
 }
 
 /// A gutter mark for one change, in byte offsets of the new text.
@@ -213,6 +216,13 @@ pub fn step(lines: &[usize], from: usize, down: bool) -> Option<usize> {
 /// The changes from `old` to `new` as gutter marks on `new`: lines added,
 /// lines modified (a change with lines on both sides), and places where lines
 /// were removed.
+/// The marks for a deleted file shown as its `HEAD` text: all of it removed,
+/// as one change. An empty file gets the short mark of a removal.
+pub fn removed_marks(text: &str) -> Vec<Mark> {
+    let kind = if text.is_empty() { MarkKind::Deleted } else { MarkKind::Removed };
+    vec![Mark { kind, bytes: 0..text.len() }]
+}
+
 pub fn gutter_marks(old: &str, new: &str) -> Vec<Mark> {
     let diff = TextDiff::configure()
         .algorithm(Algorithm::Myers)

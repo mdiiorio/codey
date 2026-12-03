@@ -72,7 +72,8 @@ pub fn list(dir: &Path) -> Result<Listing, DirError> {
 #[derive(Debug, Default)]
 pub struct Changed {
     pub nodes: Vec<Node>,
-    /// One letter per file path: `M` modified, `A` added, `R` renamed, `U` untracked.
+    /// One letter per file path: `M` modified, `A` added, `R` renamed, `D`
+    /// deleted, `U` untracked.
     pub marks: HashMap<String, char>,
 }
 
@@ -90,8 +91,8 @@ pub fn file_paths(nodes: &[Node]) -> Vec<String> {
     out
 }
 
-/// The files under `dir` that differ from `HEAD`, plus untracked files that
-/// aren't ignored. Deleted files are left out: there is nothing to show.
+/// The files under `dir` that differ from `HEAD`, deleted ones included,
+/// plus untracked files that aren't ignored.
 pub fn changed(dir: &Path) -> Result<Changed, GitError> {
     // git reports paths from the repository root, which it gives without symlinks.
     let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
@@ -99,7 +100,7 @@ pub fn changed(dir: &Path) -> Result<Changed, GitError> {
     let mut marks = HashMap::new();
     for change in git::changed_files(&root, &dir, Some(Path::new(".")))? {
         let mark = match change.kind {
-            ChangeKind::Deleted => continue,
+            ChangeKind::Deleted => 'D',
             ChangeKind::Modified => 'M',
             ChangeKind::Added => 'A',
             ChangeKind::Renamed => 'R',
@@ -303,17 +304,18 @@ mod tests {
         let sub = list(&root.join("src")).unwrap();
         assert_eq!(outline(&sub.nodes), ["main.rs"]);
 
-        // Changed: the untracked file, a modified one and a staged new one; not the deleted one.
+        // Changed: the untracked file, a modified one, a staged new one and the deleted one.
         std::fs::write(root.join("src/main.rs"), "changed\n").unwrap();
         // Not the deleted file's content, or git calls it a rename.
         std::fs::write(root.join("src/new.rs"), "brand new\n").unwrap();
         assert!(git(&["add", "src/new.rs"]));
         let changed = changed(&root).unwrap();
-        assert_eq!(outline(&changed.nodes), ["src/", "src/main.rs", "src/new.rs", "untracked.rs"]);
+        assert_eq!(outline(&changed.nodes), ["src/", "src/main.rs", "src/new.rs", "gone.rs", "untracked.rs"]);
         assert_eq!(changed.marks["src/main.rs"], 'M');
         assert_eq!(changed.marks["src/new.rs"], 'A');
         assert_eq!(changed.marks["untracked.rs"], 'U');
-        assert_eq!(changed.marks.len(), 3);
+        assert_eq!(changed.marks["gone.rs"], 'D');
+        assert_eq!(changed.marks.len(), 4);
         // From a subdirectory, paths are relative to it and limited to it.
         let sub = super::changed(&root.join("src")).unwrap();
         assert_eq!(outline(&sub.nodes), ["main.rs", "new.rs"]);

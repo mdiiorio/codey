@@ -98,6 +98,10 @@ pub struct ViewerConfig {
     /// The file's `HEAD` version, which the diff pane (⌘D) compares it
     /// with; `None` when `marks` is.
     pub base: Option<String>,
+    /// The file is gone from the working tree: `text` is its `HEAD` version
+    /// (the same as `base`), marked as removed, and the diff pane compares it
+    /// with nothing.
+    pub deleted: bool,
 }
 
 impl ViewerConfig {
@@ -112,6 +116,9 @@ impl ViewerConfig {
         status.push_str(if self.lossy { " · UTF-8 (lossy)" } else { " · UTF-8" });
         if self.highlighting_off {
             status.push_str(" · highlighting off (large file)");
+        }
+        if self.deleted {
+            status.push_str(" · deleted");
         }
         status
     }
@@ -664,7 +671,7 @@ impl ChangeMarks {
                 let color = match m.kind {
                     diff::MarkKind::Added => theme.success,
                     diff::MarkKind::Modified => theme.info,
-                    diff::MarkKind::Deleted => theme.danger,
+                    diff::MarkKind::Deleted | diff::MarkKind::Removed => theme.danger,
                 };
                 (m.bytes.clone(), color)
             })
@@ -1232,7 +1239,7 @@ impl FilePane {
             let text = self.editor.read(cx).text();
             text.len() == config.text.len() && text.to_string() == config.text
         };
-        if same_text && old.base == config.base {
+        if same_text && old.base == config.base && old.deleted == config.deleted {
             // Touched, or written with the same bytes.
             return was_deleted;
         }
@@ -1280,7 +1287,8 @@ impl FilePane {
             diff.update(cx, |d, cx| d.place(at, window, cx, 0));
             return;
         }
-        let text = self.editor.read(cx).text().to_string();
+        // A deleted file's editor shows its `HEAD` text; the working tree has none.
+        let text = if file.deleted { String::new() } else { self.editor.read(cx).text().to_string() };
         let page = diff_page(file, base, text);
         diff.update(cx, |d, cx| d.show(page, at, window, cx));
         self.diff_generation = self.generation;
@@ -1303,7 +1311,14 @@ impl FilePane {
             let pos = state.cursor_position();
             let from_top = state.line_height().map_or(0.0, |lh| f64::from(pos.line) + state.scroll_y_f64() / f64::from(f32::from(lh)));
             self.diff_on = true;
-            let at = DiffPlace::Line { line: pos.line as usize, column: pos.character, from_top };
+            // A deleted file's editor shows the `HEAD` side, whose lines the
+            // (empty) working-tree side doesn't have: start at the change.
+            let deleted = self.file.as_ref().is_some_and(|f| f.deleted);
+            let at = if deleted {
+                DiffPlace::FirstChange
+            } else {
+                DiffPlace::Line { line: pos.line as usize, column: pos.character, from_top }
+            };
             self.refresh_diff(at, window, cx);
         }
         // The hidden side can't keep the keys.
@@ -1438,9 +1453,11 @@ fn diff_page(file: &ViewerConfig, base: &str, text: String) -> DiffPage {
         status.push_str(" · highlighting off (large file)");
     }
     let old_label = if base.is_empty() && !text.is_empty() { "HEAD (no file)" } else { "HEAD" };
+    let new_label = if file.deleted { "Working tree (deleted)" } else { "Working tree" };
     DiffPage {
         status,
         old_label: old_label.into(),
+        new_label: new_label.into(),
         language: file.language,
         old_text: base.to_owned(),
         new_text: text,
@@ -1454,8 +1471,9 @@ fn diff_page(file: &ViewerConfig, base: &str, text: String) -> DiffPage {
 /// What the diff pane shows for one file.
 struct DiffPage {
     status: String,
-    /// Header above the left side; the right one is always `Working tree`.
+    /// Headers above the two sides.
     old_label: String,
+    new_label: String,
     /// Highlighter id; `None` is plain text.
     language: Option<&'static str>,
     old_text: String,
@@ -1589,8 +1607,8 @@ impl DiffPane {
 
     /// Put `page` in both editors and place it.
     fn show(&mut self, page: DiffPage, at: DiffPlace, window: &mut Window, cx: &mut Context<Self>) {
-        let DiffPage { status, old_label, language, old_text, new_text, alignment } = page;
-        self.labels = [old_label.into(), "Working tree".into()];
+        let DiffPage { status, old_label, new_label, language, old_text, new_text, alignment } = page;
+        self.labels = [old_label.into(), new_label.into()];
         self.status = status.into();
         self.hunk_rows = alignment.hunk_rows;
         self.hunk_lines = alignment.hunk_lines;
@@ -1950,7 +1968,9 @@ pub struct DirView {
     trees: [Entity<TreeState>; 2],
     /// Which list is shown: `ALL_FILES` or `CHANGED_FILES`.
     mode: usize,
-    /// The change letter of each path in the changed list.
+    /// The change letter of each changed file, shown in both lists. Read in
+    /// the background when the window opens, then kept up to date by the
+    /// watcher and by showing the changed list.
     marks: Rc<std::collections::HashMap<String, char>>,
     /// Shown in place of the changed list when it's empty or git failed.
     changed_note: Option<SharedString>,
@@ -2300,8 +2320,8 @@ impl DirView {
     }
 
     /// Watch the directory, and the git directory when outside it, and keep
-    /// the window up to date: the open file, the All list, and the Changed
-    /// list while it is shown. git and file reads run off the main thread.
+    /// the window up to date: the open file, the All list, and the changed
+    /// files with their letters. git and file reads run off the main thread.
     fn watch(root: std::path::PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn_in(window, async move |this, cx| {
             let git_root = root.clone();
@@ -2314,8 +2334,19 @@ impl DirView {
                 .await;
             // Without a watcher the window works as before: R and ⌘0 refresh.
             let Ok((_watcher, mut events)) = watch::start(&root, git_dir.as_deref()) else { return };
+            let in_git = git_dir.is_some();
             if this.update(cx, |view, _| view.classifier.set_git(git_dir, ignored)).is_err() {
                 return;
+            }
+            // The change letters for the All list, off the main thread so a
+            // large repository doesn't hold up the window. The watcher is already
+            // running, so changes made meanwhile wait in `events`.
+            if in_git {
+                let Ok(load_changed) = this.update(cx, |view, _| view.load_changed.clone()) else { return };
+                let changed = cx.background_spawn(async move { load_changed() }).await;
+                if this.update(cx, |view, cx| view.apply_changed(changed, true, cx)).is_err() {
+                    return;
+                }
             }
             while let Some(first) = events.next().await {
                 cx.background_executor().timer(WATCH_DEBOUNCE).await;
@@ -2351,8 +2382,10 @@ impl DirView {
 
     /// Bring what `effect` names up to date, reading in the background.
     async fn catch_up(this: &WeakEntity<Self>, effect: watch::Effect, cx: &mut AsyncWindowContext) -> anyhow::Result<()> {
-        let (load, reload, load_changed, open, changed_shown) = this.update(cx, |view, _| {
-            (view.load.clone(), view.reload.clone(), view.load_changed.clone(), view.open.clone(), view.mode == CHANGED_FILES)
+        // Outside git there are no letters to keep up, only the list's note.
+        let (load, reload, load_changed, open, changed_wanted) = this.update(cx, |view, _| {
+            let wanted = view.mode == CHANGED_FILES || view.classifier.git_dir().is_some();
+            (view.load.clone(), view.reload.clone(), view.load_changed.clone(), view.open.clone(), wanted)
         })?;
         if effect.tree {
             let listing = cx.background_spawn(async move { reload() }).await;
@@ -2373,7 +2406,7 @@ impl DirView {
                 }
             }
         }
-        if effect.changed && changed_shown {
+        if effect.changed && changed_wanted {
             let changed = cx.background_spawn(async move { load_changed() }).await;
             this.update(cx, |view, cx| view.apply_changed(changed, true, cx))?;
         }
@@ -2624,7 +2657,7 @@ impl DirView {
 impl Render for DirView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let marks = if self.mode == CHANGED_FILES { self.marks.clone() } else { Rc::default() };
+        let marks = self.marks.clone();
         let view = cx.entity().downgrade();
         let rows = tree(&self.trees[self.mode], move |ix, entry, _, _, cx| {
             // The same box for both, so a file's name lines up with its sibling directories'.
@@ -2632,15 +2665,24 @@ impl Render for DirView {
                 let icon = if entry.is_expanded() { IconName::ChevronDown } else { IconName::ChevronRight };
                 d.child(Icon::new(icon).small().text_color(cx.theme().muted_foreground))
             });
-            let mark = marks.get(entry.item().id.as_ref()).map(|mark| {
+            let letter = marks.get(entry.item().id.as_ref()).copied();
+            let mark = letter.map(|mark| {
                 div().flex_none().pr_2().text_xs().text_color(cx.theme().muted_foreground).child(mark.to_string())
             });
+            // A deleted file is listed only to be looked at: dimmed and struck through.
+            let gone = letter == Some('D');
+            let name = div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .when(gone, |d| d.line_through().text_color(cx.theme().muted_foreground))
+                .child(entry.item().label.clone());
             let row = ListItem::new(ix).h(TREE_ROW_HEIGHT).py_0().pl(TREE_PADDING_LEFT + TREE_INDENT * entry.depth() as f32).child(
                 h_flex()
                     .gap_1p5()
                     .text_size(TREE_FONT_SIZE)
                     .child(marker)
-                    .child(div().flex_1().min_w_0().truncate().child(entry.item().label.clone()))
+                    .child(name)
                     .children(mark),
             );
             if entry.is_folder() {

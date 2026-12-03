@@ -201,6 +201,22 @@ pub fn head_text(path: &Path) -> Option<String> {
     file::decode(blob).ok().map(|(text, _)| text)
 }
 
+/// The `HEAD` version of a file that is gone from the working tree, decoded
+/// like a file on disk: the text and whether decoding was lossy. `None` if
+/// `HEAD` doesn't have it, or it can't be shown (binary, too large). Works
+/// when its directory is gone too.
+pub fn deleted_text(path: &Path) -> Option<(String, bool)> {
+    // Ask from the nearest directory that still exists; `HEAD:./` is
+    // relative to it.
+    let dir = path.ancestors().skip(1).find(|dir| dir.is_dir())?;
+    let rel: Vec<_> = path.strip_prefix(dir).ok()?.components().map(|c| c.as_os_str().to_str()).collect::<Option<_>>()?;
+    let blob = git(dir, &["cat-file", "blob", &format!("HEAD:./{}", rel.join("/"))]).ok()?;
+    if blob.len() as u64 > file::MAX_BYTES {
+        return None;
+    }
+    file::decode(blob).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,6 +336,26 @@ mod tests {
         assert_eq!(head_text(&root.join("new.rs")).as_deref(), Some(""));
         // Ignored: no marks at all.
         assert_eq!(head_text(&root.join("out.log")), None);
+    }
+
+    #[test]
+    fn deleted_text_reads_head() {
+        let Some(repo) = Repo::new("deleted") else { return };
+        let root = &repo.0;
+        std::fs::create_dir_all(root.join("gone/deeper")).unwrap();
+        repo.write("a.rs", b"one\r\ntwo\n");
+        repo.write("gone/deeper/b.rs", b"bee\n");
+        repo.commit();
+        std::fs::remove_file(root.join("a.rs")).unwrap();
+        std::fs::remove_dir_all(root.join("gone")).unwrap();
+        assert_eq!(deleted_text(&root.join("a.rs")), Some(("one\ntwo\n".to_string(), false)));
+        // Its whole directory is gone.
+        assert_eq!(deleted_text(&root.join("gone/deeper/b.rs")), Some(("bee\n".to_string(), false)));
+        // Staged with `git rm`: HEAD still has it.
+        repo.run(&["rm", "-q", "--cached", "a.rs"]).unwrap();
+        assert!(deleted_text(&root.join("a.rs")).is_some());
+        // Never committed.
+        assert_eq!(deleted_text(&root.join("never.rs")), None);
     }
 
     #[test]
