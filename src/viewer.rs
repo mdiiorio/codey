@@ -268,6 +268,9 @@ pub fn run(first: Option<DirConfig>, memory: Memory, script: Script, mode: Mode)
     app.run(move |cx| {
         gpui_kit::init(cx);
         fix_cpp_highlights();
+        // Show scrollbars whenever the content overflows, whatever the macOS
+        // "Show scroll bars" setting says (gpui-component follows it by default).
+        Theme::set_scrollbar_mode(gpui_kit::base::ScrollbarMode::Always, cx);
         pick_fonts(cx);
         bind_keys(cx);
         set_menus(cx);
