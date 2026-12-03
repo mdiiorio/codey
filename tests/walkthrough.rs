@@ -164,8 +164,19 @@ fn bands(image: &RgbaImage) -> Vec<(u32, u32)> {
             runs.push((start as u32, (y - start) as u32));
         }
     }
+    // The status bar is one band, though the breadcrumb's text can cross the
+    // column and split it.
+    let bar = image.height() - STATUS_BAR_HEIGHT;
+    if let Some(first) = runs.iter().position(|&(top, _)| top >= bar) {
+        let top = runs[first].0;
+        runs.truncate(first);
+        runs.push((top, image.height() - top));
+    }
     runs
 }
+
+/// Rows at the bottom of the window taken by the status bar, at most.
+const STATUS_BAR_HEIGHT: u32 = 30;
 
 /// The current-line highlight: the band that doesn't touch the top or bottom
 /// edge (status bar, find bar). Returns its top and height.
@@ -300,6 +311,34 @@ fn go_to_symbol_lists_and_jumps_to_symbols() {
     let closed_again = shot("closed_again");
     assert!(panel(&closed_again) == panel(&jumped), "Escape after the swap left the panel drawn");
     assert_eq!(current_line(&closed_again, "closed_again"), (top, line_height), "the file lost the keys");
+}
+
+#[test]
+fn breadcrumb_follows_the_cursor() {
+    let out = out_dir("walkthrough-breadcrumb");
+    let run = codey(&[
+        "tests/walkthrough/sample.rs",
+        "--script",
+        "tests/walkthrough/breadcrumb.txt",
+        "--script-out",
+        out.to_str().unwrap(),
+    ]);
+    let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
+    assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+    for line in results.lines() {
+        assert!(line.contains("-> ok"), "{results}");
+    }
+    // The right end of the status bar, where the breadcrumb goes.
+    let crumb = |name: &str| {
+        let image = image::open(out.join(format!("{name}.png"))).unwrap().to_rgba8();
+        let (w, h) = (image.width(), image.height());
+        image::imageops::crop_imm(&image, w - 500, h - 24, 500, 24).to_image()
+    };
+    let (top, on_struct, on_impl, in_method) = (crumb("top"), crumb("struct"), crumb("impl"), crumb("method"));
+    assert!(distinct_colours(&top) < 4, "a breadcrumb on line 1, a comment");
+    assert!(distinct_colours(&on_struct) > 4, "no breadcrumb on `pub struct Shape10`");
+    assert!(on_impl != on_struct, "the breadcrumb didn't change at the impl");
+    assert!(in_method != on_impl, "the breadcrumb didn't change inside area()");
 }
 
 #[test]

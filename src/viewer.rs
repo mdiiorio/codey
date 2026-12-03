@@ -2004,6 +2004,12 @@ pub struct DirView {
     /// Files opened in this window, most recent first.
     recent: Vec<SharedString>,
     quick_open: Option<QuickOpenPanel>,
+    /// Reading the shown file's symbols, for the file `generation` given.
+    symbols_reading: Option<(u64, Task<()>)>,
+    /// The symbol the cursor is in, for the status bar (`impl Viewer › open`).
+    breadcrumb: SharedString,
+    /// The file generation and cursor line `breadcrumb` is for.
+    breadcrumb_at: Option<(u64, u32)>,
     /// The listed directory, canonical.
     root: std::path::PathBuf,
     /// Sorts what the watcher reports against what the window shows.
@@ -2044,7 +2050,9 @@ impl DirView {
         let all = cx.new(|cx| TreeState::new(cx).items(items));
         let changed_tree = cx.new(|cx| TreeState::new(cx));
         let trees = [all, changed_tree];
-        let (pane, subscriptions) = FilePane::new(window, cx, |this: &mut Self| &mut this.pane);
+        let (pane, mut subscriptions) = FilePane::new(window, cx, |this: &mut Self| &mut this.pane);
+        // The breadcrumb follows the cursor.
+        subscriptions.push(cx.observe_in(&pane.editor, window, |this, _, _, cx| this.refresh_breadcrumb(cx)));
         // Arrow keys work immediately, starting from the first row.
         trees[ALL_FILES].update(cx, |tree, cx| tree.set_selected_index(Some(0), cx));
 
@@ -2071,6 +2079,9 @@ impl DirView {
             files,
             recent: Vec::new(),
             quick_open: None,
+            symbols_reading: None,
+            breadcrumb: SharedString::default(),
+            breadcrumb_at: None,
             _watch: Self::watch(root.clone(), window, cx),
             root,
             classifier,
@@ -2459,6 +2470,8 @@ impl DirView {
                 return cx.notify();
             }
         }
+        self.read_symbols(window, cx);
+        self.refresh_breadcrumb(cx);
         self.show_file_title(window, cx);
         cx.notify();
     }
@@ -2514,6 +2527,10 @@ impl DirView {
         self.recent.insert(0, id.clone());
         self.recent.truncate(MAX_RECENT);
         self.open = Some(id);
+        if self.message.is_none() {
+            self.read_symbols(window, cx);
+        }
+        self.refresh_breadcrumb(cx);
         cx.notify();
     }
 
@@ -2602,52 +2619,97 @@ impl DirView {
         self.show_panel(view, false, window, cx);
     }
 
-    /// ⌘R: list the shown file's symbols, read in the background the first
-    /// time, or give the list the keys again if it is shown.
+    /// ⌘R: list the shown file's symbols, or give the list the keys again
+    /// if it is shown. They are read when the file is shown; if that hasn't
+    /// finished, the list fills in when it does.
     fn go_to_symbol(&mut self, _: &GoToSymbol, window: &mut Window, cx: &mut Context<Self>) {
         if !self.showing_file() || self.refocus_panel(true, window, cx) {
             return;
         }
-        let Some(file) = &self.pane.file else { return };
-        let generation = self.pane.generation;
-        let mut read = None;
-        let list = if file.highlighting_off {
-            quick_open::Symbols::Unavailable("No symbols: the file is too large".into())
-        } else if let Some(lang) = file
-            .language
-            .map(|lang| symbols::language_for(lang, self.open.as_deref().unwrap_or("")))
-            .filter(|lang| symbols::supported(lang))
-        {
-            match &self.pane.symbols {
-                Some((g, found)) if *g == generation => quick_open::Symbols::Ready(found.clone()),
+        let list = match self.symbol_language() {
+            Err(why) => quick_open::Symbols::Unavailable(why),
+            Ok(_) => match &self.pane.symbols {
+                Some((g, found)) if *g == self.pane.generation => quick_open::Symbols::Ready(found.clone()),
                 _ => {
-                    read = Some(lang);
+                    self.read_symbols(window, cx);
                     quick_open::Symbols::Loading
                 }
-            }
-        } else {
-            quick_open::Symbols::Unavailable(format!("No symbols for {}", file.language_display).into())
+            },
         };
         let cursor_line = self.pane.editor.read(cx).cursor_position().line;
         let view = cx.new(|cx| QuickOpen::symbols(list, cursor_line, window, cx));
         self.show_panel(view, true, window, cx);
-        if let Some(lang) = read {
-            let text = self.pane.editor.read(cx).text().to_string();
-            cx.spawn_in(window, async move |this, cx| {
-                let found = cx.background_spawn(async move { symbols::extract(lang, &text).unwrap_or_default() }).await;
-                let found = Rc::new(found);
-                let _ = this.update_in(cx, |this, window, cx| {
-                    // The file may have changed or been swapped meanwhile.
-                    if this.pane.generation != generation {
-                        return;
-                    }
-                    this.pane.symbols = Some((generation, found.clone()));
-                    if let Some(panel) = this.quick_open.as_ref().filter(|p| p.symbols) {
-                        panel.view.update(cx, |q, cx| q.set_symbols(quick_open::Symbols::Ready(found), window, cx));
-                    }
-                });
-            })
-            .detach();
+    }
+
+    /// The language to read the shown file's symbols as, or why it has none.
+    fn symbol_language(&self) -> Result<&'static str, SharedString> {
+        let Some(file) = &self.pane.file else { return Err("No file".into()) };
+        if file.highlighting_off {
+            return Err("No symbols: the file is too large".into());
+        }
+        file.language
+            .map(|lang| symbols::language_for(lang, self.open.as_deref().unwrap_or("")))
+            .filter(|lang| symbols::supported(lang))
+            .ok_or_else(|| format!("No symbols for {}", file.language_display).into())
+    }
+
+    /// Read the shown file's symbols in the background, for the breadcrumb
+    /// and ⌘R, unless they are read or being read already. Called whenever
+    /// a file is shown or read again.
+    fn read_symbols(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let generation = self.pane.generation;
+        let current = |g: Option<u64>| g == Some(generation);
+        if current(self.pane.symbols.as_ref().map(|(g, _)| *g)) || current(self.symbols_reading.as_ref().map(|(g, _)| *g)) {
+            return;
+        }
+        let Ok(lang) = self.symbol_language() else {
+            self.symbols_reading = None;
+            self.refresh_breadcrumb(cx);
+            return;
+        };
+        let text = self.pane.editor.read(cx).text().to_string();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let found = cx.background_spawn(async move { symbols::extract(lang, &text).unwrap_or_default() }).await;
+            let found = Rc::new(found);
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.symbols_reading = None;
+                // Another file, or this one read again, replaced it meanwhile.
+                if this.pane.generation != generation {
+                    return;
+                }
+                this.pane.symbols = Some((generation, found.clone()));
+                if let Some(panel) = this.quick_open.as_ref().filter(|p| p.symbols) {
+                    panel.view.update(cx, |q, cx| q.set_symbols(quick_open::Symbols::Ready(found), window, cx));
+                }
+                this.refresh_breadcrumb(cx);
+            });
+        });
+        // Replacing an older read drops (cancels) it.
+        self.symbols_reading = Some((generation, task));
+    }
+
+    /// Point the breadcrumb at the symbol the editor's cursor is in. Cheap
+    /// unless the cursor changed lines.
+    fn refresh_breadcrumb(&mut self, cx: &mut Context<Self>) {
+        let line = self.pane.editor.read(cx).cursor_position().line;
+        let key = (self.pane.generation, line);
+        if self.breadcrumb_at == Some(key) {
+            return;
+        }
+        let crumb: SharedString = match &self.pane.symbols {
+            Some((g, found)) if *g == self.pane.generation && self.showing_file() => {
+                self.breadcrumb_at = Some(key);
+                symbols::at_line(found, line).map(|s| s.path().into()).unwrap_or_default()
+            }
+            // Not read yet: try again when they are.
+            _ => {
+                self.breadcrumb_at = None;
+                SharedString::default()
+            }
+        };
+        if crumb != self.breadcrumb {
+            self.breadcrumb = crumb;
+            cx.notify();
         }
     }
 
@@ -2885,7 +2947,16 @@ impl Render for DirView {
                         .child(resizable_panel().child(v_flex().size_full().child(file))),
                 ),
             )
-            .child(StatusBar::new().left(div().text_xs().child(self.status.clone())))
+            .child({
+                let bar = StatusBar::new().left(div().flex_none().text_xs().child(self.status.clone()));
+                // The editor's cursor isn't the diff pane's, so the breadcrumb
+                // shows with the editor only.
+                if self.breadcrumb.is_empty() || self.pane.showing_diff() {
+                    bar
+                } else {
+                    bar.right(div().min_w_0().truncate().text_xs().child(self.breadcrumb.clone()))
+                }
+            })
             .children(quick_open)
     }
 }

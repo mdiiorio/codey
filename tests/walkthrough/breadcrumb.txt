@@ -1,0 +1,18 @@
+# The status bar's breadcrumb on sample.rs. Run by tests/walkthrough.rs,
+# which checks each shot.
+wait 1
+shot top        # line 1, a comment: no breadcrumb
+key cmd-r
+type Shape10
+key enter
+wait 0.3
+shot struct     # on `pub struct Shape10`: "Shape10"
+key j
+key j
+key j
+key j
+shot impl       # on `impl Shape for Shape10`: "impl Shape for Shape10"
+key j
+key j
+shot method     # inside area(): "impl Shape for Shape10 › area"
+quit

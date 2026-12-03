@@ -9,7 +9,7 @@
 //! turned off.
 
 use std::collections::HashMap;
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use tree_sitter::{Language, Node, Parser, Query, QueryCursor, StreamingIterator};
@@ -90,6 +90,35 @@ pub struct Symbol {
     /// The symbols it is inside, outermost first, joined with ` › `
     /// (`impl Viewer`, `Outer › Inner`); empty at the top level.
     pub scope: String,
+    /// The 0-based lines it covers, its body included (a Markdown heading's
+    /// section, up to the next heading of its level or above).
+    pub lines: RangeInclusive<u32>,
+}
+
+impl Symbol {
+    /// How it reads in a breadcrumb or a scope: `impl Viewer`, `open_file`.
+    pub fn label(&self) -> String {
+        match self.kind {
+            Kind::Impl => format!("impl {}", self.name),
+            Kind::Extension => format!("extension {}", self.name),
+            _ => self.name.clone(),
+        }
+    }
+
+    /// Its scope and label: `impl Viewer › open_file`.
+    pub fn path(&self) -> String {
+        if self.scope.is_empty() { self.label() } else { format!("{}{SCOPE_SEPARATOR}{}", self.scope, self.label()) }
+    }
+}
+
+/// The innermost symbol covering 0-based `line`, for the breadcrumb: the one
+/// with the fewest lines, the later one on a tie. `symbols` are as `extract`
+/// returns them.
+pub fn at_line(symbols: &[Symbol], line: u32) -> Option<&Symbol> {
+    symbols
+        .iter()
+        .filter(|s| s.lines.contains(&line))
+        .min_by_key(|s| (s.lines.end() - s.lines.start(), std::cmp::Reverse(*s.lines.start())))
 }
 
 /// Separates the levels of a symbol's scope.
@@ -235,6 +264,8 @@ struct Found {
     name_start: usize,
     /// The definition's bytes, for nesting.
     range: Range<usize>,
+    /// The lines the symbol covers.
+    lines: RangeInclusive<u32>,
     pattern: usize,
     /// A qualifier written in the code (`Foo::bar` in C++).
     qualifier: Option<String>,
@@ -295,6 +326,7 @@ pub fn extract(id: &str, text: &str) -> Option<Vec<Symbol>> {
             line: name_node.start_position().row as u32,
             name_start: name_node.start_byte(),
             range: node.byte_range(),
+            lines: extent(node, name_node, kind),
             pattern: m.pattern_index,
             qualifier,
         });
@@ -344,11 +376,56 @@ pub fn extract(id: &str, text: &str) -> Option<Vec<Symbol>> {
             scope.extend(found[i].qualifier.clone());
         }
         found[i].kind = kind;
-        symbols.push((found[i].name_start, Symbol { name: found[i].name.clone(), kind, line: found[i].line, scope: scope.join(SCOPE_SEPARATOR) }));
+        let f = &found[i];
+        let symbol = Symbol { name: f.name.clone(), kind, line: f.line, scope: scope.join(SCOPE_SEPARATOR), lines: f.lines.clone() };
+        symbols.push((f.name_start, symbol));
         open.push((range.end, i));
     }
     symbols.sort_by_key(|(start, _)| *start);
-    Some(symbols.into_iter().map(|(_, s)| s).collect())
+    let mut symbols: Vec<Symbol> = symbols.into_iter().map(|(_, s)| s).collect();
+    // A heading's section runs to the next heading of its level or above.
+    let last_line = text.lines().count().saturating_sub(1) as u32;
+    for i in 0..symbols.len() {
+        if let Kind::Heading(level) = symbols[i].kind {
+            let end = symbols[i + 1..]
+                .iter()
+                .find(|s| matches!(s.kind, Kind::Heading(l) if l <= level))
+                .map_or(last_line, |next| next.line.saturating_sub(1));
+            symbols[i].lines = symbols[i].line..=end.max(symbols[i].line);
+        }
+    }
+    Some(symbols)
+}
+
+/// The lines a definition covers. Usually its node's, but C and C++ capture a
+/// function's declarator (`area(int x)`), not the definition with its body,
+/// and Swift's class and protocol patterns capture the whole type for each
+/// member.
+fn extent(def: Node, name: Node, kind: Kind) -> RangeInclusive<u32> {
+    let mut node = def;
+    if def.kind() == "function_declarator" {
+        let mut up = def;
+        while let Some(parent) = up.parent() {
+            up = parent;
+            if matches!(up.kind(), "function_definition" | "declaration" | "field_declaration") {
+                node = up;
+                break;
+            }
+            if !up.kind().ends_with("declarator") {
+                break;
+            }
+        }
+    } else if matches!(def.kind(), "class_declaration" | "protocol_declaration") && !kind.holds_methods() {
+        let mut up = name;
+        while let Some(parent) = up.parent() {
+            up = parent;
+            if up.kind().ends_with("_declaration") {
+                node = up;
+                break;
+            }
+        }
+    }
+    node.start_position().row as u32..=node.end_position().row as u32
 }
 
 /// A C or C++ "function" that is really a macro invocation the grammar
@@ -693,6 +770,53 @@ class Panel {
             ]
         );
         assert_eq!(outline("c", "struct point { int x; int *next; };\n"), ["struct point @0", "field x @0 [point]", "field next @0 [point]"]);
+    }
+
+    /// The breadcrumb for each 0-based line of `text`.
+    fn crumbs(id: &str, text: &str) -> Vec<String> {
+        let symbols = extract(id, text).expect("supported");
+        (0..text.lines().count() as u32).map(|line| at_line(&symbols, line).map(Symbol::path).unwrap_or_default()).collect()
+    }
+
+    #[test]
+    fn breadcrumb_follows_the_innermost_symbol() {
+        let rust = "\
+use x;
+impl Viewer {
+    fn open(&self) {
+        let a = 1;
+    }
+}
+fn main() {}
+";
+        assert_eq!(crumbs("rust", rust), ["", "impl Viewer", "impl Viewer › open", "impl Viewer › open", "impl Viewer › open", "impl Viewer", "main"]);
+
+        // C++ captures the declarator; the body counts too. An out-of-line
+        // method is scoped by its qualifier.
+        let cpp = "\
+class Unit {
+  int Hp;
+  void Tick();
+};
+void Unit::Tick()
+{
+  Hp--;
+}
+";
+        assert_eq!(crumbs("cpp", cpp), ["Unit", "Unit › Hp", "Unit › Tick", "Unit", "Unit › Tick", "Unit › Tick", "Unit › Tick", "Unit › Tick"]);
+
+        // Swift's class pattern spans the class; each method covers its own lines.
+        let swift = "\
+class Box {
+    func a() {
+    }
+    func b() {}
+}
+";
+        assert_eq!(crumbs("swift", swift), ["Box", "Box › a", "Box › a", "Box › b", "Box"]);
+
+        let md = "# Top\n\ntext\n## Sub\nmore\n# Next\n";
+        assert_eq!(crumbs("markdown", md), ["Top", "Top", "Top", "Top › Sub", "Top › Sub", "Next"]);
     }
 
     #[test]
