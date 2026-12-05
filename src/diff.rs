@@ -273,9 +273,6 @@ pub fn step(lines: &[usize], from: usize, down: bool) -> Option<usize> {
     if down { lines.iter().copied().find(|&l| l > from) } else { lines.iter().rev().copied().find(|&l| l < from) }
 }
 
-/// The changes from `old` to `new` as gutter marks on `new`: lines added,
-/// lines modified (a change with lines on both sides), and places where lines
-/// were removed.
 /// The marks for a deleted file shown as its `HEAD` text: all of it removed,
 /// as one change. An empty file gets the short mark of a removal.
 pub fn removed_marks(text: &str) -> Vec<Mark> {
@@ -283,6 +280,9 @@ pub fn removed_marks(text: &str) -> Vec<Mark> {
     vec![Mark { kind, bytes: 0..text.len() }]
 }
 
+/// The changes from `old` to `new` as gutter marks on `new`: lines added,
+/// lines modified (a change with lines on both sides), and places where lines
+/// were removed.
 pub fn gutter_marks(old: &str, new: &str) -> Vec<Mark> {
     let diff = TextDiff::configure()
         .algorithm(Algorithm::Myers)
@@ -540,10 +540,10 @@ mod tests {
         let mut oi = 0;
         let mut ni = 0;
         for (o, n) in lo.iter().zip(&ln) {
-            if let (Some(o), Some(n)) = (o, n) {
-                if !a.old.is_changed(oi) && !a.new.is_changed(ni) {
-                    assert_eq!(o, n, "unchanged lines out of step");
-                }
+            if let (Some(o), Some(n)) = (o, n)
+                && !a.old.is_changed(oi) && !a.new.is_changed(ni)
+            {
+                assert_eq!(o, n, "unchanged lines out of step");
             }
             oi += usize::from(o.is_some());
             ni += usize::from(n.is_some());

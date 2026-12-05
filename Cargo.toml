@@ -25,6 +25,7 @@ gpui-kit = { version = "=0.12.0", features = [
   "tree-sitter-css",
   "tree-sitter-make",
   "tree-sitter-cmake",
+  "tree-sitter-ruby",
 ] }
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"

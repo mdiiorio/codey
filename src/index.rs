@@ -6,6 +6,7 @@
 //! changed since the old one, on several threads.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -168,9 +169,10 @@ fn parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> Option<R> + Sync
     })
 }
 
-/// The identifier around byte `at` of `line`: letters, digits and `_`.
+/// The byte range of the identifier around byte `at` of `line`: letters,
+/// digits and `_`.
 /// `at` may be just past its end, as a cursor after a word is.
-pub fn identifier_at(line: &str, at: usize) -> Option<&str> {
+pub fn identifier_at(line: &str, at: usize) -> Option<Range<usize>> {
     let is_ident = |c: char| c.is_alphanumeric() || c == '_';
     let at = at.min(line.len());
     if !line.is_char_boundary(at) {
@@ -180,7 +182,7 @@ pub fn identifier_at(line: &str, at: usize) -> Option<&str> {
     let end = line[at..].char_indices().find(|&(_, c)| !is_ident(c)).map_or(line.len(), |(i, _)| at + i);
     let word = &line[start..end];
     // A number isn't a name.
-    (!word.is_empty() && !word.starts_with(|c: char| c.is_ascii_digit())).then_some(word)
+    (!word.is_empty() && !word.starts_with(|c: char| c.is_ascii_digit())).then_some(start..end)
 }
 
 #[cfg(test)]
@@ -250,18 +252,22 @@ mod tests {
         assert_eq!(out, items.iter().filter(|&&i| i % 3 != 0).map(|i| i * 2).collect::<Vec<_>>());
     }
 
+    fn word_at(line: &str, at: usize) -> Option<&str> {
+        identifier_at(line, at).map(|range| &line[range])
+    }
+
     #[test]
     fn identifier_under_the_cursor() {
         let line = "    let total = self.sum_of(items[0]) + 42;";
-        assert_eq!(identifier_at(line, 10), Some("total")); // start
-        assert_eq!(identifier_at(line, 12), Some("total")); // middle
-        assert_eq!(identifier_at(line, 13), Some("total")); // just past the end
-        assert_eq!(identifier_at(line, 22), Some("sum_of"));
-        assert_eq!(identifier_at(line, 40), None); // 42
-        assert_eq!(identifier_at(line, 2), None); // indentation
-        assert_eq!(identifier_at("Größe = 1", 4), Some("Größe"));
-        assert_eq!(identifier_at("Größe", 3), None); // inside `ö`
-        assert_eq!(identifier_at("", 0), None);
+        assert_eq!(word_at(line, 10), Some("total")); // start
+        assert_eq!(word_at(line, 12), Some("total")); // middle
+        assert_eq!(word_at(line, 13), Some("total")); // just past the end
+        assert_eq!(word_at(line, 22), Some("sum_of"));
+        assert_eq!(word_at(line, 40), None); // 42
+        assert_eq!(word_at(line, 2), None); // indentation
+        assert_eq!(word_at("Größe = 1", 4), Some("Größe"));
+        assert_eq!(word_at("Größe", 3), None); // inside `ö`
+        assert_eq!(word_at("", 0), None);
     }
 
     /// `cargo test --release large_repository -- --ignored --nocapture`, with

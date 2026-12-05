@@ -100,6 +100,8 @@ fn git_path() -> &'static OsStr {
 fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
     let out = Command::new("git")
         .env("PATH", git_path())
+        // Never take `index.lock` (to refresh the index) under the user's own git commands.
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(dir)
         .args(["-c", "core.quotepath=off", "-c", "diff.relative=false"])

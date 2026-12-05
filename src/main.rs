@@ -175,18 +175,14 @@ fn rewrite_plus_line(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> 
 /// Apply the `path:N` rule: it only applies when the whole argument doesn't
 /// exist but the part before the colon does.
 fn resolve_target(arg: &Path, exists: impl Fn(&Path) -> bool) -> Target {
-    if !exists(arg) {
-        if let Some(s) = arg.to_str() {
-            if let Some((head, tail)) = s.rsplit_once(':') {
-                if !head.is_empty() && !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
-                    if let Ok(n) = tail.parse::<u32>() {
-                        if n > 0 && exists(Path::new(head)) {
-                            return Target { path: PathBuf::from(head), line: Some(n) };
-                        }
-                    }
-                }
-            }
-        }
+    if !exists(arg)
+        && let Some(s) = arg.to_str()
+        && let Some((head, tail)) = s.rsplit_once(':')
+        && !head.is_empty() && !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(n) = tail.parse::<u32>()
+        && n > 0 && exists(Path::new(head))
+    {
+        return Target { path: PathBuf::from(head), line: Some(n) };
     }
     Target { path: arg.to_path_buf(), line: None }
 }

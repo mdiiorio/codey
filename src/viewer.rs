@@ -1,5 +1,15 @@
-//! The GPUI window: one read-only code editor plus a status bar, two side by
-//! side for a diff, or a file tree beside one for a directory.
+//! Everything that touches GPUI, apart from quick open and the walkthrough
+//! runner. In file order:
+//!
+//! - the app: `run`, the registry of open windows, saving window frames and
+//!   the session, menus and key bindings;
+//! - what the editors share: `new_editor`, change marks and F7, vi scrolling
+//!   and word motions, fonts and theme, the block cursor and the canvases
+//!   painted over an editor;
+//! - `FilePane`: one file in a read-only editor, or its diff in its place;
+//! - `DiffPane`: old and new side by side, padded level and scrolled together;
+//! - `DirView`: a window's root view, the file tree beside a `FilePane`, with
+//!   the status bar, quick open, go to definition, history and the watcher.
 
 use std::ops::Range;
 use std::rc::Rc;
@@ -541,11 +551,11 @@ fn open_dir_window(
     };
     let (mut bounds, display_id) = window_bounds(&frames, kind, window_size, cx);
     let others = cx.global::<Windows>().open.len();
-    if others > 0 && !own {
-        if let WindowBounds::Windowed(b) = &mut bounds {
-            let step = px(CASCADE * (others % 8) as f32);
-            b.origin = point(b.origin.x + step, b.origin.y + step);
-        }
+    if others > 0 && !own
+        && let WindowBounds::Windowed(b) = &mut bounds
+    {
+        let step = px(CASCADE * (others % 8) as f32);
+        b.origin = point(b.origin.x + step, b.origin.y + step);
     }
     cx.global_mut::<Windows>().tree_width = saved.tree_width;
     let options = WindowOptions {
@@ -838,6 +848,11 @@ fn push_place(history: &mut Vec<Place>, place: Place) {
     }
 }
 
+/// A pixel length as the `f64` the editor's scroll offsets use.
+fn px_f64(px: Pixels) -> f64 {
+    f64::from(f32::from(px))
+}
+
 /// Put the cursor on `row` (0-based), placed near the top like a `--line`
 /// target.
 fn place_line(editor: &Entity<EditorState>, row: u32, window: &mut Window, cx: &mut App) {
@@ -847,7 +862,7 @@ fn place_line(editor: &Entity<EditorState>, row: u32, window: &mut Window, cx: &
     editor.update(cx, |state, cx| {
         state.set_cursor_position(Position::new(row, 0), window, cx);
         let top = row.saturating_sub(LINE_CONTEXT_ABOVE) as f64;
-        state.set_scroll_y_f64(-top * f64::from(f32::from(line_height)), cx);
+        state.set_scroll_y_f64(-top * px_f64(line_height), cx);
     });
 }
 
@@ -865,11 +880,11 @@ enum ViScroll {
 fn vi_scroll(editor: &Entity<EditorState>, cmd: ViScroll, window: &mut Window, cx: &mut App) {
     editor.update(cx, |state, cx| {
         let Some(line_height) = state.line_height() else { return };
-        let line_height = f64::from(f32::from(line_height));
+        let line_height = px_f64(line_height);
         let (lines, down, move_cursor) = match cmd {
             ViScroll::Line { down } => (1, down, false),
             ViScroll::HalfPage { down } => {
-                let viewport = f64::from(f32::from(state.input_bounds().size.height));
+                let viewport = px_f64(state.input_bounds().size.height);
                 (((viewport / line_height) / 2.0).floor().max(1.0) as u32, down, true)
             }
         };
@@ -893,7 +908,7 @@ fn vi_scroll(editor: &Entity<EditorState>, cmd: ViScroll, window: &mut Window, c
 /// off at the edge counts as visible; the editor then scrolls it fully into
 /// view, which lines the rows up with that edge for the next press.
 fn pin_cursor_on_screen(state: &mut EditorState, line_height: f64, window: &mut Window, cx: &mut Context<EditorState>) {
-    let viewport = f64::from(f32::from(state.input_bounds().size.height));
+    let viewport = px_f64(state.input_bounds().size.height);
     let top = -state.scroll_y_f64();
     let pos = state.cursor_position();
     let last_line = state.text().lines_len().saturating_sub(1);
@@ -1246,9 +1261,9 @@ fn wrap_marks(editor: Entity<EditorState>) -> Canvas<()> {
                 if rows == 0 || map.wrap_row_count() <= map.buffer_line_count() {
                     return;
                 }
-                let lh = f64::from(f32::from(line_height));
+                let lh = px_f64(line_height);
                 let first_row = ((-state.scroll_y_f64() / lh).floor().max(0.0) as usize).min(rows - 1);
-                let last_row = (first_row + (f64::from(f32::from(bounds.size.height)) / lh).ceil() as usize + 1).min(rows - 1);
+                let last_row = (first_row + (px_f64(bounds.size.height) / lh).ceil() as usize + 1).min(rows - 1);
                 let lines = map.display_row_to_buffer_line(first_row)..=map.display_row_to_buffer_line(last_row);
                 let mut marks = Vec::new();
                 for line in lines {
@@ -1465,7 +1480,7 @@ impl FilePane {
         };
         let same_text = {
             let text = self.editor.read(cx).text();
-            text.len() == config.text.len() && text.to_string() == config.text
+            text.len() == config.text.len() && *text == config.text
         };
         if same_text && old.base == config.base && old.deleted == config.deleted {
             // Touched, or written with the same bytes.
@@ -1500,10 +1515,10 @@ impl FilePane {
         self.marks.show(&self.editor, config.marks.as_deref(), cx);
         self.file = Some(config);
         self.generation += 1;
-        if let Some((line, column, from_top)) = diff_at {
-            if self.has_diff() {
-                self.refresh_diff(DiffPlace::Line { line, column, from_top }, window, cx);
-            }
+        if let Some((line, column, from_top)) = diff_at
+            && self.has_diff()
+        {
+            self.refresh_diff(DiffPlace::Line { line, column, from_top }, window, cx);
         }
         true
     }
@@ -1539,7 +1554,7 @@ impl FilePane {
         } else {
             let state = self.editor.read(cx);
             let pos = state.cursor_position();
-            let from_top = state.line_height().map_or(0.0, |lh| f64::from(pos.line) + state.scroll_y_f64() / f64::from(f32::from(lh)));
+            let from_top = state.line_height().map_or(0.0, |lh| f64::from(pos.line) + state.scroll_y_f64() / px_f64(lh));
             self.diff_on = true;
             // A deleted file's editor shows the `HEAD` side, whose lines the
             // (empty) working-tree side doesn't have: start at the change.
@@ -1584,7 +1599,7 @@ impl FilePane {
                 let pos = state.cursor_position();
                 // Rows, not lines: a soft-wrapped line above takes several.
                 let row = state.display_map().buffer_line_to_display_row(pos.line as usize) as f64;
-                let from_top = state.line_height().map_or(0.0, |lh| row + state.scroll_y_f64() / f64::from(f32::from(lh)));
+                let from_top = state.line_height().map_or(0.0, |lh| row + state.scroll_y_f64() / px_f64(lh));
                 (pos.line as usize, pos.character, from_top)
             }
         }
@@ -1698,7 +1713,7 @@ fn place_at<V: 'static>(
         // Rows, not lines: a soft-wrapped line above takes several.
         let row = state.display_map().buffer_line_to_display_row(line) as f64;
         let top = (row - from_top).max(0.0);
-        state.set_scroll_y_f64(-top * f64::from(f32::from(line_height)), cx);
+        state.set_scroll_y_f64(-top * px_f64(line_height), cx);
     });
 }
 
@@ -1798,11 +1813,11 @@ impl LineDecorationProvider for SideDecorations {
                 LineDecoration::new(row).with_background(color)
             })
             .collect();
-        if let Some(line) = cursor.filter(|l| rows.contains(l) && !out.iter().any(|d| d.row() == *l)) {
-            if let Some(band) = theme.highlight_theme.style.editor_active_line {
-                out.push(LineDecoration::new(line).with_background(band));
-                out.sort_by_key(|d| d.row());
-            }
+        if let Some(line) = cursor.filter(|l| rows.contains(l) && !out.iter().any(|d| d.row() == *l))
+            && let Some(band) = theme.highlight_theme.style.editor_active_line
+        {
+            out.push(LineDecoration::new(line).with_background(band));
+            out.sort_by_key(|d| d.row());
         }
         out
     }
@@ -1975,7 +1990,7 @@ impl DiffPane {
             }
             return;
         };
-        let line_height = f64::from(f32::from(line_height));
+        let line_height = px_f64(line_height);
         let top = match at {
             DiffPlace::FirstChange | DiffPlace::LastChange => {
                 let hunk_rows = diff_layout(&self.alignment, &self.editors, cx).hunk_rows;
@@ -2032,7 +2047,7 @@ impl DiffPane {
         let row = self.row_of(side, pos.line as usize, cx);
         let line = if side == 1 { pos.line as usize } else { self.line_at(1, row, cx) };
         let state = self.editors[1].read(cx);
-        let from_top = state.line_height().map_or(0.0, |lh| row as f64 + state.scroll_y_f64() / f64::from(f32::from(lh)));
+        let from_top = state.line_height().map_or(0.0, |lh| row as f64 + state.scroll_y_f64() / px_f64(lh));
         (line, pos.character, from_top)
     }
 
@@ -2116,8 +2131,8 @@ impl DiffPane {
         let state = self.editors[1].read(cx);
         // Before the first layout, don't move on to another file either.
         let Some(line_height) = state.line_height() else { return true };
-        let line_height = f64::from(f32::from(line_height));
-        let viewport = f64::from(f32::from(state.input_bounds().size.height));
+        let line_height = px_f64(line_height);
+        let viewport = px_f64(state.input_bounds().size.height);
         let lowest = -(state.content_height_f64() - viewport).max(0.0);
         let current = state.scroll_y_f64();
         let offset_for = |row: &usize| {
@@ -2892,10 +2907,10 @@ impl DirView {
             })?;
             // Nothing new listed: maybe a new ignored directory, such as a
             // first build's `target/`. Learn it, so its files pass unseen.
-            if let (false, Some(root)) = (changed, git_dir) {
-                if let Ok(ignored) = cx.background_spawn(async move { git::ignored_dirs(&root) }).await {
-                    this.update(cx, |view, _| view.classifier.set_ignored(ignored))?;
-                }
+            if let (false, Some(root)) = (changed, git_dir)
+                && let Ok(ignored) = cx.background_spawn(async move { git::ignored_dirs(&root) }).await
+            {
+                this.update(cx, |view, _| view.classifier.set_ignored(ignored))?;
             }
         }
         if effect.changed && changed_wanted {
@@ -3246,10 +3261,9 @@ impl DirView {
         let line = text.offset_to_position(offset).line;
         let start = text.position_to_offset(&Position::new(line, 0));
         let line_text = text.slice_line(line as usize).to_string();
-        let name = index::identifier_at(&line_text, offset.saturating_sub(start))?;
-        // `name` is a slice of `line_text`.
-        let name_start = name.as_ptr() as usize - line_text.as_ptr() as usize;
-        let from = line_text[..name_start].chars().count() as u32;
+        let range = index::identifier_at(&line_text, offset.saturating_sub(start))?;
+        let from = line_text[..range.start].chars().count() as u32;
+        let name = &line_text[range];
         let columns = from..from + name.chars().count() as u32;
         Some((Lookup { name: name.to_string().into(), path, line }, columns))
     }

@@ -154,13 +154,13 @@ impl Classifier {
     /// file relative to `root`. Stats `path` when it could be a file or
     /// directory appearing or going.
     pub fn classify(&mut self, path: &Path, open: Option<&str>) -> Effect {
-        if let Some(git_dir) = &self.git_dir {
-            if let Ok(rel) = path.strip_prefix(git_dir) {
-                // Staging, committing or switching branches: the changed list
-                // and the open file's marks against `HEAD`.
-                let state = rel == Path::new("index") || rel == Path::new("HEAD");
-                return Effect { file: state, tree: false, changed: state };
-            }
+        if let Some(git_dir) = &self.git_dir
+            && let Ok(rel) = path.strip_prefix(git_dir)
+        {
+            // Staging, committing or switching branches: the changed list
+            // and the open file's marks against `HEAD`.
+            let state = rel == Path::new("index") || rel == Path::new("HEAD");
+            return Effect { file: state, tree: false, changed: state };
         }
         let Ok(rel) = path.strip_prefix(&self.root) else { return Effect::default() };
         if rel.components().any(|c| c.as_os_str() == ".git") {

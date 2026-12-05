@@ -51,13 +51,13 @@ pub const PLAIN: &str = "plain";
 pub const HIGHLIGHT_MAX_BYTES: usize = 10 * 1024 * 1024;
 pub const HIGHLIGHT_MAX_LINES: usize = 500_000;
 
-/// Whether content this big should be shown without highlighting.
 /// Whether text in language `id` is soft wrapped: prose, where lines are
 /// paragraphs. `None` (plain text, or a file over the highlighting cutoff) isn't.
 pub fn soft_wraps(id: Option<&str>) -> bool {
     id == Some("markdown")
 }
 
+/// Whether content this big should be shown without highlighting.
 pub fn too_large_to_highlight(bytes: usize, lines: usize) -> bool {
     bytes > HIGHLIGHT_MAX_BYTES || lines > HIGHLIGHT_MAX_LINES
 }
@@ -102,10 +102,10 @@ pub fn detect(
         return forced;
     }
     if let Some(path) = path {
-        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            if let Some(l) = LANGUAGES.iter().find(|l| l.filenames.contains(&name)) {
-                return Some(l.id);
-            }
+        if let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && let Some(l) = LANGUAGES.iter().find(|l| l.filenames.contains(&name))
+        {
+            return Some(l.id);
         }
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
             let ext = ext.to_ascii_lowercase();
