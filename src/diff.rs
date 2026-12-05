@@ -370,6 +370,11 @@ fn tokens(text: &str) -> Vec<(usize, &str)> {
 
 /// The byte ranges that differ between `old[old_bytes]` and `new[new_bytes]`,
 /// by token, split at newlines. `None` when the two were mostly rewritten.
+///
+/// Runs of blanks are left out of the diff itself: every space equals every
+/// other, so they would pull the alignment towards matching spaces instead of
+/// words (a moved clause would then look like a rewrite). A change in the
+/// blanks between two tokens that match is marked afterwards.
 fn inline_changes(
     old: &str,
     old_bytes: Range<usize>,
@@ -377,7 +382,11 @@ fn inline_changes(
     new_bytes: Range<usize>,
     deadline: Instant,
 ) -> Option<(Vec<Range<usize>>, Vec<Range<usize>>)> {
-    let (ot, nt) = (tokens(&old[old_bytes.clone()]), tokens(&new[new_bytes.clone()]));
+    let (old_text, new_text) = (&old[old_bytes.clone()], &new[new_bytes.clone()]);
+    let solid_tokens = |text| -> Vec<(usize, &str)> {
+        tokens(text).into_iter().filter(|t| !t.1.starts_with([' ', '\t'])).collect()
+    };
+    let (ot, nt) = (solid_tokens(old_text), solid_tokens(new_text));
     let (ow, nw): (Vec<&str>, Vec<&str>) = (ot.iter().map(|t| t.1).collect(), nt.iter().map(|t| t.1).collect());
     let ops = capture_diff_slices_deadline(Algorithm::Myers, &ow, &nw, Some(deadline));
 
@@ -391,10 +400,42 @@ fn inline_changes(
         let last = toks[r.end - 1];
         base + start..base + last.0 + last.1.len()
     };
+    // The blanks before token `i` (after the last one, for `i == len`), as a
+    // range of the side's own text.
+    let gap = |toks: &[(usize, &str)], len: usize, i: usize| {
+        let start = if i == 0 { 0 } else { toks[i - 1].0 + toks[i - 1].1.len() };
+        start..toks.get(i).map_or(len, |t| t.0)
+    };
+    let mut gaps = |oi: usize, ni: usize| {
+        let (og, ng) = (gap(&ot, old_text.len(), oi), gap(&nt, new_text.len(), ni));
+        if old_text[og.clone()] != new_text[ng.clone()] {
+            if !og.is_empty() {
+                old_out.push(old_bytes.start + og.start..old_bytes.start + og.end);
+            }
+            if !ng.is_empty() {
+                new_out.push(new_bytes.start + ng.start..new_bytes.start + ng.end);
+            }
+        }
+    };
     for op in &ops {
         let (o, n) = (op.old_range(), op.new_range());
         if matches!(op, DiffOp::Equal { .. }) {
-            same += 2 * ow[o].iter().map(|t| solid(t)).sum::<usize>();
+            same += 2 * ow[o.clone()].iter().map(|t| solid(t)).sum::<usize>();
+            // The blanks between two matching tokens, and at the two ends.
+            // Those next to a changed token are left to that change.
+            for k in 0..o.len() {
+                if k > 0 || (o.start == 0 && n.start == 0) {
+                    gaps(o.start + k, n.start + k);
+                }
+            }
+            if o.end == ot.len() && n.end == nt.len() {
+                gaps(o.end, n.end);
+            }
+        }
+    }
+    for op in &ops {
+        let (o, n) = (op.old_range(), op.new_range());
+        if matches!(op, DiffOp::Equal { .. }) {
             continue;
         }
         if !o.is_empty() {
@@ -723,6 +764,31 @@ mod tests {
     fn inline_keeps_whitespace_only_edits() {
         let (o, n) = inline("a\nlet x = some_value(1, 2);\nb\n", "a\nlet x = some_value(1,  2);\nb\n");
         assert_eq!((o, n), (vec![" "], vec!["  "]));
+    }
+
+    #[test]
+    fn inline_follows_a_moved_clause() {
+        // A clause moved within reflowed prose: the spaces between words must
+        // not steer the alignment away from it.
+        let old = "x\n- **The readout** is `Describe`: the ground's name and `Contrast × (1 - Hidden)` as a percentage of bare dirt,\n  under the order preview's posture label (in the arriving stance).\ny\n";
+        let new = "x\n- **The readout** is `Describe`, under the order preview's posture label (in the arriving stance): the ground's\n  name and how well it conceals him, in words (see \"As built (shape floor)\").\ny\n";
+        let (o, n) = inline(old, new);
+        assert!(!o.is_empty() && !n.is_empty());
+        let clause = "under the order preview's posture label (in the arriving stance)";
+        for (text, marks) in [(old, &o), (new, &n)] {
+            let at = text.find(clause).unwrap();
+            let clause = at..at + clause.len();
+            for m in marks {
+                let start = m.as_ptr() as usize - text.as_ptr() as usize;
+                assert!(start + m.len() <= clause.start || start >= clause.end, "{m:?} marks the moved clause");
+            }
+        }
+    }
+
+    #[test]
+    fn inline_marks_changed_indentation() {
+        let (o, n) = inline("a\n  foo(1);\nb\n", "a\n      foo(2);\nb\n");
+        assert_eq!((o, n), (vec!["  ", "1"], vec!["      ", "2"]));
     }
 
     #[test]
