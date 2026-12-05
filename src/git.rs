@@ -3,9 +3,11 @@
 //! Changes are the working tree (staged and unstaged together) against `HEAD`,
 //! like `git diff HEAD`, plus untracked files that aren't ignored.
 
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use crate::file;
 
@@ -71,9 +73,33 @@ impl fmt::Display for GitError {
     }
 }
 
+/// Where Homebrew puts its tools (Apple silicon, then Intel), such as
+/// `git-lfs`, which git runs as a filter in an LFS repository.
+const TOOL_DIRS: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
+
+/// `path` with each of `dirs` it lacks added at the end, so its own order
+/// still wins.
+fn path_with(path: Option<&OsStr>, dirs: &[&str]) -> OsString {
+    let mut entries: Vec<PathBuf> = path.map(|p| std::env::split_paths(p).collect()).unwrap_or_default();
+    for dir in dirs {
+        if !entries.iter().any(|e| e == Path::new(dir)) {
+            entries.push(PathBuf::from(dir));
+        }
+    }
+    std::env::join_paths(entries).unwrap_or_else(|_| path.map(OsStr::to_os_string).unwrap_or_default())
+}
+
+/// The PATH git runs with. An app started from the Dock or Finder gets only
+/// macOS's default PATH, without Homebrew, so git couldn't find `git-lfs`.
+fn git_path() -> &'static OsStr {
+    static PATH: OnceLock<OsString> = OnceLock::new();
+    PATH.get_or_init(|| path_with(std::env::var_os("PATH").as_deref(), &TOOL_DIRS))
+}
+
 /// Run git in `dir` and return its stdout.
 fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
     let out = Command::new("git")
+        .env("PATH", git_path())
         .arg("-C")
         .arg(dir)
         .args(["-c", "core.quotepath=off", "-c", "diff.relative=false"])
@@ -219,6 +245,16 @@ pub fn deleted_text(path: &Path) -> Option<(String, bool)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn path_gains_missing_tool_dirs_at_the_end() {
+        let dirs = ["/opt/homebrew/bin", "/usr/local/bin"];
+        let path = |s: &str| super::path_with(Some(std::ffi::OsStr::new(s)), &dirs);
+        assert_eq!(path("/usr/bin:/bin"), "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin");
+        // Already there: kept where it was, not added twice.
+        assert_eq!(path("/opt/homebrew/bin:/usr/bin"), "/opt/homebrew/bin:/usr/bin:/usr/local/bin");
+        assert_eq!(super::path_with(None, &dirs), "/opt/homebrew/bin:/usr/local/bin");
+    }
+
     use super::*;
 
     #[test]
