@@ -2,15 +2,11 @@
 
 Reviewed on 2026-12-05 at commit `5b13612`. All of `src/` was read. `cargo test` passed (133 passed, 2 ignored) and `cargo clippy --all-targets` gave 16 warnings, 14 of them collapsible `if`s. The walkthrough suite was not run and nothing was measured in a release build, so the performance notes are from reading the code.
 
-Since then concern 1 (file loads and git on the main thread) has been fixed, and the quick fixes have been made: Ruby highlighting, the two misplaced doc comments, `GIT_OPTIONAL_LOCKS=0`, the collapsible `if`s, the pointer arithmetic in `lookup_at`, the `viewer.rs` module doc and a `px_f64` helper. Clippy now gives only the two "very complex type" warnings. Those items are removed below; line numbers are still those of `5b13612`.
+Since then concerns 1 (file loads and git on the main thread) and 2 (git calls without a timeout) have been fixed, and the quick fixes have been made: Ruby highlighting, the two misplaced doc comments, `GIT_OPTIONAL_LOCKS=0`, the collapsible `if`s, the pointer arithmetic in `lookup_at`, the `viewer.rs` module doc and a `px_f64` helper. Clippy now gives only the two "very complex type" warnings. Those items are removed below; line numbers are still those of `5b13612`.
 
-The core is in good shape: the GPUI-free modules are small, tested and carefully bounded. The remaining concerns are git calls without a timeout, an oversized `viewer.rs`, and a lot of primitive and stringly typing. The concerns keep their original numbers.
+The core is in good shape: the GPUI-free modules are small, tested and carefully bounded. The remaining concerns are an oversized `viewer.rs` and a lot of primitive and stringly typing. The concerns keep their original numbers.
 
 ## Architectural concerns
-
-### 2. git calls have no timeout
-
-`git()` (`src/git.rs:100`) waits on `output()` indefinitely, so a hung LFS filter or network mount hangs whatever called it.
 
 ### 3. `viewer.rs` is 3,700 lines doing about eight jobs
 

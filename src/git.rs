@@ -6,10 +6,17 @@
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::OnceLock;
+use std::io::Read as _;
+use std::process::{Command, Stdio};
+use std::sync::{OnceLock, mpsc};
+use std::time::Duration;
 
 use crate::file;
+
+/// Longest a git command may run. Normal calls take milliseconds and a cold
+/// `ls-files --others` on a large repository a second or two; this only
+/// catches a hang (an LFS filter, a dead network mount).
+const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The hash of git's empty tree, used as the base in a repository with no commits.
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -96,9 +103,14 @@ fn git_path() -> &'static OsStr {
     PATH.get_or_init(|| path_with(std::env::var_os("PATH").as_deref(), &TOOL_DIRS))
 }
 
-/// Run git in `dir` and return its stdout.
+/// Run git in `dir` and return its stdout. A command that runs longer than
+/// `GIT_TIMEOUT` is killed and reported as failed.
 fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
-    let out = Command::new("git")
+    git_with_timeout(dir, args, GIT_TIMEOUT)
+}
+
+fn git_with_timeout(dir: &Path, args: &[&str], timeout: Duration) -> Result<Vec<u8>, GitError> {
+    let mut child = Command::new("git")
         .env("PATH", git_path())
         // Never take `index.lock` (to refresh the index) under the user's own git commands.
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -106,14 +118,41 @@ fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
         .arg(dir)
         .args(["-c", "core.quotepath=off", "-c", "diff.relative=false"])
         .args(args)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|_| GitError::NotInstalled)?;
-    if !out.status.success() {
-        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    // Read both pipes on their own threads, so a full one never stalls git,
+    // and wait for stdout to close (git exiting) no longer than `timeout`.
+    let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        unreachable!("both pipes were asked for")
+    };
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = tx.send(stdout.read_to_end(&mut out).map(|_| out));
+    });
+    let errors = std::thread::spawn(move || {
+        let mut err = Vec::new();
+        let _ = stderr.read_to_end(&mut err);
+        err
+    });
+    let Ok(read) = rx.recv_timeout(timeout) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        let what = args.first().copied().unwrap_or_default();
+        return Err(GitError::Command(format!("git {what} took longer than {} s", timeout.as_secs_f64())));
+    };
+    let status = child.wait().map_err(|e| GitError::Command(e.to_string()))?;
+    let out = read.map_err(|e| GitError::Command(e.to_string()))?;
+    if !status.success() {
+        let err = errors.join().unwrap_or_default();
+        let msg = String::from_utf8_lossy(&err).trim().to_string();
         let msg = msg.strip_prefix("fatal: ").unwrap_or(&msg).to_string();
         return Err(GitError::Command(msg));
     }
-    Ok(out.stdout)
+    Ok(out)
 }
 
 /// The repository root containing `dir`.
@@ -258,6 +297,18 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_hung_git_is_killed() {
+        let started = std::time::Instant::now();
+        let hang = ["-c", "alias.hang=!sleep 5", "hang"];
+        match git_with_timeout(Path::new("."), &hang, Duration::from_millis(200)) {
+            Err(GitError::Command(msg)) => assert!(msg.contains("took longer than 0.2 s"), "{msg}"),
+            Err(GitError::NotInstalled) => return,
+            other => panic!("{other:?}"),
+        }
+        assert!(started.elapsed() < Duration::from_secs(2), "waited {:?}", started.elapsed());
+    }
 
     #[test]
     fn name_status_parsing() {
