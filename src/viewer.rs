@@ -31,7 +31,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use crate::index::{self, Index};
 use crate::quick_open::{self, QuickOpen};
 use crate::symbols::{self, Symbol};
-use crate::{diff, dir, git, handoff, open, state, vi, watch};
+use crate::{diff, dir, git, handoff, language, open, state, vi, watch};
 
 actions!(
     codey,
@@ -1141,8 +1141,9 @@ fn code_font(cx: &App) -> SharedString {
 }
 
 /// The `Editor` element as codey shows it, with the block cursor's cell drawn
-/// over it when the cursor rests on a tab.
-fn editor_element(state: &Entity<EditorState>, cx: &App) -> Div {
+/// over it when the cursor rests on a tab. Without `current_line` the editor
+/// draws no band behind the cursor's line (the diff draws its own).
+fn editor_element(state: &Entity<EditorState>, current_line: bool, cx: &App) -> Div {
     let editor = Editor::new(state)
         .readonly(true)
         .bordered(false)
@@ -1152,7 +1153,71 @@ fn editor_element(state: &Entity<EditorState>, cx: &App) -> Div {
         .text_size(cx.theme().mono_font_size)
         // Room between the change marks (or the line numbers) and the text.
         .gutter_style(GutterStyle::default().with_gap(px(GUTTER_GAP)));
-    div().relative().flex_1().h(relative(1.)).w_full().min_w_0().min_h_0().child(editor).child(tab_block(state).absolute().top_0().left_0().size_full())
+    div()
+        .relative()
+        .flex_1()
+        .h(relative(1.))
+        .w_full()
+        .min_w_0()
+        .min_h_0()
+        .child(editor)
+        .child(tab_block(state, current_line).absolute().top_0().left_0().size_full())
+        .child(wrap_marks(state.clone()).absolute().top_0().left_0().size_full())
+}
+
+/// The mark at the end of each soft-wrapped row, where its line continues on
+/// the next row.
+const WRAP_MARK: &str = "↩";
+
+/// Paints a `WRAP_MARK` at the right end of every visible row that a soft wrap
+/// breaks, from the rows the editor laid out this frame. Nothing to do unless
+/// some line wraps.
+fn wrap_marks(editor: Entity<EditorState>) -> Canvas<()> {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, cx| {
+            let (marks, right, line_height) = {
+                let state = editor.read(cx);
+                let map = state.display_map();
+                let (Some(line_height), Some(text)) = (state.line_height(), state.text_bounds()) else { return };
+                let rows = map.display_row_count();
+                if rows == 0 || map.wrap_row_count() <= map.buffer_line_count() {
+                    return;
+                }
+                let lh = f64::from(f32::from(line_height));
+                let first_row = ((-state.scroll_y_f64() / lh).floor().max(0.0) as usize).min(rows - 1);
+                let last_row = (first_row + (f64::from(f32::from(bounds.size.height)) / lh).ceil() as usize + 1).min(rows - 1);
+                let lines = map.display_row_to_buffer_line(first_row)..=map.display_row_to_buffer_line(last_row);
+                let mut marks = Vec::new();
+                for line in lines {
+                    let Some(row) = state.row_bounds(line) else { continue };
+                    let wrapped = (row.size.height / line_height).round() as usize;
+                    marks.extend((0..wrapped.saturating_sub(1)).map(|k| row.origin.y + line_height * k as f32));
+                }
+                (marks, text.right(), line_height)
+            };
+            if marks.is_empty() {
+                return;
+            }
+            let theme = cx.theme();
+            let run = TextRun {
+                len: WRAP_MARK.len(),
+                font: font(code_font(cx)),
+                color: theme.muted_foreground,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let shaped = window.text_system().shape_line(WRAP_MARK.into(), theme.mono_font_size, &[run], None);
+            // In the margin the editor leaves right of wrapped text.
+            let x = right - shaped.width;
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                for y in marks {
+                    let _ = shaped.paint(point(x, y), line_height, TextAlign::Left, None, window, cx);
+                }
+            });
+        },
+    )
 }
 
 /// The block cursor on a tab. As in vi, it is one cell wide, at the tab's
@@ -1160,33 +1225,18 @@ fn editor_element(state: &Entity<EditorState>, cx: &App) -> Div {
 /// the cell itself, after the editor. It also hides the editor's thin caret
 /// for the frame, which would otherwise stand at the tab's left edge: the
 /// editor reads its style when it paints, which comes after every prepaint.
-fn tab_block(state: &Entity<EditorState>) -> Canvas<Option<Bounds<Pixels>>> {
+/// Without `current_line` it also takes the current-line band out of the
+/// style, every frame, since the editor's own render puts it back.
+fn tab_block(state: &Entity<EditorState>, current_line: bool) -> Canvas<Option<Bounds<Pixels>>> {
     let state = state.clone();
     canvas(
         move |_, window, cx| {
-            if !state.focus_handle(cx).is_focused(window) {
-                return None;
+            let block = tab_cell(&state, window, cx);
+            if block.is_some() || !current_line {
+                let style = editor_style(block.is_none(), current_line, cx);
+                state.update(cx, |editor, _| editor.set_editor_style(style));
             }
-            let block = {
-                // The editor laid itself out in its own prepaint, just before.
-                let editor = state.read(cx);
-                let at = editor.cursor();
-                if editor.text().chars_at(at).next() != Some('\t') {
-                    return None;
-                }
-                let tab = editor.range_to_bounds(&(at..at + 1))?;
-                let cell = code_cell_width(window, cx).min(tab.size.width);
-                let block = Bounds::new(point(tab.right() - cell, tab.top()), size(cell, tab.size.height));
-                // Scrolled sideways under the gutter, it stays hidden like the text.
-                let hit = editor.hit_test(block.center());
-                if !matches!(hit, Some(InputHit { area: InputHitArea::Text { .. }, .. })) {
-                    return None;
-                }
-                block
-            };
-            let style = editor_style_without_caret(cx);
-            state.update(cx, |editor, _| editor.set_editor_style(style));
-            Some(block)
+            block
         },
         |bounds, block, window, cx| {
             if let Some(block) = block {
@@ -1197,6 +1247,29 @@ fn tab_block(state: &Entity<EditorState>) -> Canvas<Option<Bounds<Pixels>>> {
     )
 }
 
+/// Where the block cursor's cell goes when the focused editor's cursor rests
+/// on a tab.
+fn tab_cell(state: &Entity<EditorState>, window: &Window, cx: &App) -> Option<Bounds<Pixels>> {
+    if !state.focus_handle(cx).is_focused(window) {
+        return None;
+    }
+    // The editor laid itself out in its own prepaint, just before.
+    let editor = state.read(cx);
+    let at = editor.cursor();
+    if editor.text().chars_at(at).next() != Some('\t') {
+        return None;
+    }
+    let tab = editor.range_to_bounds(&(at..at + 1))?;
+    let cell = code_cell_width(window, cx).min(tab.size.width);
+    let block = Bounds::new(point(tab.right() - cell, tab.top()), size(cell, tab.size.height));
+    // Scrolled sideways under the gutter, it stays hidden like the text.
+    let hit = editor.hit_test(block.center());
+    if !matches!(hit, Some(InputHit { area: InputHitArea::Text { .. }, .. })) {
+        return None;
+    }
+    Some(block)
+}
+
 /// The width of one character cell in the code font.
 fn code_cell_width(window: &Window, cx: &App) -> Pixels {
     let text = window.text_system();
@@ -1205,8 +1278,9 @@ fn code_cell_width(window: &Window, cx: &App) -> Pixels {
 }
 
 /// The style gpui-component's `Input` gives the editor on every render, but
-/// with a transparent caret. Folding is off, so there is no fold icon.
-fn editor_style_without_caret(cx: &App) -> InputEditorStyle {
+/// with the caret transparent unless `caret`, and no current-line band unless
+/// `current_line`. Folding is off, so there is no fold icon.
+fn editor_style(caret: bool, current_line: bool, cx: &App) -> InputEditorStyle {
     let theme = cx.theme();
     let style = &theme.highlight_theme.style;
     InputEditorStyle {
@@ -1215,7 +1289,7 @@ fn editor_style_without_caret(cx: &App) -> InputEditorStyle {
         background: style.editor_background.unwrap_or_else(|| theme.input_background()),
         border: theme.border,
         selection: theme.selection,
-        caret: transparent_black(),
+        caret: if caret { theme.caret } else { transparent_black() },
         diagnostics: DiagnosticColors {
             error: style.status.error(cx),
             warning: style.status.warning(cx),
@@ -1224,7 +1298,7 @@ fn editor_style_without_caret(cx: &App) -> InputEditorStyle {
         },
         highlight_styles: theme.highlight_theme.clone(),
         editor_invisible: style.editor_invisible,
-        editor_active_line: style.editor_active_line,
+        editor_active_line: style.editor_active_line.filter(|_| current_line),
         editor_gutter_background: style.editor_gutter_background,
         fold_icon_renderer: None,
     }
@@ -1303,6 +1377,7 @@ impl FilePane {
         self.editor.update(cx, |state, cx| {
             // An empty name is the editor's plain text.
             state.set_highlighter(config.language.unwrap_or(""), cx);
+            state.set_soft_wrap(language::soft_wraps(config.language), window, cx);
             state.set_value(text, window, cx);
         });
         self.block.text_replaced(cx);
@@ -1348,6 +1423,7 @@ impl FilePane {
             self.editor.update(cx, |state, cx| {
                 if new_language {
                     state.set_highlighter(config.language.unwrap_or(""), cx);
+                    state.set_soft_wrap(language::soft_wraps(config.language), window, cx);
                 }
                 state.set_value(text, window, cx);
                 let last = state.text().lines_len().saturating_sub(1) as u32;
@@ -1444,8 +1520,9 @@ impl FilePane {
             _ => {
                 let state = self.editor.read(cx);
                 let pos = state.cursor_position();
-                let from_top =
-                    state.line_height().map_or(0.0, |lh| f64::from(pos.line) + state.scroll_y_f64() / f64::from(f32::from(lh)));
+                // Rows, not lines: a soft-wrapped line above takes several.
+                let row = state.display_map().buffer_line_to_display_row(pos.line as usize) as f64;
+                let from_top = state.line_height().map_or(0.0, |lh| row + state.scroll_y_f64() / f64::from(f32::from(lh)));
                 (pos.line as usize, pos.character, from_top)
             }
         }
@@ -1527,7 +1604,7 @@ impl FilePane {
     fn element(&self, cx: &App) -> AnyElement {
         match &self.diff {
             Some(diff) if self.showing_diff() => diff.clone().into_any_element(),
-            _ => editor_element(&self.editor, cx).into_any_element(),
+            _ => editor_element(&self.editor, true, cx).into_any_element(),
         }
     }
 }
@@ -1556,7 +1633,9 @@ fn place_at<V: 'static>(
         // The cursor first: putting it there asks the editor to reveal it,
         // and the scroll set after this replaces that request.
         move_cursor(state, Position::new(line as u32, column), cx);
-        let top = (line as f64 - from_top).max(0.0);
+        // Rows, not lines: a soft-wrapped line above takes several.
+        let row = state.display_map().buffer_line_to_display_row(line) as f64;
+        let top = (row - from_top).max(0.0);
         state.set_scroll_y_f64(-top * f64::from(f32::from(line_height)), cx);
     });
 }
@@ -1611,46 +1690,93 @@ enum Kind {
     Added,
 }
 
-/// Paints the changed lines of one side and supplies its padding.
+/// Paints the changed lines of one side, and the line with the cursor: the
+/// editor's own current-line band would hide a changed line's colour, so the
+/// diff turns it off and draws a darker band of that colour instead, or the
+/// usual current-line colour on an unchanged line.
 struct SideDecorations {
     side: diff::Side,
     kind: Kind,
+    editor: WeakEntity<EditorState>,
 }
 
 impl Kind {
     /// The band behind a changed line, or with `strong`, behind the words
     /// that changed within it.
     fn color(self, strong: bool, theme: &Theme) -> Hsla {
+        self.tint(if strong { 2 } else { 0 }, theme)
+    }
+
+    /// The changed line's band on the cursor's line: between the line's band
+    /// and the changed words', so those still stand out.
+    fn current_line_color(self, theme: &Theme) -> Hsla {
+        self.tint(1, theme)
+    }
+
+    /// 0: a changed line, 1: the changed line with the cursor, 2: changed words.
+    fn tint(self, level: usize, theme: &Theme) -> Hsla {
         let base = if self == Kind::Removed { theme.danger } else { theme.success };
-        let alpha = match (strong, theme.is_dark()) {
-            (false, false) => 0.16,
-            (false, true) => 0.22,
-            (true, false) => 0.32,
-            (true, true) => 0.42,
-        };
-        base.alpha(alpha)
+        let alpha = if theme.is_dark() { [0.22, 0.30, 0.42] } else { [0.16, 0.23, 0.32] };
+        base.alpha(alpha[level])
     }
 }
 
 impl LineDecorationProvider for SideDecorations {
     fn line_decorations(&self, rows: Range<usize>, cx: &App) -> Vec<LineDecoration> {
-        let color = self.kind.color(false, cx.theme());
+        let theme = cx.theme();
+        let color = self.kind.color(false, theme);
+        let cursor = self.editor.upgrade().map(|e| e.read(cx).cursor_position().line as usize);
         let first = self.side.changed.partition_point(|r| r.end <= rows.start);
-        self.side.changed[first..]
+        let mut out: Vec<_> = self.side.changed[first..]
             .iter()
             .take_while(|r| r.start < rows.end)
             .flat_map(|r| r.start.max(rows.start)..r.end.min(rows.end))
-            .map(|row| LineDecoration::new(row).with_background(color))
-            .collect()
+            .map(|row| {
+                let color = if Some(row) == cursor { self.kind.current_line_color(theme) } else { color };
+                LineDecoration::new(row).with_background(color)
+            })
+            .collect();
+        if let Some(line) = cursor.filter(|l| rows.contains(l) && !out.iter().any(|d| d.row() == *l)) {
+            if let Some(band) = theme.highlight_theme.style.editor_active_line {
+                out.push(LineDecoration::new(line).with_background(band));
+                out.sort_by_key(|d| d.row());
+            }
+        }
+        out
     }
 }
 
-impl SpacerProvider for SideDecorations {
+/// Lay both sides of a diff out by display rows, read from each editor's
+/// wrapping: soft-wrapped lines take more than one row. A side whose text
+/// isn't wrapped yet (or still holds the previous file) counts one row a line.
+fn diff_layout(alignment: &diff::Alignment, editors: &[Entity<EditorState>; 2], cx: &App) -> diff::Layout {
+    let maps = [editors[0].read(cx).display_map(), editors[1].read(cx).display_map()];
+    let rows = |side: usize, lines: usize| {
+        let map = maps[side];
+        let current = map.buffer_line_count() == lines && map.wrap_row_count() > 0;
+        move |line: usize| if current { map.visible_wrap_row_count_for_buffer_line(line).max(1) } else { 1 }
+    };
+    alignment.layout(rows(0, alignment.old_lines), rows(1, alignment.new_lines))
+}
+
+/// The blank rows that keep one side of a diff level with the other, however
+/// each wraps. The editor asks again when its own rows change; `DiffPane`
+/// asks both sides again when either one's do.
+struct RowPadding {
+    alignment: Rc<diff::Alignment>,
+    editors: [WeakEntity<EditorState>; 2],
+    side: usize,
+}
+
+impl SpacerProvider for RowPadding {
     fn spacers(&self, lines: Range<usize>, cx: &App) -> Vec<Spacer> {
+        let (Some(old), Some(new)) = (self.editors[0].upgrade(), self.editors[1].upgrade()) else {
+            return Vec::new();
+        };
+        let layout = diff_layout(&self.alignment, &[old, new], cx);
+        let pads = if self.side == 0 { layout.old } else { layout.new };
         let color = cx.theme().muted.alpha(0.5);
-        self.side
-            .pads
-            .iter()
+        pads.into_iter()
             .filter(|p| lines.contains(&p.line))
             .map(|p| {
                 let s = if p.above { Spacer::above(p.line, p.rows) } else { Spacer::below(p.line, p.rows) };
@@ -1676,10 +1802,13 @@ struct DiffPane {
     sides: [diff::Side; 2],
     /// The side whose scrolling the other follows.
     leader: usize,
-    /// Display row where each change starts, from `diff::Alignment`.
-    hunk_rows: Vec<usize>,
-    /// For each change, its first line on the old and new side.
-    hunk_lines: Vec<(usize, usize)>,
+    /// The shown file's diff: its runs, and the lines where each change starts.
+    alignment: Rc<diff::Alignment>,
+    /// Each side's display map version when last drawn. A change means its
+    /// rows moved (new text, a rewrap), so both sides' padding is asked again.
+    row_versions: Rc<std::cell::Cell<[usize; 2]>>,
+    /// The shown file soft wraps (Markdown).
+    wrap: bool,
     /// A scroll-sync recheck is scheduled for an upcoming frame.
     recheck_scheduled: bool,
     /// Each side's vertical offset when last seen, to tell real scrolls from
@@ -1694,7 +1823,7 @@ impl DiffPane {
         let old = new_editor(String::new(), None, window, cx);
         let new = new_editor(String::new(), None, window, cx);
         let decorations = [&old, &new].map(|editor| {
-            let empty = Rc::new(SideDecorations { side: diff::Side::default(), kind: Kind::Added });
+            let empty = Rc::new(SideDecorations { side: diff::Side::default(), kind: Kind::Added, editor: WeakEntity::new_invalid() });
             editor.update(cx, |state, cx| state.create_line_decorations_collection(empty, cx))
         });
 
@@ -1720,8 +1849,9 @@ impl DiffPane {
             status: SharedString::default(),
             sides: Default::default(),
             leader: 1,
-            hunk_rows: Vec::new(),
-            hunk_lines: Vec::new(),
+            alignment: Rc::new(diff::align("", "")),
+            row_versions: Rc::default(),
+            wrap: false,
             recheck_scheduled: false,
             last_y: [0.0; 2],
             last_x: [0.0; 2],
@@ -1731,13 +1861,16 @@ impl DiffPane {
 
     /// Put `page` in both editors and place it.
     fn show(&mut self, page: DiffPage, at: DiffPlace, window: &mut Window, cx: &mut Context<Self>) {
-        let DiffPage { status, old_label, new_label, language, old_text, new_text, alignment } = page;
+        let DiffPage { status, old_label, new_label, language, old_text, new_text, mut alignment } = page;
         self.labels = [old_label.into(), new_label.into()];
         self.status = status.into();
-        self.hunk_rows = alignment.hunk_rows;
-        self.hunk_lines = alignment.hunk_lines;
-
-        let sides = [(old_text, alignment.old, Kind::Removed), (new_text, alignment.new, Kind::Added)];
+        let sides = [
+            (old_text, std::mem::take(&mut alignment.old), Kind::Removed),
+            (new_text, std::mem::take(&mut alignment.new), Kind::Added),
+        ];
+        self.alignment = Rc::new(alignment);
+        let wrap = language::soft_wraps(language);
+        self.wrap = wrap;
         for (i, (text, mut side, kind)) in sides.into_iter().enumerate() {
             let color = kind.color(true, cx.theme());
             let words: Vec<_> = std::mem::take(&mut side.inline)
@@ -1745,12 +1878,18 @@ impl DiffPane {
                 .map(|r| RangeDecoration::new(r).with_style(RangeDecorationStyle::Fill).with_color(color))
                 .collect();
             self.sides[i] = side.clone();
-            let provider = Rc::new(SideDecorations { side, kind });
+            let provider = Rc::new(SideDecorations { side, kind, editor: self.editors[i].downgrade() });
+            let padding = Rc::new(RowPadding {
+                alignment: self.alignment.clone(),
+                editors: [self.editors[0].downgrade(), self.editors[1].downgrade()],
+                side: i,
+            });
             self.editors[i].update(cx, |state, cx| {
                 // An empty name is the editor's plain text.
                 state.set_highlighter(language.unwrap_or(""), cx);
+                state.set_soft_wrap(wrap, window, cx);
                 state.set_value(text, window, cx);
-                state.set_spacer_provider(Some(provider.clone()), cx);
+                state.set_spacer_provider(Some(padding), cx);
             });
             self.blocks[i].text_replaced(cx);
             self.decorations[i].set_provider(provider, cx);
@@ -1777,14 +1916,15 @@ impl DiffPane {
         let line_height = f64::from(f32::from(line_height));
         let top = match at {
             DiffPlace::FirstChange | DiffPlace::LastChange => {
-                if self.hunk_rows.is_empty() {
+                let hunk_rows = diff_layout(&self.alignment, &self.editors, cx).hunk_rows;
+                if hunk_rows.is_empty() {
                     return;
                 }
-                let hunk = if matches!(at, DiffPlace::LastChange) { self.hunk_rows.len() - 1 } else { 0 };
+                let hunk = if matches!(at, DiffPlace::LastChange) { hunk_rows.len() - 1 } else { 0 };
                 // The cursor first: putting it there asks the editor to reveal it,
                 // and the scroll set after this replaces that request.
                 self.place_cursor(hunk, window, cx);
-                self.hunk_rows[hunk].saturating_sub(LINE_CONTEXT_ABOVE as usize) as f64
+                hunk_rows[hunk].saturating_sub(LINE_CONTEXT_ABOVE as usize) as f64
             }
             DiffPlace::Line { line, column, from_top } => {
                 self.leader = 1;
@@ -1793,11 +1933,30 @@ impl DiffPane {
                     move_cursor(state, Position::new(line as u32, column), cx);
                     line
                 });
-                (self.sides[1].display_row(line) as f64 - from_top).max(0.0)
+                (self.row_of(1, line, cx) as f64 - from_top).max(0.0)
             }
         };
         for editor in &self.editors {
             editor.update(cx, |state, cx| state.set_scroll_y_f64(-top * line_height, cx));
+        }
+    }
+
+    /// The display row where `line` of `side` starts. Wrapped, only the
+    /// editor knows its rows; unwrapped, the alignment does, before any layout.
+    fn row_of(&self, side: usize, line: usize, cx: &App) -> usize {
+        if self.wrap {
+            self.editors[side].read(cx).display_map().buffer_line_to_display_row(line)
+        } else {
+            self.sides[side].display_row(line)
+        }
+    }
+
+    /// The line of `side` drawn on display `row`, or beside it for padding.
+    fn line_at(&self, side: usize, row: usize, cx: &App) -> usize {
+        if self.wrap {
+            self.editors[side].read(cx).display_map().display_row_to_buffer_line(row)
+        } else {
+            self.sides[side].line_at_row(row)
         }
     }
 
@@ -1808,8 +1967,8 @@ impl DiffPane {
         let old_focused = self.editors[0].focus_handle(cx).is_focused(window);
         let side = if old_focused { 0 } else { 1 };
         let pos = self.editors[side].read(cx).cursor_position();
-        let row = self.sides[side].display_row(pos.line as usize);
-        let line = if side == 1 { pos.line as usize } else { self.sides[1].line_at_row(row) };
+        let row = self.row_of(side, pos.line as usize, cx);
+        let line = if side == 1 { pos.line as usize } else { self.line_at(1, row, cx) };
         let state = self.editors[1].read(cx);
         let from_top = state.line_height().map_or(0.0, |lh| row as f64 + state.scroll_y_f64() / f64::from(f32::from(lh)));
         (line, pos.character, from_top)
@@ -1877,7 +2036,7 @@ impl DiffPane {
     /// from the change on screen, not from wherever the cursor was.
     fn place_cursor(&mut self, hunk: usize, window: &mut Window, cx: &mut Context<Self>) {
         let side = self.editors.iter().position(|e| e.focus_handle(cx).is_focused(window)).unwrap_or(1);
-        let (old_line, new_line) = self.hunk_lines[hunk];
+        let (old_line, new_line) = self.alignment.hunk_lines[hunk];
         let line = if side == 0 { old_line } else { new_line };
         self.editors[side].update(cx, |state, cx| {
             let last = state.text().lines_len().saturating_sub(1);
@@ -1891,6 +2050,7 @@ impl DiffPane {
     /// wouldn't move the view is passed over instead of jumped to again.
     /// Returns false when there's no change further that way in this file.
     fn jump_to_change(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let hunk_rows = diff_layout(&self.alignment, &self.editors, cx).hunk_rows;
         let state = self.editors[1].read(cx);
         // Before the first layout, don't move on to another file either.
         let Some(line_height) = state.line_height() else { return true };
@@ -1902,7 +2062,7 @@ impl DiffPane {
             let top = row.saturating_sub(LINE_CONTEXT_ABOVE as usize) as f64;
             (-top * line_height).clamp(lowest, 0.0)
         };
-        let offsets = self.hunk_rows.iter().map(offset_for).enumerate();
+        let offsets = hunk_rows.iter().map(offset_for).enumerate();
         let target = if forward {
             offsets.clone().find(|&(_, y)| y < current - 0.5)
         } else {
@@ -1947,6 +2107,35 @@ impl DiffPane {
         if let Some(i) = self.focused(window, cx) {
             self.blocks[i].line_edge(end, cx);
         }
+    }
+
+    /// Paints nothing. Each side wraps its text while it is laid out, without
+    /// notifying, and then asks for its own padding, which depends on the other
+    /// side's rows too. Painting comes after both are laid out, so look there
+    /// for rows that moved, and if either side's did, ask both for their padding
+    /// again. An unchanged answer leaves the rows (and the version) alone, so
+    /// this settles within a frame or two.
+    fn row_watch(&self) -> impl IntoElement {
+        let editors = self.editors.clone();
+        let seen = self.row_versions.clone();
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, cx| {
+                let now = [0, 1].map(|i| editors[i].read(cx).display_map().version());
+                if now == seen.get() {
+                    return;
+                }
+                seen.set(now);
+                let editors = editors.clone();
+                window.defer(cx, move |_, cx| {
+                    for editor in &editors {
+                        editor.update(cx, |state, cx| state.refresh_spacers(cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
     }
 
     fn pane(&self, i: usize, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1997,13 +2186,13 @@ impl DiffPane {
                     .border_color(theme.border)
                     .child(self.labels[i].clone()),
             )
-            .child(editor_element(&self.editors[i], cx))
+            .child(editor_element(&self.editors[i], false, cx))
     }
 }
 
 impl Render for DiffPane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        h_flex().flex_1().size_full().min_h_0().child(self.pane(0, cx)).child(self.pane(1, cx))
+        h_flex().relative().flex_1().size_full().min_h_0().child(self.pane(0, cx)).child(self.pane(1, cx)).child(self.row_watch())
     }
 }
 

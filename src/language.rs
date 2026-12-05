@@ -52,6 +52,12 @@ pub const HIGHLIGHT_MAX_BYTES: usize = 10 * 1024 * 1024;
 pub const HIGHLIGHT_MAX_LINES: usize = 500_000;
 
 /// Whether content this big should be shown without highlighting.
+/// Whether text in language `id` is soft wrapped: prose, where lines are
+/// paragraphs. `None` (plain text, or a file over the highlighting cutoff) isn't.
+pub fn soft_wraps(id: Option<&str>) -> bool {
+    id == Some("markdown")
+}
+
 pub fn too_large_to_highlight(bytes: usize, lines: usize) -> bool {
     bytes > HIGHLIGHT_MAX_BYTES || lines > HIGHLIGHT_MAX_LINES
 }

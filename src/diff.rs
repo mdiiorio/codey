@@ -93,6 +93,69 @@ pub struct Alignment {
     /// A side with nothing in the change gives the line after it (which may be
     /// one past the last line).
     pub hunk_lines: Vec<(usize, usize)>,
+    /// Every line of both sides, in order, as unchanged runs and changes.
+    pub runs: Vec<Run>,
+    /// Lines the editor shows on each side.
+    pub old_lines: usize,
+    pub new_lines: usize,
+}
+
+/// A stretch of both sides: unchanged lines, paired one to one, or a change.
+/// The last run may be unchanged yet of unequal lengths: the empty line the
+/// editor shows after a final newline, on one side only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Run {
+    pub old: Range<usize>,
+    pub new: Range<usize>,
+    pub changed: bool,
+}
+
+/// Padding and change rows for lines that take more than one display row
+/// (soft wrap).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Layout {
+    pub old: Vec<Pad>,
+    pub new: Vec<Pad>,
+    /// Display row (the same on both sides) where each change starts.
+    pub hunk_rows: Vec<usize>,
+}
+
+impl Alignment {
+    /// Lay both sides out when line `i` takes `old_rows(i)` rows on the old
+    /// side and `new_rows(i)` on the new one. Each change is padded on its
+    /// shorter side after its last line, and each pair of unchanged lines
+    /// below the shorter of the two, so that every pair starts on the same row.
+    pub fn layout(&self, old_rows: impl Fn(usize) -> usize, new_rows: impl Fn(usize) -> usize) -> Layout {
+        let mut out = Layout::default();
+        let mut row = 0;
+        for run in &self.runs {
+            if run.changed {
+                out.hunk_rows.push(row);
+            } else {
+                for (o, n) in run.old.clone().zip(run.new.clone()) {
+                    let (a, b) = (old_rows(o), new_rows(n));
+                    if a < b {
+                        push_pad(&mut out.old, Pad { line: o, rows: b - a, above: false });
+                    } else if b < a {
+                        push_pad(&mut out.new, Pad { line: n, rows: a - b, above: false });
+                    }
+                    row += a.max(b);
+                }
+            }
+            // A change, or what's left of an unchanged run of unequal lengths.
+            let paired = if run.changed { 0 } else { run.old.len().min(run.new.len()) };
+            let (old_rest, new_rest) = (run.old.start + paired..run.old.end, run.new.start + paired..run.new.end);
+            let a: usize = old_rest.clone().map(&old_rows).sum();
+            let b: usize = new_rest.clone().map(&new_rows).sum();
+            if a < b {
+                push_pad(&mut out.old, pad_before(old_rest.end, b - a, self.old_lines));
+            } else if b < a {
+                push_pad(&mut out.new, pad_before(new_rest.end, a - b, self.new_lines));
+            }
+            row += a.max(b);
+        }
+        out
+    }
 }
 
 /// Number of lines the editor shows for `text`.
@@ -108,56 +171,63 @@ pub fn align(old: &str, new: &str) -> Alignment {
         .diff_lines(old, new);
 
     let (old_lines, new_lines) = (line_count(old), line_count(new));
-    let mut a = Alignment { old: Side::default(), new: Side::default(), removed: 0, added: 0, hunk_rows: Vec::new(), hunk_lines: Vec::new() };
+    let mut a = Alignment {
+        old: Side::default(),
+        new: Side::default(),
+        removed: 0,
+        added: 0,
+        hunk_rows: Vec::new(),
+        hunk_lines: Vec::new(),
+        runs: Vec::new(),
+        old_lines,
+        new_lines,
+    };
 
-    // Lines where each change starts.
-    let mut after_equal = true;
     for op in diff.ops() {
         let (old_range, new_range) = (op.old_range(), op.new_range());
-        if matches!(op, DiffOp::Equal { .. }) {
-            after_equal = true;
-            continue;
+        let changed = !matches!(op, DiffOp::Equal { .. });
+        match a.runs.last_mut() {
+            // Consecutive non-equal ops are one change.
+            Some(last) if changed && last.changed => {
+                last.old.end = old_range.end;
+                last.new.end = new_range.end;
+            }
+            _ => {
+                if changed {
+                    a.hunk_lines.push((old_range.start, new_range.start));
+                }
+                a.runs.push(Run { old: old_range.clone(), new: new_range.clone(), changed });
+            }
         }
-        if after_equal {
-            a.hunk_lines.push((old_range.start, new_range.start));
-            after_equal = false;
-        }
-        if !old_range.is_empty() {
+        if changed && !old_range.is_empty() {
             a.old.changed.push(old_range.clone());
             a.removed += old_range.len();
         }
-        if !new_range.is_empty() {
+        if changed && !new_range.is_empty() {
             a.new.changed.push(new_range.clone());
             a.added += new_range.len();
         }
-        // Pad the shorter side after its part of the hunk.
-        match old_range.len().cmp(&new_range.len()) {
-            std::cmp::Ordering::Greater => {
-                add_pad(&mut a.new, new_range.end, old_range.len() - new_range.len(), new_lines)
-            }
-            std::cmp::Ordering::Less => {
-                add_pad(&mut a.old, old_range.end, new_range.len() - old_range.len(), old_lines)
-            }
-            std::cmp::Ordering::Equal => {}
-        }
+    }
+    // The diff counts lines that end in a newline; the editor also shows the
+    // empty line after a final newline.
+    let (old_end, new_end) = (diff.old_slices().len(), diff.new_slices().len());
+    if old_end < old_lines || new_end < new_lines {
+        a.runs.push(Run { old: old_end..old_lines, new: new_end..new_lines, changed: false });
     }
 
-    // The diff counts lines that end in a newline; the editor also shows the
-    // empty line after a final newline. Even out that last row.
-    let old_extra = old_lines - diff.old_slices().len();
-    let new_extra = new_lines - diff.new_slices().len();
-    if old_extra < new_extra {
-        add_pad(&mut a.old, old_lines, new_extra - old_extra, old_lines);
-    } else if new_extra < old_extra {
-        add_pad(&mut a.new, new_lines, old_extra - new_extra, new_lines);
-    }
+    // Unwrapped, every line is one row.
+    let unwrapped = a.layout(|_| 1, |_| 1);
+    a.old.pads = unwrapped.old;
+    a.new.pads = unwrapped.new;
+    a.hunk_rows = unwrapped.hunk_rows;
 
     merge(&mut a.old.changed);
     merge(&mut a.new.changed);
 
     let (old_starts, new_starts) = (line_starts(old), line_starts(new));
     let deadline = Instant::now() + INLINE_BUDGET;
-    for (old_lines, new_lines) in hunks(diff.ops()) {
+    for run in a.runs.iter().filter(|r| r.changed) {
+        let (old_lines, new_lines) = (run.old.clone(), run.new.clone());
         if old_lines.is_empty() || new_lines.is_empty() || Instant::now() >= deadline {
             continue;
         }
@@ -172,16 +242,6 @@ pub fn align(old: &str, new: &str) -> Alignment {
         }
     }
 
-    // A change starts at its old line, after every padding row above that
-    // line. Padding at the line itself belongs to this change.
-    let mut pads = a.old.pads.iter().peekable();
-    let mut padded = 0;
-    for &(line, _) in &a.hunk_lines {
-        while let Some(p) = pads.next_if(|p| p.line < line) {
-            padded += p.rows;
-        }
-        a.hunk_rows.push(line + padded);
-    }
     a
 }
 
@@ -272,29 +332,6 @@ fn line_starts(text: &str) -> Vec<usize> {
         starts.push(text.len());
     }
     starts
-}
-
-/// The changes of a line diff: runs of removed and/or added lines between
-/// unchanged ones, as line ranges on the old and the new side.
-fn hunks(ops: &[DiffOp]) -> Vec<(Range<usize>, Range<usize>)> {
-    let mut out: Vec<(Range<usize>, Range<usize>)> = Vec::new();
-    let mut after_equal = true;
-    for op in ops {
-        if matches!(op, DiffOp::Equal { .. }) {
-            after_equal = true;
-            continue;
-        }
-        let (o, n) = (op.old_range(), op.new_range());
-        match out.last_mut() {
-            Some(last) if !after_equal => {
-                last.0.end = o.end;
-                last.1.end = n.end;
-            }
-            _ => out.push((o, n)),
-        }
-        after_equal = false;
-    }
-    out
 }
 
 /// Split `text` into tokens for the inline diff, with their byte offsets: runs
@@ -405,12 +442,16 @@ fn split_lines(text: &str, mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
     out
 }
 
-/// Add `rows` blank rows before `line`, or after the last line if `line` is past it.
-fn add_pad(side: &mut Side, line: usize, rows: usize, lines: usize) {
-    let pad = if line < lines { Pad { line, rows, above: true } } else { Pad { line: lines - 1, rows, above: false } };
-    match side.pads.last_mut() {
-        Some(last) if last.line == pad.line && last.above == pad.above => last.rows += rows,
-        _ => side.pads.push(pad),
+/// `rows` blank rows before `line`, or after the last line if `line` is past it.
+fn pad_before(line: usize, rows: usize, lines: usize) -> Pad {
+    if line < lines { Pad { line, rows, above: true } } else { Pad { line: lines - 1, rows, above: false } }
+}
+
+/// Add `pad`, joining it to the last one if that is at the same place.
+fn push_pad(pads: &mut Vec<Pad>, pad: Pad) {
+    match pads.last_mut() {
+        Some(last) if last.line == pad.line && last.above == pad.above => last.rows += pad.rows,
+        _ => pads.push(pad),
     }
 }
 
@@ -688,6 +729,87 @@ mod tests {
     fn tokens_split_words_spaces_and_punctuation() {
         let t: Vec<&str> = tokens("let  x_1=é(\n").into_iter().map(|t| t.1).collect();
         assert_eq!(t, vec!["let", "  ", "x_1", "=", "é", "(", "\n"]);
+    }
+
+    /// The first display row of each line on one side, and the side's total
+    /// rows, given each line's rows and the padding.
+    fn starts(lines: usize, rows: &dyn Fn(usize) -> usize, pads: &[Pad]) -> (Vec<usize>, usize) {
+        let mut row = 0;
+        let mut out = Vec::new();
+        for l in 0..lines {
+            row += pads.iter().filter(|p| p.line == l && p.above).map(|p| p.rows).sum::<usize>();
+            out.push(row);
+            row += rows(l);
+            row += pads.iter().filter(|p| p.line == l && !p.above).map(|p| p.rows).sum::<usize>();
+        }
+        (out, row)
+    }
+
+    /// With wrapped rows, unchanged pairs start level, both sides end level,
+    /// and each change row is where the change starts on a side that has lines in it.
+    fn check_wrapped(old: &str, new: &str, old_rows: &dyn Fn(usize) -> usize, new_rows: &dyn Fn(usize) -> usize) -> Layout {
+        let a = align(old, new);
+        let l = a.layout(old_rows, new_rows);
+        let (os, ot) = starts(a.old_lines, old_rows, &l.old);
+        let (ns, nt) = starts(a.new_lines, new_rows, &l.new);
+        assert_eq!(ot, nt, "sides end on different rows");
+        for run in a.runs.iter().filter(|r| !r.changed) {
+            for (o, n) in run.old.clone().zip(run.new.clone()) {
+                assert_eq!(os[o], ns[n], "unchanged lines {o}/{n} out of step");
+            }
+        }
+        let changes: Vec<_> = a.runs.iter().filter(|r| r.changed).collect();
+        assert_eq!(changes.len(), l.hunk_rows.len());
+        for (run, &row) in changes.iter().zip(&l.hunk_rows) {
+            if !run.old.is_empty() {
+                assert_eq!(os[run.old.start], row);
+            }
+            if !run.new.is_empty() {
+                assert_eq!(ns[run.new.start], row);
+            }
+        }
+        l
+    }
+
+    #[test]
+    fn wrapped_changes_pad_by_rows() {
+        // "long" wraps to 3 rows on the old side; its replacement to 1.
+        let old = "a\nlong\nb\n";
+        let new = "a\nshort\nb\n";
+        let l = check_wrapped(old, new, &|l| if l == 1 { 3 } else { 1 }, &|_| 1);
+        assert_eq!(l.new, vec![Pad { line: 2, rows: 2, above: true }]);
+        assert!(l.old.is_empty());
+        assert_eq!(l.hunk_rows, vec![1]);
+    }
+
+    #[test]
+    fn wrapped_unchanged_lines_that_wrap_differently_are_padded() {
+        // The same line can wrap differently when the panes differ in width.
+        let text = "a\nb\nc\n";
+        let l = check_wrapped(text, text, &|l| if l == 1 { 2 } else { 1 }, &|_| 1);
+        assert_eq!(l.new, vec![Pad { line: 1, rows: 1, above: false }]);
+    }
+
+    #[test]
+    fn wrapped_change_rows_follow_the_rows_above() {
+        let old = "p1\nx\np2\np3\ny\n";
+        let new = "p1\nX\nnew\np2\np3\nY\n";
+        // Every old line wraps to 2 rows, every new one to 1 or 3.
+        let l = check_wrapped(old, new, &|_| 2, &|l| if l % 2 == 0 { 3 } else { 1 });
+        assert_eq!(l.hunk_rows.len(), 2);
+        assert_eq!(l.hunk_rows[0], 3);
+        // Unwrapped, the layout is the one `align` keeps.
+        let a = align(old, new);
+        let flat = a.layout(|_| 1, |_| 1);
+        assert_eq!((flat.old, flat.new, flat.hunk_rows), (a.old.pads.clone(), a.new.pads.clone(), a.hunk_rows.clone()));
+    }
+
+    #[test]
+    fn wrapped_layout_at_the_ends() {
+        check_wrapped("a", "a\nb\nc", &|_| 2, &|_| 1);
+        check_wrapped("a\nb\n", "a\nb", &|l| l + 1, &|_| 2);
+        check_wrapped("", "x\ny\n", &|_| 1, &|_| 4);
+        check_wrapped("x\ny\n", "", &|_| 3, &|_| 1);
     }
 
     #[test]

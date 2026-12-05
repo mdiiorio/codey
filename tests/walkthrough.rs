@@ -451,6 +451,7 @@ fn diff_sides_stay_level_when_the_cursor_moves() {
     // The window is 1400 wide: the tree to 260, the HEAD side to about 830,
     // then the working tree.
     let mut left_tops = Vec::new();
+    let mut right_green = Vec::new();
     for name in ["open", "moved", "again"] {
         let image = image::open(out.join(format!("{name}.png"))).unwrap().to_rgba8();
         let w = image.width();
@@ -464,7 +465,18 @@ fn diff_sides_stay_level_when_the_cursor_moves() {
             "{name}: sides out of step; left band at y={top}, right bands {right:?}"
         );
         left_tops.push(top);
+        let image_green = |y: u32| {
+            let [r, g, _, _] = image.get_pixel(w * 95 / 100, y).0;
+            g as i32 - r as i32
+        };
+        right_green.push(image_green(top + 1));
     }
+    // The cursor starts on the changed line, whose green is then darker than
+    // after ↓ moved it off (the editor's grey current-line band would hide it).
+    assert!(
+        right_green[0] > right_green[1] + 5,
+        "the changed line with the cursor should be a darker green: {right_green:?} (open, moved)"
+    );
     // ⌘D to the editor and back keeps the change where it was on screen.
     assert_eq!(left_tops[1], left_tops[2], "the change moved after ⌘D twice");
     let editor = image::open(out.join("editor.png")).unwrap().to_rgba8();
@@ -908,4 +920,73 @@ fn back_a_word() {
     assert_eq!(row("one"), 0, "b didn't go back to `one`");
     // B is bound too.
     assert_eq!(row("big"), 2, "B left line 3");
+}
+
+#[test]
+fn diff_sides_stay_level_when_markdown_wraps() {
+    let repo = out_dir("walkthrough-wrap-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let ok = Command::new("git")
+            .current_dir(&repo)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .expect("run git")
+            .status
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    let before = "# Title\n\nA short line.\n\nThe end.\n";
+    git(&["init", "-q"]);
+    std::fs::write(repo.join("doc.md"), before).unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "base"]);
+    // The changed line wraps to several rows in a half-window pane.
+    let long = format!("A short line, {}.", "now with many more words in it ".repeat(8));
+    std::fs::write(repo.join("doc.md"), before.replace("A short line.", &long)).unwrap();
+
+    let out = out_dir("walkthrough-wrap");
+    let script = out_dir("walkthrough-wrap-script").with_extension("txt");
+    std::fs::write(&script, "wait 1.5\nshot open\nquit\n").unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_codey"))
+        .current_dir(&repo)
+        .args(["--diff", "--script", script.to_str().unwrap(), "--script-out", out.to_str().unwrap()])
+        .output()
+        .expect("run codey");
+    let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
+    assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+
+    let image = image::open(out.join("open.png")).unwrap().to_rgba8();
+    let w = image.width();
+    // Right of the text: on the left, the removed line's band, then the blank
+    // rows padding it; on the right, one taller run for the wrapped line. The
+    // wrapped text reaches nearly across its pane, so sample that pane close
+    // to its right edge, inside the line's band but clear of the words.
+    // The window is 1400 wide: the tree to 260, the HEAD side to about 830,
+    // then the working tree.
+    let left = inner_bands_at(&image, w * 55 / 100);
+    let right = inner_bands_at(&image, w * 985 / 1000);
+    let pair = left.windows(2).find(|p| p[1].0 == p[0].0 + p[0].1);
+    let Some(&[(top, band), (_, pad)]) = pair else {
+        panic!("expected the removed line's band followed by its padding on the left, found {left:?}");
+    };
+    assert!(pad >= band, "the wrapped line should need at least one more row: {left:?}");
+    assert!(
+        right.contains(&(top, band + pad)),
+        "the wrapped line should span the band and padding exactly; left {left:?}, right {right:?}"
+    );
+
+    // A wrap mark at the right end of every row of the wrapped line but its
+    // last; none beside the unwrapped line on the left.
+    let rows = (band + pad) / band;
+    let marked = |x0: u32, x1: u32, row: u32| {
+        let y0 = top + row * band;
+        (x0..x1).any(|x| (y0..y0 + band).any(|y| image.get_pixel(x, y).0[..3].iter().all(|&c| c < 170)))
+    };
+    let right_marks: Vec<bool> = (0..rows).map(|r| marked(w - 30, w - 4, r)).collect();
+    let mut expected = vec![true; rows as usize - 1];
+    expected.push(false);
+    assert_eq!(right_marks, expected, "wrap marks on the right, by row");
+    assert!(!marked(w * 55 / 100, w * 59 / 100 - 4, 0), "no wrap mark beside the unwrapped line on the left");
 }
