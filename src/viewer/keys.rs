@@ -1,0 +1,183 @@
+//! Actions, key bindings and the menu bar.
+
+use super::*;
+
+actions!(
+    codey,
+    [
+        CloseWindow,
+        Quit,
+        Open,
+        Hide,
+        Minimize,
+        Zoom,
+        NextChange,
+        PreviousChange,
+        NextFile,
+        PreviousFile,
+        ScrollLineDown,
+        ScrollLineUp,
+        HalfPageDown,
+        HalfPageUp,
+        WordForward,
+        BigWordForward,
+        WordBackward,
+        BigWordBackward,
+        CursorDown,
+        CursorUp,
+        ShowAllFiles,
+        ShowChangedFiles,
+        FocusFile,
+        TreeDown,
+        TreeUp,
+        TreeOpen,
+        TreePreview,
+        TreeParent,
+        TreeCloseParent,
+        TreeFirst,
+        TreeLast,
+        TreeRefresh,
+        ToggleDiff,
+        GoToFile,
+        GoToSymbol,
+        GoToRepositorySymbol,
+        JumpToDefinition,
+        NavigateBack,
+        NavigateForward,
+        LastFile,
+        LineStart,
+        LineEnd,
+    ]
+);
+
+/// The file tree of directory mode (`gpui_base`'s tree key context).
+const TREE_CONTEXT: &str = gpui_kit::base::tree_key_context();
+
+/// The code editor itself, not the find box or other inputs inside it.
+const EDITOR_CONTEXT: &str = "Input && mode == editor";
+
+pub(super) fn set_menus(cx: &mut App) {
+    cx.set_menus([
+        Menu::new("Codey").items([
+            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action("Hide Codey", Hide),
+            MenuItem::separator(),
+            MenuItem::action("Quit Codey", Quit),
+        ]),
+        Menu::new("File").items([
+            MenuItem::action("Open…", Open),
+            MenuItem::action("Go to File…", GoToFile),
+            MenuItem::action("Go to Symbol…", GoToSymbol),
+            MenuItem::action("Go to Symbol in Repository…", GoToRepositorySymbol),
+            MenuItem::action("Go to Definition", JumpToDefinition),
+            MenuItem::action("Back", NavigateBack),
+            MenuItem::action("Forward", NavigateForward),
+            MenuItem::action("Last File", LastFile),
+            MenuItem::separator(),
+            MenuItem::action("Close Window", CloseWindow),
+        ]),
+        Menu::new("View").items([
+            MenuItem::action("All Files", ShowAllFiles),
+            MenuItem::action("Changed Files", ShowChangedFiles),
+            MenuItem::separator(),
+            MenuItem::action("Toggle Diff", ToggleDiff),
+        ]),
+        // GPUI makes the menu named "Window" the one macOS lists windows in.
+        Menu::new("Window").items([MenuItem::action("Minimize", Minimize), MenuItem::action("Zoom", Zoom)]),
+    ]);
+}
+
+pub(super) fn bind_keys(cx: &mut App) {
+    // vi navigation. Bound after `gpui_kit::init`, so these win over the
+    // editor's own ctrl-e (end of line) and ctrl-y (redo).
+    cx.bind_keys([
+        KeyBinding::new("h", MoveLeft, Some(EDITOR_CONTEXT)),
+        // Up and down keep a column of their own, so that the cursor can rest
+        // on a line's last character (see `BlockCursor`) and still return to
+        // its column on a longer line.
+        KeyBinding::new("j", CursorDown, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("k", CursorUp, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("down", CursorDown, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("up", CursorUp, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("l", MoveRight, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("ctrl-e", ScrollLineDown, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("ctrl-y", ScrollLineUp, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("ctrl-d", HalfPageDown, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("ctrl-u", HalfPageUp, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("w", WordForward, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("shift-w", BigWordForward, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("b", WordBackward, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("shift-b", BigWordBackward, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("0", LineStart, Some(EDITOR_CONTEXT)),
+        // Shift+4 on a US keyboard: GPUI matches the character typed.
+        KeyBinding::new("$", LineEnd, Some(EDITOR_CONTEXT)),
+        // The editor's own find, as ⌘F.
+        KeyBinding::new("/", Search, Some(EDITOR_CONTEXT)),
+    ]);
+    cx.bind_keys([
+        KeyBinding::new("f7", NextChange, None),
+        KeyBinding::new("shift-f7", PreviousChange, None),
+        KeyBinding::new("alt-f7", NextFile, None),
+        KeyBinding::new("shift-alt-f7", PreviousFile, None),
+        // The tree binds only the arrow keys itself. The rest follow vi and NERDTree.
+        // Up and down replace the tree's own, which wrap around at the ends.
+        KeyBinding::new("down", TreeDown, Some(TREE_CONTEXT)),
+        KeyBinding::new("up", TreeUp, Some(TREE_CONTEXT)),
+        KeyBinding::new("j", TreeDown, Some(TREE_CONTEXT)),
+        KeyBinding::new("k", TreeUp, Some(TREE_CONTEXT)),
+        KeyBinding::new("h", SelectLeft, Some(TREE_CONTEXT)),
+        KeyBinding::new("l", SelectRight, Some(TREE_CONTEXT)),
+        KeyBinding::new("enter", TreeOpen, Some(TREE_CONTEXT)),
+        KeyBinding::new("o", TreeOpen, Some(TREE_CONTEXT)),
+        KeyBinding::new("g o", TreePreview, Some(TREE_CONTEXT)),
+        KeyBinding::new("p", TreeParent, Some(TREE_CONTEXT)),
+        KeyBinding::new("x", TreeCloseParent, Some(TREE_CONTEXT)),
+        KeyBinding::new("g g", TreeFirst, Some(TREE_CONTEXT)),
+        KeyBinding::new("shift-g", TreeLast, Some(TREE_CONTEXT)),
+        KeyBinding::new("shift-r", TreeRefresh, Some(TREE_CONTEXT)),
+        // Only in the tree, so Escape in the editor still closes find.
+        KeyBinding::new("escape", FocusFile, Some(TREE_CONTEXT)),
+    ]);
+    quick_open::bind_keys(cx);
+    // Ctrl+Tab on every platform, as in browsers and IDEs.
+    cx.bind_keys([KeyBinding::new("ctrl-tab", LastFile, None)]);
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([
+        KeyBinding::new("cmd-0", ShowChangedFiles, None),
+        KeyBinding::new("cmd-d", ToggleDiff, None),
+        KeyBinding::new("cmd-o", GoToFile, None),
+        KeyBinding::new("cmd-r", GoToSymbol, None),
+        KeyBinding::new("cmd-shift-r", GoToRepositorySymbol, None),
+        KeyBinding::new("cmd-b", JumpToDefinition, None),
+        KeyBinding::new("cmd-[", NavigateBack, None),
+        KeyBinding::new("cmd-]", NavigateForward, None),
+        // The editor's own ⌘[ / ⌘] (outdent, indent) would win there otherwise.
+        KeyBinding::new("cmd-[", NavigateBack, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("cmd-]", NavigateForward, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("cmd-1", ShowAllFiles, None),
+        KeyBinding::new("cmd-w", CloseWindow, None),
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-shift-o", Open, None),
+        KeyBinding::new("cmd-h", Hide, None),
+        KeyBinding::new("cmd-m", Minimize, None),
+    ]);
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([
+        KeyBinding::new("ctrl-0", ShowChangedFiles, None),
+        // Ctrl+D is vi's half page down.
+        KeyBinding::new("ctrl-shift-d", ToggleDiff, None),
+        KeyBinding::new("ctrl-o", GoToFile, None),
+        KeyBinding::new("ctrl-r", GoToSymbol, None),
+        KeyBinding::new("ctrl-shift-r", GoToRepositorySymbol, None),
+        KeyBinding::new("ctrl-b", JumpToDefinition, None),
+        // Alt+←/→ move by word in the editor.
+        KeyBinding::new("ctrl-alt-left", NavigateBack, None),
+        KeyBinding::new("ctrl-alt-right", NavigateForward, None),
+        KeyBinding::new("ctrl-1", ShowAllFiles, None),
+        KeyBinding::new("ctrl-w", CloseWindow, None),
+        KeyBinding::new("ctrl-q", Quit, None),
+        KeyBinding::new("ctrl-shift-o", Open, None),
+        KeyBinding::new("alt-f4", CloseWindow, None),
+    ]);
+}

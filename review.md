@@ -2,19 +2,15 @@
 
 Reviewed on 2026-12-05 at commit `5b13612`. All of `src/` was read. `cargo test` passed (133 passed, 2 ignored) and `cargo clippy --all-targets` gave 16 warnings, 14 of them collapsible `if`s. The walkthrough suite was not run and nothing was measured in a release build, so the performance notes are from reading the code.
 
-Since then concerns 1 (file loads and git on the main thread) and 2 (git calls without a timeout) have been fixed, and the quick fixes have been made: Ruby highlighting, the two misplaced doc comments, `GIT_OPTIONAL_LOCKS=0`, the collapsible `if`s, the pointer arithmetic in `lookup_at`, the `viewer.rs` module doc and a `px_f64` helper. Clippy now gives only the two "very complex type" warnings. Those items are removed below; line numbers are still those of `5b13612`.
+Since then concerns 1 (file loads and git on the main thread), 2 (git calls without a timeout) and 3 (`viewer.rs` doing eight jobs: it is now `src/viewer/`, plus `src/config.rs`) have been fixed, the `open.rs` / `viewer` cycle of concern 4 is gone, and the quick fixes have been made: Ruby highlighting, the two misplaced doc comments, `GIT_OPTIONAL_LOCKS=0`, the collapsible `if`s, the pointer arithmetic in `lookup_at`, the `viewer.rs` module doc and a `px_f64` helper. Clippy now gives only the two "very complex type" warnings. Those items are removed below; line numbers are still those of `5b13612`, when all of the GPUI code was in `src/viewer.rs`.
 
-The core is in good shape: the GPUI-free modules are small, tested and carefully bounded. The remaining concerns are an oversized `viewer.rs` and a lot of primitive and stringly typing. The concerns keep their original numbers.
+The core is in good shape: the GPUI-free modules are small, tested and carefully bounded. The remaining concerns are errors erased to `String` and a lot of primitive and stringly typing. The concerns keep their original numbers.
 
 ## Architectural concerns
 
-### 3. `viewer.rs` is 3,700 lines doing about eight jobs
+### 4. `DirConfig` carries three closures
 
-It holds the app lifecycle, the window registry and session saving, keybindings and menus, fonts and theme, the block cursor, the canvas painters, `FilePane`, `DiffPane` and `DirView`. Natural splits are `app.rs` (run, windows, session), `keys.rs`, `cursor.rs`, `diff_pane.rs` and `dir_view.rs`.
-
-### 4. `open.rs` and `viewer.rs` depend on each other
-
-`ViewerConfig`, `DirConfig`, `Start` and `Relisting` are plain data but live in the GPUI module, so `open.rs` imports `viewer`. `DirConfig` also carries three `Arc<dyn Fn>` closures that all capture the same root. A plain `Send + Sync` struct holding `root` and `lang`, with `load`, `list` and `changed` methods, would do the same job.
+`ViewerConfig`, `DirConfig`, `Start` and `Relisting` now live in the GPUI-free `config.rs`, so `open.rs` no longer imports `viewer`. `DirConfig` still carries three `Arc<dyn Fn>` closures that all capture the same root. A plain `Send + Sync` struct holding `root` and `lang`, with `load`, `list` and `changed` methods, would do the same job.
 
 ### 5. Errors are erased to `String` too early
 

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::file::{self, LoadedFile};
 use crate::handoff::Request;
-use crate::viewer::{self, DirConfig, ViewerConfig};
+use crate::config::{self, DirConfig, ViewerConfig};
 use crate::{diff, dir, git, language};
 
 /// A message for stderr, and the exit code to go with it.
@@ -194,10 +194,10 @@ pub fn dir_config(request: Request, start: Option<ViewerConfig>) -> Result<DirCo
     let lang = parse_lang(&lang);
     let listing = dir::list(&root).map_err(|err| format!("{}: {err}", root.display()))?;
     let start = match (file, start) {
-        (Some(rel), Some(config)) => Some(viewer::Start { path: rel, file: config, diff }),
+        (Some(rel), Some(config)) => Some(config::Start { path: rel, file: config, diff }),
         (Some(rel), None) => {
             let file = load_rel(&root, &rel, lang, line).map_err(|e| format!("{rel}: {e}"))?;
-            Some(viewer::Start { path: rel, file, diff })
+            Some(config::Start { path: rel, file, diff })
         }
         (None, _) => None,
     };
@@ -209,7 +209,7 @@ pub fn dir_config(request: Request, start: Option<ViewerConfig>) -> Result<DirCo
     let reload = move || match dir::list(&reload_root) {
         Ok(listing) => {
             let status = dir_status(&listing);
-            Ok(viewer::Relisting { status, truncated: listing.truncated, nodes: listing.nodes })
+            Ok(config::Relisting { status, truncated: listing.truncated, nodes: listing.nodes })
         }
         Err(err) => Err(err.to_string()),
     };

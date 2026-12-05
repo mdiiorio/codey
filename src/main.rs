@@ -1,3 +1,4 @@
+mod config;
 mod diff;
 mod dir;
 mod file;
