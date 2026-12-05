@@ -170,6 +170,12 @@ pub enum Mode {
 /// folder's window when it is asked for again.
 struct Windows {
     path: Option<std::path::PathBuf>,
+    /// Where the list of open windows is kept, to open them again at the next
+    /// launch: `Codey.app` only.
+    session: Option<std::path::PathBuf>,
+    /// The app is quitting: the list was written with every window in it, and
+    /// windows going away now don't change it.
+    quitting: bool,
     /// The tree width saved, for the window being opened.
     tree_width: Option<f32>,
     open: Vec<OpenWindow>,
@@ -207,6 +213,32 @@ pub fn save_memory(cx: &mut App) {
     let Some(windows) = cx.try_global::<Windows>() else { return };
     for w in &windows.open {
         save_window(windows.path.as_deref(), w, cx);
+    }
+}
+
+/// Write the list of open windows, to open them again at the next launch.
+/// Written as windows open and close, so a crash leaves a recent list, and
+/// again as the app quits, with each window's file and line as they are then.
+fn save_session(cx: &mut App) {
+    let Some(windows) = cx.try_global::<Windows>() else { return };
+    let Some(path) = windows.session.clone().filter(|_| !windows.quitting) else { return };
+    let open: Vec<_> = windows.open.iter().map(|w| (w.handle, w.view.clone(), w.root.clone(), w.frame.clone())).collect();
+    let list: Vec<state::OpenWindow> = open
+        .into_iter()
+        .map(|(handle, view, dir, frame)| {
+            // The cursor's line needs the window; a window busy elsewhere
+            // (being opened, say) is listed without it.
+            let place = handle
+                .update(cx, |_, window, cx| view.read_with(cx, |view, cx| view.session_place(Some(window), cx)).ok())
+                .ok()
+                .flatten()
+                .or_else(|| view.read_with(cx, |view, cx| view.session_place(None, cx)).ok());
+            let (file, line, diff) = place.unwrap_or_default();
+            state::OpenWindow { dir, file, line, diff, frame }
+        })
+        .collect();
+    if let Err(err) = state::save_session(&path, &list) {
+        eprintln!("codey: {}: {err}", path.display());
     }
 }
 
@@ -296,18 +328,25 @@ pub fn run(first: Option<DirConfig>, memory: Memory, script: Script, mode: Mode)
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_action(|_: &Open, cx| prompt_open(cx));
         cx.on_action(|_: &Hide, cx| cx.hide());
-        cx.set_global(Windows { path: memory.path, tree_width: None, open: Vec::new() });
+        let session = memory.path.as_deref().filter(|_| mode == Mode::App).map(state::session_path);
+        let restore = session.as_deref().map(state::load_session).unwrap_or_default();
+        cx.set_global(Windows { path: memory.path, session, quitting: false, tree_width: None, open: Vec::new() });
         cx.on_window_closed(|cx, id| {
             let windows = cx.global_mut::<Windows>();
             if let Some(ix) = windows.open.iter().position(|w| w.id == id) {
                 let closed = windows.open.remove(ix);
                 let path = windows.path.clone();
                 save_window(path.as_deref(), &closed, cx);
+                save_session(cx);
             }
         })
         .detach();
         cx.on_app_quit(|cx| {
             save_memory(cx);
+            save_session(cx);
+            if cx.has_global::<Windows>() {
+                cx.global_mut::<Windows>().quitting = true;
+            }
             async {}
         })
         .detach();
@@ -318,7 +357,7 @@ pub fn run(first: Option<DirConfig>, memory: Memory, script: Script, mode: Mode)
         }
 
         if let Some(config) = first {
-            let window = match open_dir_window(config, hidden, cx) {
+            let window = match open_dir_window(config, None, hidden, cx) {
                 Ok(window) => window,
                 Err(err) => {
                     eprintln!("codey: failed to open window: {err}");
@@ -344,21 +383,31 @@ pub fn run(first: Option<DirConfig>, memory: Memory, script: Script, mode: Mode)
         if mode == Mode::App {
             let asked = Rc::new(std::cell::Cell::new(false));
             let asked_in_loop = asked.clone();
+            let (restored_tx, restored) = futures::channel::oneshot::channel::<()>();
             cx.spawn(async move |cx| {
+                // The windows open at the last quit first, so a request for
+                // one of their folders finds its window instead of opening
+                // another.
+                for w in restore {
+                    let request = handoff::Request { dir: w.dir, file: w.file, line: w.line, diff: w.diff, lang: None };
+                    open_incoming(handoff::Incoming::Request(request), w.frame, cx).await;
+                }
+                let _ = restored_tx.send(());
                 while let Some(url) = urls.next().await {
                     asked_in_loop.set(true);
                     match handoff::parse_url(&url) {
-                        Some(incoming) => open_incoming(incoming, cx).await,
+                        Some(incoming) => open_incoming(incoming, None, cx).await,
                         None => eprintln!("codey: can't open {url}"),
                     }
                     quit_if_no_windows(cx);
                 }
             })
             .detach();
-            // Started on its own (from Finder, say) rather than for a URL:
-            // ask what to open.
+            // Started on its own (from Finder, say) rather than for a URL,
+            // with no windows to bring back: ask what to open.
             cx.spawn(async move |cx| {
                 cx.background_executor().timer(LAUNCH_ASK_DELAY).await;
+                let _ = restored.await;
                 if !asked.get() {
                     cx.update(|cx| {
                         if cx.windows().is_empty() {
@@ -382,7 +431,7 @@ fn prompt_open(cx: &mut App) {
     cx.spawn(async move |cx| {
         if let Ok(Ok(Some(paths))) = paths.await {
             for path in paths {
-                open_incoming(handoff::Incoming::Path(path), cx).await;
+                open_incoming(handoff::Incoming::Path(path), None, cx).await;
             }
         }
         quit_if_no_windows(cx);
@@ -403,9 +452,10 @@ fn quit_if_no_windows(cx: &mut AsyncApp) {
 
 /// Open what a URL or the Open panel asked for: bring the folder's window
 /// to the front (showing the file, if one was asked for) or open a new
-/// window. Listing and loading run off the main thread. Errors can't reach
-/// a terminal here, so they go to stderr (the system log).
-async fn open_incoming(incoming: handoff::Incoming, cx: &mut AsyncApp) {
+/// window, at `frame` if given (a window brought back at launch). Listing
+/// and loading run off the main thread. Errors can't reach a terminal here,
+/// so they go to stderr (the system log).
+async fn open_incoming(incoming: handoff::Incoming, frame: Option<state::Frame>, cx: &mut AsyncApp) {
     let request = match incoming {
         handoff::Incoming::Request(request) => request,
         handoff::Incoming::Path(path) => match cx.background_spawn(async move { open::request_for_path(&path) }).await {
@@ -447,7 +497,7 @@ async fn open_incoming(incoming: handoff::Incoming, cx: &mut AsyncApp) {
     cx.update(|cx| match config {
         Ok(config) => {
             cx.activate(true);
-            let handle = match open_dir_window(config, false, cx) {
+            let handle = match open_dir_window(config, frame, false, cx) {
                 Ok(handle) => handle,
                 Err(err) => return eprintln!("codey: failed to open window: {err}"),
             };
@@ -467,9 +517,15 @@ async fn open_incoming(incoming: handoff::Incoming, cx: &mut AsyncApp) {
 /// open, so they don't stack exactly.
 const CASCADE: f32 = 22.;
 
-/// Open a directory window, where its kind's saved frame says (moved a
-/// little when other windows are open).
-fn open_dir_window(config: DirConfig, hidden: bool, cx: &mut App) -> anyhow::Result<AnyWindowHandle> {
+/// Open a directory window at `frame`, or where its kind's saved frame says
+/// (moved a little when other windows are open). Either is used only if it
+/// still fits on a connected display.
+fn open_dir_window(
+    config: DirConfig,
+    frame: Option<state::Frame>,
+    hidden: bool,
+    cx: &mut App,
+) -> anyhow::Result<AnyWindowHandle> {
     let (title, kind, window_size) = match &config.start {
         Some(Start { file, diff: true, .. }) => (file.diff_title.clone(), "diff", DIFF_WINDOW),
         Some(Start { file, .. }) => (file.title.clone(), "dir", DIR_WINDOW),
@@ -478,9 +534,14 @@ fn open_dir_window(config: DirConfig, hidden: bool, cx: &mut App) -> anyhow::Res
     let root = config.root.clone();
     // Read each time, so a window opens where the last one of its kind closed.
     let saved = cx.global::<Windows>().path.as_deref().map(state::load).unwrap_or_default();
-    let (mut bounds, display_id) = window_bounds(&saved, kind, window_size, cx);
+    let own = frame.is_some();
+    let frames = match frame {
+        Some(frame) => state::State { windows: [(kind.to_string(), frame)].into(), ..Default::default() },
+        None => saved.clone(),
+    };
+    let (mut bounds, display_id) = window_bounds(&frames, kind, window_size, cx);
     let others = cx.global::<Windows>().open.len();
-    if others > 0 {
+    if others > 0 && !own {
         if let WindowBounds::Windowed(b) = &mut bounds {
             let step = px(CASCADE * (others % 8) as f32);
             b.origin = point(b.origin.x + step, b.origin.y + step);
@@ -527,6 +588,7 @@ fn open_dir_window(config: DirConfig, hidden: bool, cx: &mut App) -> anyhow::Res
         tree,
         view: view.downgrade(),
     });
+    save_session(cx);
     Ok(handle)
 }
 
@@ -2514,10 +2576,19 @@ impl DirView {
         self.show_loaded(id.clone(), loaded, false, window, cx);
         self.select_in_tree(&id, cx);
         if let Some(line) = line {
-            let editor = self.pane.editor.clone();
-            place_at(editor, line as usize - 1, 0, LINE_CONTEXT_ABOVE as f64, window, cx, 0);
+            // In the diff pane too, if it's shown (a window brought back at launch).
+            self.pane.place(line as usize - 1, 0, LINE_CONTEXT_ABOVE as f64, window, cx);
         }
         if self.message.is_some() { self.trees[self.mode].focus_handle(cx) } else { self.pane.focus_handle(cx) }
+    }
+
+    /// What the list of open windows keeps of this one: the open file, the
+    /// cursor's 1-based line (with the window to ask), and whether the diff
+    /// pane is on.
+    fn session_place(&self, window: Option<&Window>, cx: &App) -> (Option<String>, Option<u32>, bool) {
+        let file = self.open.as_ref().map(|f| f.to_string());
+        let line = window.filter(|_| file.is_some()).map(|window| self.pane.cursor_line(window, cx).0 as u32 + 1);
+        (file, line, self.pane.diff_on)
     }
 
     /// The app was asked for a file in this window's folder.

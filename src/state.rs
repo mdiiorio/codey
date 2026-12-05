@@ -82,24 +82,10 @@ pub fn parse(text: &str) -> State {
     for line in text.lines() {
         let words: Vec<&str> = line.split_whitespace().collect();
         match words.as_slice() {
-            ["window", kind, x, y, w, h, rest @ ..] => {
-                let (mut maximized, mut display) = (false, None);
-                let mut bad = false;
-                for word in rest {
-                    match (*word, word.strip_prefix("display=")) {
-                        ("maximized", _) => maximized = true,
-                        (_, Some(id)) if !id.is_empty() => display = Some(id.to_string()),
-                        _ => bad = true,
-                    }
+            ["window", kind, frame @ ..] => {
+                if let Some(frame) = parse_frame(frame) {
+                    state.windows.insert(kind.to_string(), frame);
                 }
-                if bad {
-                    continue;
-                }
-                let number = |s: &str| s.parse::<f32>().ok().filter(|v| v.is_finite());
-                let (Some(x), Some(y), Some(width), Some(height)) = (number(x), number(y), number(w), number(h)) else {
-                    continue;
-                };
-                state.windows.insert(kind.to_string(), Frame { x, y, width, height, display, maximized });
             }
             ["tree", w] => {
                 if let Some(w) = w.parse::<f32>().ok().filter(|w| w.is_finite()) {
@@ -112,18 +98,37 @@ pub fn parse(text: &str) -> State {
     state
 }
 
+/// `x y width height [display=ID] [maximized]`.
+fn parse_frame(words: &[&str]) -> Option<Frame> {
+    let [x, y, w, h, rest @ ..] = words else { return None };
+    let (mut maximized, mut display) = (false, None);
+    for word in rest {
+        match (*word, word.strip_prefix("display=")) {
+            ("maximized", _) => maximized = true,
+            (_, Some(id)) if !id.is_empty() => display = Some(id.to_string()),
+            _ => return None,
+        }
+    }
+    let number = |s: &str| s.parse::<f32>().ok().filter(|v| v.is_finite());
+    Some(Frame { x: number(x)?, y: number(y)?, width: number(w)?, height: number(h)?, display, maximized })
+}
+
+fn format_frame(f: &Frame) -> String {
+    let mut out = format!("{} {} {} {}", f.x.round(), f.y.round(), f.width.round(), f.height.round());
+    // A display id is one word; anything else isn't written.
+    if let Some(id) = f.display.as_deref().filter(|id| !id.is_empty() && !id.contains(char::is_whitespace)) {
+        out.push_str(&format!(" display={id}"));
+    }
+    if f.maximized {
+        out.push_str(" maximized");
+    }
+    out
+}
+
 pub fn format(state: &State) -> String {
     let mut out = String::new();
     for (kind, f) in &state.windows {
-        out.push_str(&format!("window {kind} {} {} {} {}", f.x.round(), f.y.round(), f.width.round(), f.height.round()));
-        // A display id is one word; anything else isn't written.
-        if let Some(id) = f.display.as_deref().filter(|id| !id.is_empty() && !id.contains(char::is_whitespace)) {
-            out.push_str(&format!(" display={id}"));
-        }
-        if f.maximized {
-            out.push_str(" maximized");
-        }
-        out.push('\n');
+        out.push_str(&format!("window {kind} {}\n", format_frame(f)));
     }
     if let Some(w) = state.tree_width {
         out.push_str(&format!("tree {}\n", w.round()));
@@ -139,13 +144,85 @@ pub fn save(path: &Path, kind: &str, frame: Frame, tree_width: Option<f32>) -> i
     if let Some(w) = tree_width {
         state.tree_width = Some(w.clamp(TREE_MIN, TREE_MAX));
     }
+    write(path, &format(&state))
+}
+
+/// Write `text` beside `path` and rename it into place, so a reader never
+/// sees half a file.
+fn write(path: &Path, text: &str) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    // Write beside it and rename, so a reader never sees half a file.
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    std::fs::write(&tmp, format(&state))?;
+    std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, path)
+}
+
+/// A window the app had open, to open again at its next launch: the folder
+/// it lists (canonical), the file it shows (relative, `/` separators) with
+/// the cursor's 1-based line, whether the diff pane was on, and its frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenWindow {
+    pub dir: PathBuf,
+    pub file: Option<String>,
+    pub line: Option<u32>,
+    pub diff: bool,
+    pub frame: Option<Frame>,
+}
+
+const SESSION_FILE: &str = "session.txt";
+
+/// The open windows' file, beside the state file.
+pub fn session_path(state_path: &Path) -> PathBuf {
+    state_path.with_file_name(SESSION_FILE)
+}
+
+/// One window a line, its fields separated by tabs (paths may hold spaces):
+/// `dir`, `file` (empty for none), `line` (empty for none), `diff` or
+/// empty, and the frame as in the state file (empty for none). A line that
+/// can't be read is skipped.
+pub fn parse_session(text: &str) -> Vec<OpenWindow> {
+    text.lines()
+        .filter_map(|line| {
+            let [dir, file, number, diff, frame] = line.split('\t').collect::<Vec<_>>()[..] else { return None };
+            if dir.is_empty() || !matches!(diff, "" | "diff") {
+                return None;
+            }
+            let line = if number.is_empty() { None } else { Some(number.parse().ok()?) };
+            let words: Vec<&str> = frame.split_whitespace().collect();
+            let frame = if words.is_empty() { None } else { Some(parse_frame(&words)?) };
+            let file = (!file.is_empty()).then(|| file.to_string());
+            Some(OpenWindow { dir: PathBuf::from(dir), file, line, diff: diff == "diff", frame })
+        })
+        .collect()
+}
+
+/// The windows as `parse_session` reads them. A window whose paths hold a
+/// tab or a line break (or aren't UTF-8) is left out.
+pub fn format_session(windows: &[OpenWindow]) -> String {
+    let mut out = String::new();
+    for w in windows {
+        let Some(dir) = w.dir.to_str() else { continue };
+        let file = w.file.as_deref().unwrap_or("");
+        if [dir, file].iter().any(|s| s.contains(['\t', '\n', '\r'])) {
+            continue;
+        }
+        let line = w.line.map(|l| l.to_string()).unwrap_or_default();
+        let diff = if w.diff { "diff" } else { "" };
+        let frame = w.frame.as_ref().map(format_frame).unwrap_or_default();
+        out.push_str(&format!("{dir}\t{file}\t{line}\t{diff}\t{frame}\n"));
+    }
+    out
+}
+
+/// The windows open at the last quit; none if there is no file.
+pub fn load_session(path: &Path) -> Vec<OpenWindow> {
+    std::fs::read_to_string(path).map(|text| parse_session(&text)).unwrap_or_default()
+}
+
+/// Replace the list of open windows.
+pub fn save_session(path: &Path, windows: &[OpenWindow]) -> io::Result<()> {
+    write(path, &format_session(windows))
 }
 
 /// Whether `frame` can be used on its display, which is `width` × `height`
@@ -166,6 +243,44 @@ mod tests {
 
     fn frame(x: f32, y: f32, width: f32, height: f32) -> Frame {
         Frame { x, y, width, height, display: None, maximized: false }
+    }
+
+    #[test]
+    fn session_round_trips() {
+        let windows = vec![
+            OpenWindow {
+                dir: "/Users/me/My Project".into(),
+                file: Some("docs/read me.md".into()),
+                line: Some(42),
+                diff: true,
+                frame: Some(Frame { display: Some("AB-12".into()), ..frame(10., 20., 1400., 800.) }),
+            },
+            OpenWindow { dir: "/tmp/other".into(), file: None, line: None, diff: false, frame: None },
+        ];
+        let text = format_session(&windows);
+        assert_eq!(text, "/Users/me/My Project\tdocs/read me.md\t42\tdiff\t10 20 1400 800 display=AB-12\n/tmp/other\t\t\t\t\n");
+        assert_eq!(parse_session(&text), windows);
+    }
+
+    #[test]
+    fn session_skips_bad_lines_and_paths() {
+        let text = "/a\tf.rs\tx\t\t\n/b\t\t\tmaybe\t\n\t\t\t\t\n/c\t\t\t\t1 2\n/d\n/ok\t\t\t\t\n";
+        assert_eq!(parse_session(text).iter().map(|w| w.dir.clone()).collect::<Vec<_>>(), vec![PathBuf::from("/ok")]);
+        let tabbed = OpenWindow { dir: "/a\tb".into(), file: None, line: None, diff: false, frame: None };
+        assert_eq!(format_session(&[tabbed]), "");
+    }
+
+    #[test]
+    fn session_is_replaced_and_lives_beside_the_state() {
+        let dir = std::env::temp_dir().join(format!("codey-session-{}", std::process::id()));
+        let path = session_path(&dir.join("state.txt"));
+        assert_eq!(path, dir.join("session.txt"));
+        let one = OpenWindow { dir: "/one".into(), file: None, line: None, diff: false, frame: None };
+        save_session(&path, &[one.clone(), one.clone()]).unwrap();
+        save_session(&path, std::slice::from_ref(&one)).unwrap();
+        assert_eq!(load_session(&path), vec![one]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(load_session(&path).is_empty());
     }
 
     #[test]

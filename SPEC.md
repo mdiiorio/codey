@@ -66,7 +66,8 @@ Installed as `Codey.app`, codey is one process with one Dock icon and any number
 - **Which role:** the binary checks whether it runs from inside a `.app` bundle (following symlinks). Started by macOS (no arguments, stdin not a terminal; an old-style `-psn_` argument is ignored), it runs as the app. With arguments it is the command line. `codey` typed with no arguments is still a usage error.
 - **Handoff:** after checking, the command line runs `open -a <its bundle> "codey://open?dir=…&file=…&line=…&diff=1&lang=…"`. The values are percent-encoded; `dir` is the canonical directory to list, `file` the path in it (already resolved: a file's repository root, `--diff`'s first changed file). macOS starts the app if needed or passes the URL to the running one, so there is never a second process. If `open` fails, `codey: <message>`, exit 1.
 - **Opening a request:** if a window already shows that directory, it comes to the front, showing the file (if one was asked for) at its line, as a diff with `--diff`. Otherwise listing and loading run off the main thread and a new window opens, its kind's saved frame moved 22 points down and right for each window already open (up to 8). A file that can no longer be shown still opens its folder, with the reason in place of the editor. Other errors (the folder gone since the check) go to stderr.
-- **Finder and the Dock:** a folder or file dropped on the Dock icon, or opened with Open With, opens as `codey PATH` would. Started without a request (from Finder or Spotlight), the app shows the Open panel (folders and files, several at once); cancelling it quits the app.
+- **Finder and the Dock:** a folder or file dropped on the Dock icon, or opened with Open With, opens as `codey PATH` would. Started without a request (from Finder or Spotlight) and with no windows to bring back (see Remembered between runs), the app shows the Open panel (folders and files, several at once); cancelling it quits the app.
+- **Windows come back:** at launch, however it was started, the app first opens the windows that were open when it last quit, each at its own frame, with its file at the cursor's line and the diff pane on if it was. A request that came with the launch is handled after them, so a folder already brought back comes to the front instead of opening twice. A folder that is gone is skipped (on stderr); a file that is gone opens its folder with the reason, as a request would. A binary built by cargo and scripted runs neither keep nor bring back windows.
 - **Windows:** ⌘W closes one; closing the last one quits the app, as does ⌘Q. A request that fails with no window open also quits it, so the app never lingers in the Dock without a window. Menus: Codey (Services, Hide ⌘H, Quit ⌘Q), File (Open… ⌘⇧O, Go to File… ⌘O, Go to Symbol… ⌘R, Go to Symbol in Repository… ⇧⌘R, Go to Definition ⌘B, Back ⌘[, Forward ⌘], Last File ⌃⇥, Close Window ⌘W), View (All Files ⌘1, Changed Files ⌘0, Toggle Diff ⌘D), Window (Minimize ⌘M, Zoom, and the open windows, listed by macOS).
 
 ### Exit codes
@@ -267,6 +268,7 @@ codey keeps each kind of window's size and position, and the tree's width, in a 
 - **Reading** happens each time a window opens, so a new window opens where the last of its kind closed: one small file, no measurable cost. A missing or unreadable file, or an unreadable line in it, is ignored: that setting falls back to its default, with no message.
 - **Using a frame:** only if its display is connected (the main display, for a frame saved without one) and the frame still fits there: at least 400×300, its top edge on the display, and at least 100 points of its title bar on screen. Otherwise the window opens at its default size, centred on the main display. A saved tree width is clamped to 140–600.
 - **Writing** happens as each window closes (⌘W, the red button), and for every window still open as the app quits (⌘Q): the file is read again, that window's kind and the tree's width are updated, and it is written beside and renamed into place, so other kinds' frames are kept and a reader never sees half a file. With several windows open, the last to be saved wins. A failure to write prints `codey: <path>: <message>` on stderr; the exit code stays 0.
+- **Open windows:** `Codey.app` keeps the list of its open windows in `session.txt`, beside `state.txt`, one window a line with tab-separated fields: the folder, the shown file (relative), the cursor's line, `diff` if the diff pane is on, and the window's frame as above. Empty fields mean none; unreadable lines are skipped. It is rewritten whenever a window opens or closes, so a crash leaves a recent list, and as the app quits, with each window's file and line as they are then. Closing the last window (which quits the app) leaves the list empty, so the next launch asks what to open, as other Mac apps do.
 - **Scripted runs** (`--script`) neither read nor write it unless `CODEY_STATE_DIR` is set, so their screenshots don't depend on earlier runs. The runner saves before it exits, as a quit would.
 
 Example:
@@ -275,6 +277,13 @@ Example:
 window dir 120 80 1280 800 display=37D8832A-2D66-02CA-B9F7-8F30A301B230
 window diff 200 100 1400 800
 tree 300
+```
+
+`session.txt` (tabs shown as `→`):
+
+```
+/Users/me/Code/codey→src/viewer.rs→212→→120 80 1280 800 display=37D8832A-2D66-02CA-B9F7-8F30A301B230
+/Users/me/Code/khanjar→docs/MAIN_MENU.md→40→diff→200 100 1400 800
 ```
 
 ## Code layout
@@ -340,7 +349,7 @@ The optional `walkthrough` feature adds the `--script` and `--script-out` flags 
 - vi motions: `w`, `W`, `b` and `B` over words, punctuation, empty and blank lines, Unicode, and the ends of the text; `b` from inside a word.
 - CLI: `--diff` with and without a path; `--diff --line` → exit 2.
 - Directory listing: directories before files, names ignoring case; the walk skips `.git` and empty directories; a missing directory is an error; in a temporary repository, ignored and deleted files are left out and a subdirectory lists only its own files; the changed list has modified, added, untracked and deleted files with their letters, and is relative to a subdirectory (skipped if git isn't installed).
-- Saved state: format and parse round-trip (display id, maximized); bad lines skipped, the rest kept; tree width clamped; a frame fits its display only if large enough and with its title bar on screen; saving merges with the kinds already in the file and creates its directory.
+- Saved state: format and parse round-trip (display id, maximized); bad lines skipped, the rest kept; tree width clamped; a frame fits its display only if large enough and with its title bar on screen; saving merges with the kinds already in the file and creates its directory. Open windows: the list round-trips (paths with spaces, a frame with its display, empty fields), unreadable lines and paths holding a tab are skipped, saving replaces the list, and it lives beside the state file.
 - Watching: a changed path sorted into reading the shown file again, listing again and reading the changed list again: the shown file (even if ignored); an edited listed file and a directory; files and directories appearing and going; `.gitignore`; ignored directories, `.git` and paths outside; the git directory's `index` and `HEAD` and nothing else in it; a cut-off listing passing over unknown files; a path that listing again didn't list passed over until a `.gitignore` changes.
 - Handoff: requests round-trip through the URL (spaces, `&`, `%`, non-UTF-8 directories); `file://` URLs with and without a host; unknown schemes, a missing or relative `dir`, line 0 and bad escapes are refused; a bundle is found only with `Contents/MacOS` and an `Info.plist`.
 - Symbols: the breadcrumb at each line of Rust, C++ (a function's body, an out-of-line method), Swift and Markdown;
@@ -396,8 +405,9 @@ The window stays hidden unless `CODEY_WALKTHROUGH_SHOW` is set. `tests/walkthrou
 27. In a C++ project (an Unreal one), ⇧⌘R and part of a class name list it with its file and line, and Enter opens it there. Holding ⌘ over a method call underlines it; ⌘-click goes to its definition, or lists the header declaration and the `.cpp` definition to choose from. ⌘B does the same from the cursor, and on a name with no definition says so. The first ⇧⌘R in a large repository says `Reading symbols…` and then lists; later ones are instant; after saving a file with a new function from another editor, ⇧⌘R finds it. After a few ⌘-clicks, ⌘[ steps back through them to where each left from, with the view where it was, and ⌘] steps forward again; the File menu lists Back, Forward and Last File with their keys. Ctrl+Tab swaps between the last two files, each where it was left, whether the tree or the editor has the keyboard.
 28. With `codey src/main.rs` open and scrolled, save the file from another editor (one that saves by writing a new file and renaming it, such as Vim, and one that writes in place): the text updates within a moment, the cursor and view stay on the same line, and the change marks follow; the same with the diff pane shown. `git commit` the file: its marks disappear. Delete it: the text stays and the status bar says `deleted on disk`; restore it with `git checkout`: it is shown again. Create a file: it appears in the All list without R; with the Changed list shown, it appears there too. Run `cargo build` with the window open: the tree doesn't flicker and the app stays idle afterwards.
 29. After `scripts/bundle.sh --install`: `codey .` returns to the shell at once and a window opens; Codey has one Dock icon. `codey .` again brings that window forward instead of opening a second; `codey src/main.rs:40` there shows the file at line 40; `codey ~/other` opens a second window, offset from the first, still one Dock icon. The Window menu lists both. ⌘W one: the app keeps running; ⌘W the other: the app quits and leaves the Dock. `codey nope.rs` still prints its error and exits 1 without starting the app.
-30. With Codey not running, double-clicking it in Finder shows the Open panel, and cancelling it quits the app. With a window open, dropping a folder on the Dock icon opens it.
+30. With Codey not running and no windows left open when it last quit, double-clicking it in Finder shows the Open panel, and cancelling it quits the app. With a window open, dropping a folder on the Dock icon opens it.
 31. In a repo with an edited Markdown file (SPEC.md), the editor wraps long paragraphs with a `↩` at the end of each wrapped row, re-wrapping as the window resizes; ⌘D shows the diff with both sides wrapped and unchanged lines level, including after resizing the window and after F7; ⌘D back and forth keeps the cursor's line where it was on screen.
+32. With the installed app, open two folders, one with the diff pane on and the cursor moved down, move and resize both windows, and quit with ⌘Q. Start Codey from the Dock: both windows come back where they were, each with its file at the cursor's line, the first still as a diff, and no Open panel. Quit, then `codey <one of the folders>` from a terminal: both come back and that folder's window is in front, not opened twice. Close both windows with ⌘W, start Codey again: the Open panel shows.
 
 ## Platforms
 
@@ -417,7 +427,7 @@ Resolved from the earlier open questions:
 
 ## Future
 
-- The app: reopening the windows open at the last quit; recent folders in the Dock menu.
+- The app: recent folders in the Dock menu.
 - Watching: keep lines by content rather than by number when lines are added above the view.
 - Diff pane: choosing the base (`--diff <rev>`, staged only); deleted files.
 - Symbols: the breadcrumb in the diff pane; the cursor on the definition's name rather than its line's start; ranking go to definition's list by kind (a `.cpp` definition before its header declaration).
