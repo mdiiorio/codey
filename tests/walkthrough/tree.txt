@@ -33,8 +33,10 @@ shot back_in_tree
 click 40 48         # collapse docs (the first row); alpha.rs stays shown
 shot collapsed
 key cmd-0           # the changed-files list
+wait 0.3            # it is read in the background
 shot changed
 key cmd-0           # again: stays on the changed list
+wait 0.3
 shot changed_again
 click 25 16         # the All tab
 shot all_again
@@ -53,6 +55,7 @@ key j
 key x               # collapse docs and select it
 shot closed
 key shift-r         # read the list again: nothing moved
+wait 0.3
 shot refreshed
 key l
 key h               # expand and collapse again

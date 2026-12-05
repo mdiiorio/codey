@@ -2,20 +2,11 @@
 
 Reviewed on 2026-12-05 at commit `5b13612`. All of `src/` was read. `cargo test` passed (133 passed, 2 ignored) and `cargo clippy --all-targets` gave 16 warnings, 14 of them collapsible `if`s. The walkthrough suite was not run and nothing was measured in a release build, so the performance notes are from reading the code.
 
-Since then the quick fixes have been made: Ruby highlighting, the two misplaced doc comments, `GIT_OPTIONAL_LOCKS=0`, the collapsible `if`s, the pointer arithmetic in `lookup_at`, the `viewer.rs` module doc and a `px_f64` helper. Clippy now gives only the two "very complex type" warnings. Those items are removed below; line numbers are still those of `5b13612`.
+Since then concern 1 (file loads and git on the main thread) has been fixed, and the quick fixes have been made: Ruby highlighting, the two misplaced doc comments, `GIT_OPTIONAL_LOCKS=0`, the collapsible `if`s, the pointer arithmetic in `lookup_at`, the `viewer.rs` module doc and a `px_f64` helper. Clippy now gives only the two "very complex type" warnings. Those items are removed below; line numbers are still those of `5b13612`.
 
-The core is in good shape: the GPUI-free modules are small, tested and carefully bounded. The real concerns are blocking work on the main thread, an oversized `viewer.rs`, and a lot of primitive and stringly typing.
+The core is in good shape: the GPUI-free modules are small, tested and carefully bounded. The remaining concerns are git calls without a timeout, an oversized `viewer.rs`, and a lot of primitive and stringly typing. The concerns keep their original numbers.
 
 ## Architectural concerns
-
-### 1. File loads and git run on the main thread
-
-This is the one that conflicts with the "keep codey fast" rule in AGENTS.md.
-
-- `show_file` (`src/viewer.rs:2971`) calls `(self.load)(&id)` synchronously. That is a file read (up to 64 MB), two git subprocesses in `head_text`, and a Myers diff with a 2 s timeout.
-- The same applies to `show_request`, `navigate`, `set_mode` (⌘0), `tree_refresh` (`R`, which stats every tracked file) and `step_file`.
-- `step_file` (`src/viewer.rs:3060`) is the worst case: it loads changed files in a loop until one has marks.
-- The watcher path (`catch_up`) already does all of this with `background_spawn`, so the pattern exists; the interactive paths just don't use it.
 
 ### 2. git calls have no timeout
 

@@ -2360,6 +2360,30 @@ fn row_count(tree: &TreeState) -> usize {
     (0..).find(|&i| tree.entry(i).is_none()).unwrap_or(0)
 }
 
+/// The file of the changed list after `open` (or before it, unless `down`)
+/// that has changes to show, with what was read of it. The list is read again
+/// first, as showing it does, so it's current. Files that can't be shown or
+/// have no marks (binary, too large, or changed back since) are passed over.
+fn next_changed_file(
+    load_changed: &(dyn Fn() -> Result<dir::Changed, String> + Send + Sync),
+    load: &(dyn Fn(&str) -> Result<ViewerConfig, String> + Send + Sync),
+    open: Option<&str>,
+    down: bool,
+) -> Option<(String, ViewerConfig)> {
+    let files = dir::file_paths(&load_changed().ok()?.nodes);
+    let here = open.and_then(|open| files.iter().position(|f| f == open));
+    let order: Vec<&String> = match (here, down) {
+        (Some(i), true) => files[i + 1..].iter().collect(),
+        (Some(i), false) => files[..i].iter().rev().collect(),
+        (None, true) => files.iter().collect(),
+        (None, false) => files.iter().rev().collect(),
+    };
+    order.into_iter().find_map(|path| {
+        let config = load(path).ok()?;
+        config.marks.as_ref().is_some_and(|m| !m.is_empty()).then(|| (path.clone(), config))
+    })
+}
+
 pub struct DirView {
     /// One tree per list, so each keeps its own selection and open directories.
     trees: [Entity<TreeState>; 2],
@@ -2422,6 +2446,14 @@ pub struct DirView {
     classifier: watch::Classifier,
     /// Watches the directory while the window is open.
     _watch: Task<()>,
+    /// Reading a file to show, in the background. A newer request replaces
+    /// it, which drops (and so cancels) the older one: the last file asked
+    /// for is the one shown.
+    loading: Option<Task<()>>,
+    /// Reading the changed list for ⌘0 (and R on it).
+    changed_reading: Option<Task<()>>,
+    /// Listing the directory again for R.
+    relisting: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -2554,6 +2586,9 @@ impl DirView {
             definition_wanted: None,
             hovered: None,
             _watch: Self::watch(root.clone(), window, cx),
+            loading: None,
+            changed_reading: None,
+            relisting: None,
             root,
             classifier,
             _subscriptions: subscriptions,
@@ -2608,10 +2643,28 @@ impl DirView {
 
     /// The app was asked for a file in this window's folder.
     fn show_request(&mut self, rel: &str, line: Option<u32>, diff: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.record_jump(window, cx);
-        let loaded = (self.load)(rel);
-        let focus = self.show_start(rel.to_string().into(), loaded, line, diff, window, cx);
-        focus.focus(window, cx);
+        self.load_then(rel.to_string().into(), window, cx, move |view, id, loaded, window, cx| {
+            view.record_jump(window, cx);
+            let focus = view.show_start(id, loaded, line, diff, window, cx);
+            focus.focus(window, cx);
+        });
+    }
+
+    /// Read `id` in the background, then hand what was read to `then`, unless
+    /// another file was asked for meanwhile.
+    fn load_then(
+        &mut self,
+        id: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, SharedString, Result<ViewerConfig, String>, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let load = self.load.clone();
+        let path = id.to_string();
+        self.loading = Some(cx.spawn_in(window, async move |this, cx| {
+            let loaded = cx.background_spawn(async move { load(&path) }).await;
+            let _ = this.update_in(cx, |view, window, cx| then(view, id, loaded, window, cx));
+        }));
     }
 
     /// Select `id` in the shown list, expanding the directories above it.
@@ -2625,14 +2678,27 @@ impl DirView {
     }
 
     /// Show one of the two lists and give it the keyboard. The changed list is
-    /// read again every time it is shown.
+    /// read again every time it is shown, in the background: the list shown
+    /// until then is the one the watcher keeps.
     fn set_mode(&mut self, mode: usize, window: &mut Window, cx: &mut Context<Self>) {
         if mode == CHANGED_FILES {
-            let changed = (self.load_changed)();
-            self.apply_changed(changed, false, cx);
+            let load_changed = self.load_changed.clone();
+            self.changed_reading = Some(cx.spawn(async move |this, cx| {
+                let changed = cx.background_spawn(async move { load_changed() }).await;
+                let _ = this.update(cx, |view, cx| {
+                    view.apply_changed(changed, false, cx);
+                    view.select_open(CHANGED_FILES, cx);
+                });
+            }));
         }
         self.mode = mode;
-        // Keep the shown file selected where the new list has it.
+        self.select_open(mode, cx);
+        self.trees[mode].update(cx, |tree, cx| tree.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Keep the shown file selected where list `mode` has it.
+    fn select_open(&mut self, mode: usize, cx: &mut Context<Self>) {
         if let Some(open) = self.open.clone() {
             self.trees[mode].update(cx, |tree, cx| {
                 tree.reveal_item(&open, ScrollStrategy::Center, cx);
@@ -2641,8 +2707,6 @@ impl DirView {
                 }
             });
         }
-        self.trees[mode].update(cx, |tree, cx| tree.focus(window, cx));
-        cx.notify();
     }
 
     /// Select row `ix` of the shown list and scroll it into view.
@@ -2688,11 +2752,12 @@ impl DirView {
 
     fn open_selected(&mut self, go_to_file: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.selected_file(cx) {
-            self.show_file(id, window, cx);
-            // A file that can't be shown has no editor to go to.
-            if go_to_file && self.message.is_none() {
-                self.pane.focus(window, cx);
-            }
+            self.show_file(id, window, cx, move |view, window, cx| {
+                // A file that can't be shown has no editor to go to.
+                if go_to_file && view.message.is_none() {
+                    view.pane.focus(window, cx);
+                }
+            });
             return;
         }
         let expanded = self.trees[self.mode].read(cx).selected_entry().map(|e| e.is_expanded());
@@ -2733,21 +2798,25 @@ impl DirView {
         }
     }
 
-    /// `R`: read the shown list again. The all-files list keeps its open
-    /// directories and its selection where they still exist.
+    /// `R`: read the shown list again, in the background. The all-files list
+    /// keeps its open directories and its selection where they still exist.
     fn tree_refresh(&mut self, _: &TreeRefresh, window: &mut Window, cx: &mut Context<Self>) {
         if self.mode == CHANGED_FILES {
             return self.set_mode(CHANGED_FILES, window, cx);
         }
-        match (self.reload)() {
-            Ok(listing) => {
-                self.apply_listing(listing, cx);
-            }
-            Err(err) => {
-                self.status = format!("codey: {err}").into();
-                cx.notify();
-            }
-        }
+        let reload = self.reload.clone();
+        self.relisting = Some(cx.spawn(async move |this, cx| {
+            let listing = cx.background_spawn(async move { reload() }).await;
+            let _ = this.update(cx, |view, cx| match listing {
+                Ok(listing) => {
+                    view.apply_listing(listing, cx);
+                }
+                Err(err) => {
+                    view.status = format!("codey: {err}").into();
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     /// Show the changed list `changed` read from git. With `keep` (the
@@ -2976,15 +3045,25 @@ impl DirView {
     }
 
     /// Open the file at `id` (relative to the directory), unless it's already
-    /// the one open. Moving the selection never opens a file; `o`, Enter, `g o`
-    /// and a click do.
-    fn show_file(&mut self, id: SharedString, window: &mut Window, cx: &mut Context<Self>) {
+    /// the one open, then run `then`. The file is read in the background.
+    /// Moving the selection never opens a file; `o`, Enter, `g o` and a click do.
+    fn show_file(
+        &mut self,
+        id: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
         if self.open.as_ref() == Some(&id) {
-            return;
+            // Asking for the shown file again drops a slower read of another.
+            self.loading = None;
+            return then(self, window, cx);
         }
-        self.record_jump(window, cx);
-        let loaded = (self.load)(&id);
-        self.show_loaded(id, loaded, false, window, cx);
+        self.load_then(id, window, cx, move |view, id, loaded, window, cx| {
+            view.record_jump(window, cx);
+            view.show_loaded(id, loaded, false, window, cx);
+            then(view, window, cx);
+        });
     }
 
     /// Show a file `load` has read, or why it couldn't. The diff pane, if
@@ -3069,35 +3148,21 @@ impl DirView {
 
     /// Open the next (or previous) file of the changed list after the open
     /// one, at its first change or (`at_last_change`) its last.
+    /// The search runs in the background, as a file load does.
     fn step_file(&mut self, down: bool, at_last_change: bool, window: &mut Window, cx: &mut Context<Self>) {
-        // Read the list again, as showing it does, so it's current. This runs
-        // git, but only on a key press at the end of a file.
-        let Ok(changed) = (self.load_changed)() else {
-            return;
-        };
-        let files = dir::file_paths(&changed.nodes);
-        let here = self.open.as_ref().and_then(|open| files.iter().position(|f| f.as_str() == open.as_ref()));
-        let order: Vec<&String> = match (here, down) {
-            (Some(i), true) => files[i + 1..].iter().collect(),
-            (Some(i), false) => files[..i].iter().rev().collect(),
-            (None, true) => files.iter().collect(),
-            (None, false) => files.iter().rev().collect(),
-        };
-        // Pass over files that can't be shown or have no marks (binary, too
-        // large, or changed back since the list was read).
-        for path in order {
-            let Ok(config) = (self.load)(path) else { continue };
-            if config.marks.as_ref().is_none_or(|m| m.is_empty()) {
-                continue;
-            }
-            let id = SharedString::from(path.clone());
-            self.record_jump(window, cx);
-            self.show_loaded(id.clone(), Ok(config), at_last_change, window, cx);
-            self.pane.place_on_change(!at_last_change, window, cx);
-            self.select_in_tree(&id, cx);
-            self.pane.focus(window, cx);
-            return;
-        }
+        let (load, load_changed, open) = (self.load.clone(), self.load_changed.clone(), self.open.clone());
+        self.loading = Some(cx.spawn_in(window, async move |this, cx| {
+            let found = cx.background_spawn(async move { next_changed_file(&*load_changed, &*load, open.as_deref(), down) }).await;
+            let Some((path, config)) = found else { return };
+            let _ = this.update_in(cx, |view, window, cx| {
+                let id = SharedString::from(path);
+                view.record_jump(window, cx);
+                view.show_loaded(id.clone(), Ok(config), at_last_change, window, cx);
+                view.pane.place_on_change(!at_last_change, window, cx);
+                view.select_in_tree(&id, cx);
+                view.pane.focus(window, cx);
+            });
+        }));
     }
 
     /// Where the cursor is in the shown file, if one is shown.
@@ -3130,12 +3195,21 @@ impl DirView {
         if let Some(here) = here {
             push_place(to, here);
         }
-        self.close_quick_open(false, window, cx);
-        if self.open.as_ref() != Some(&place.path) || !self.showing_file() {
-            let loaded = (self.load)(&place.path);
-            self.show_loaded(place.path.clone(), loaded, false, window, cx);
-            self.select_in_tree(&place.path, cx);
+        self.close_quick_open(true, window, cx);
+        if self.open.as_ref() == Some(&place.path) && self.showing_file() {
+            self.loading = None;
+            return self.arrive(place, window, cx);
         }
+        self.load_then(place.path.clone(), window, cx, move |view, id, loaded, window, cx| {
+            view.show_loaded(id.clone(), loaded, false, window, cx);
+            view.select_in_tree(&id, cx);
+            view.arrive(place, window, cx);
+        });
+    }
+
+    /// Put the cursor at `place` in the shown file and give it the keys, or
+    /// give them to the tree if the file couldn't be shown.
+    fn arrive(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
         if self.message.is_some() {
             self.trees[self.mode].update(cx, |tree, cx| tree.focus(window, cx));
             return;
@@ -3154,15 +3228,21 @@ impl DirView {
 
     /// Open `path`, select it in the tree, and give it the keys (the tree
     /// keeps them if it can't be shown), as quick open's Enter does.
-    fn go_to_path(&mut self, path: SharedString, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_quick_open(false, window, cx);
-        self.show_file(path.clone(), window, cx);
-        self.select_in_tree(&path, cx);
-        if self.message.is_none() {
-            self.pane.focus(window, cx);
-        } else {
-            self.trees[self.mode].update(cx, |tree, cx| tree.focus(window, cx));
-        }
+    /// With `place`, the cursor goes there.
+    fn go_to_path(&mut self, path: SharedString, place: Option<Place>, window: &mut Window, cx: &mut Context<Self>) {
+        // Keys typed while the file is read go where they went before quick open.
+        self.close_quick_open(true, window, cx);
+        self.show_file(path.clone(), window, cx, move |view, window, cx| {
+            view.select_in_tree(&path, cx);
+            if view.message.is_some() {
+                view.trees[view.mode].update(cx, |tree, cx| tree.focus(window, cx));
+                return;
+            }
+            if let Some(place) = place {
+                view.pane.place(place.line, place.column, place.from_top, window, cx);
+            }
+            view.pane.focus(window, cx);
+        });
     }
 
     /// Ctrl+Tab: the file opened before the shown one, so pressing it again
@@ -3170,10 +3250,7 @@ impl DirView {
     fn last_file(&mut self, _: &LastFile, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.recent.iter().find(|path| Some(*path) != self.open.as_ref()).cloned() else { return };
         let place = self.left_at.get(&path).cloned();
-        self.go_to_path(path, window, cx);
-        if let Some(place) = place.filter(|_| self.message.is_none()) {
-            self.pane.place(place.line, place.column, place.from_top, window, cx);
-        }
+        self.go_to_path(path, place, window, cx);
     }
 
     /// ⌘O: show quick open, or give it the keys again if it is shown.
@@ -3319,7 +3396,7 @@ impl DirView {
                 let Some(lookup) = self.definition_wanted.take() else { return };
                 let found = self.definitions_of(&lookup);
                 if found.len() == 1 {
-                    self.close_quick_open(false, window, cx);
+                    self.close_quick_open(true, window, cx);
                     return self.show_definitions(lookup, found, window, cx);
                 }
                 let view = panel.view.clone();
@@ -3338,7 +3415,7 @@ impl DirView {
 
     /// Show `path` with the cursor on `line` (0-based), in the editor.
     fn open_at(&mut self, path: SharedString, line: u32, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_quick_open(false, window, cx);
+        self.close_quick_open(true, window, cx);
         if self.open.as_ref() == Some(&path) && self.showing_file() {
             self.record_jump(window, cx);
             // The symbol is in the editor: swap it back for the diff pane.
@@ -3449,7 +3526,7 @@ impl DirView {
     fn show_panel(&mut self, view: Entity<QuickOpen>, kind: PanelKind, window: &mut Window, cx: &mut Context<Self>) {
         let return_focus = window.focused(cx);
         let events = cx.subscribe_in(&view, window, |this, _, event: &quick_open::Event, window, cx| match event {
-            quick_open::Event::Open(path) => this.go_to_path(path.clone(), window, cx),
+            quick_open::Event::Open(path) => this.go_to_path(path.clone(), None, window, cx),
             quick_open::Event::GoTo(line) => {
                 this.close_quick_open(false, window, cx);
                 this.record_jump(window, cx);
@@ -3557,7 +3634,7 @@ impl Render for DirView {
             // Clicking a file opens it. The tree itself selects the row and keeps the keyboard.
             let (view, id) = (view.clone(), entry.item().id.clone());
             row.on_click(move |_, window, cx| {
-                let _ = view.update(cx, |this, cx| this.show_file(id.clone(), window, cx));
+                let _ = view.update(cx, |this, cx| this.show_file(id.clone(), window, cx, |_, _, _| {}));
             })
         })
         .scroll_bounce(false);
