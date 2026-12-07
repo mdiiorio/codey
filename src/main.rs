@@ -80,6 +80,7 @@ fn main() -> ExitCode {
     // stdin not a terminal; `codey` typed with no arguments is a usage error.
     let user_args = std::env::args_os().skip(1).filter(|a| !a.to_string_lossy().starts_with("-psn_")).count();
     if bundle.is_some() && user_args == 0 && !std::io::stdin().is_terminal() {
+        log_panics();
         viewer::run(None, memory(&None), None, viewer::Mode::App);
         return ExitCode::SUCCESS;
     }
@@ -135,6 +136,34 @@ fn main() -> ExitCode {
     let memory = memory(&script);
     viewer::run(Some(config), memory, script, viewer::Mode::Single);
     ExitCode::SUCCESS
+}
+
+/// The app has no terminal, and a panic inside an AppKit callback aborts
+/// with a crash report that leaves out the panic's message. Append the
+/// message and a backtrace to `~/Library/Logs/Codey/panic.log` too, so a
+/// crash can be traced to its cause.
+fn log_panics() {
+    let Some(home) = std::env::var_os("HOME") else { return };
+    let dir = PathBuf::from(home).join("Library/Logs/Codey");
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write as _;
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("panic.log")) {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let thread = std::thread::current();
+            let _ = writeln!(
+                log,
+                "--- codey {} at unix time {secs}, thread '{}'\n{info}\n{}",
+                env!("CARGO_PKG_VERSION"),
+                thread.name().unwrap_or("?"),
+                std::backtrace::Backtrace::force_capture(),
+            );
+        }
+        default(info);
+    }));
 }
 
 /// Where window frames and the tree width are kept. A scripted run keeps

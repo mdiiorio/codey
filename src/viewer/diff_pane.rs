@@ -244,8 +244,8 @@ impl DiffPane {
             self.editors[i].update(cx, |state, cx| {
                 // An empty name is the editor's plain text.
                 state.set_highlighter(language.unwrap_or(""), cx);
-                state.set_soft_wrap(wrap, window, cx);
                 state.set_value(text, window, cx);
+                state.set_soft_wrap(wrap, window, cx);
                 state.set_spacer_provider(Some(padding), cx);
             });
             self.blocks[i].text_replaced(cx);

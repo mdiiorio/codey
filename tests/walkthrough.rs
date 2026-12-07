@@ -426,6 +426,58 @@ fn git_fixture(name: &str, edit: impl Fn(&str) -> String) -> PathBuf {
     repo
 }
 
+/// Stepping from a file that doesn't wrap to one that does (Markdown) loads
+/// it into the editor hidden behind the diff pane. The editor used to turn
+/// soft wrap on before taking the new text, which left its wrap map holding
+/// the old file's lines; drawing it after ⌘D then panicked (an abort, as it
+/// happened under a key press).
+#[test]
+fn stepping_into_a_wrapped_file_then_toggling_the_diff() {
+    let repo = out_dir("walkthrough-wrap-step-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let ok = Command::new("git")
+            .current_dir(&repo)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .expect("run git")
+            .status
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    let long = "word ".repeat(80);
+    let md = |changed: fn(usize) -> bool, sections: usize| -> String {
+        (0..sections)
+            .map(|i| format!("# Heading {i}\n\n{long}{} {i}\n", if changed(i) { "changed" } else { "line" }))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let rs = |n: usize, twice: fn(usize) -> bool| -> String {
+        (0..n).map(|i| format!("fn f{i}() {{ {} }}\n", if twice(i) { i * 2 } else { i })).collect()
+    };
+    git(&["init", "-q"]);
+    std::fs::write(repo.join("a.md"), md(|_| false, 40)).unwrap();
+    std::fs::write(repo.join("b.rs"), rs(200, |_| false)).unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "base"]);
+    std::fs::write(repo.join("a.md"), md(|i| i % 7 == 0, 30)).unwrap();
+    std::fs::write(repo.join("b.rs"), rs(150, |i| i % 9 == 0)).unwrap();
+
+    let out = out_dir("walkthrough-wrap-step");
+    let script = out_dir("walkthrough-wrap-step-script").with_extension("txt");
+    // ⇧F7 at b.rs's first change steps back to a.md, at its last change.
+    std::fs::write(&script, "wait 1.2\nkey shift-f7\nwait 0.3\nkey b\nwait 0.3\nkey cmd-d\nwait 0.3\nclick 500 300\nwait 0.3\nshot editor\nquit\n")
+        .unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_codey"))
+        .current_dir(&repo)
+        .args(["b.rs", "--diff", "--script", script.to_str().unwrap(), "--script-out", out.to_str().unwrap()])
+        .output()
+        .expect("run codey");
+    let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
+    assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+}
+
 #[test]
 fn diff_sides_stay_level_when_the_cursor_moves() {
     let repo = diff_fixture("walkthrough-diff-repo");

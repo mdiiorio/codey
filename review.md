@@ -6,7 +6,7 @@ The core is in good shape: the GPUI-free modules are small, tested and carefully
 
 ## Progress
 
-Updated 2026-12-07. Fixed on branch `claude/review-md-tasks-3ab8ca` (not merged or pushed):
+Updated 2026-12-07. Fixed on branch `claude/review-md-tasks-3ab8ca`, merged into local `main` (not pushed):
 
 | Item | Fix | Commit |
 |---|---|---|
@@ -18,7 +18,7 @@ Updated 2026-12-07. Fixed on branch `claude/review-md-tasks-3ab8ca` (not merged 
 | 5. Errors erased to `String` | `LoadError`, `GitError` and `DirError` implement `std::error::Error`; the loaders return them; `open.rs` has an `OpenError`; `reload_open` no longer calls `exists()` | `2b06ff5` |
 | 6. The diff computed twice | One `LineDiff`, made at load, gives the marks and the diff pane's alignment; ⌘D on a 200K-line file went from 31 ms to 6 ms | `3106783` |
 
-Current state: `cargo test` passes (142 unit tests). `cargo clippy --all-targets` gives only the two "very complex type" warnings (`src/diff.rs`, `src/symbols.rs`), left as they are. The walkthrough suite passed at 1x; with only a Retina display connected the window renders at 2x and 8 of its 19 tests fail on pixel positions, the same on commits before these changes, so that is the harness, not the app. Making it scale-aware is a separate task.
+Current state: `cargo test` passes (142 unit tests). `cargo clippy --all-targets` gives only the two "very complex type" warnings (`src/diff.rs`, `src/symbols.rs`), left as they are. The walkthrough suite passes, all 20 tests: since `a7ae3a3` the runner draws at 1x on any display, including a Retina one.
 
 Still open, below: concern 4's closures, concern 7 (a decision), the non-idiomatic Rust items, tooling, and the smaller performance notes. Concerns keep their original numbers. Locations below are in the current tree.
 
