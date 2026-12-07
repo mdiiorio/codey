@@ -47,6 +47,12 @@ impl fmt::Display for DirError {
     }
 }
 
+impl std::error::Error for DirError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 /// Whether `list` can read `dir` itself, without listing it.
 pub fn check(dir: &Path) -> Result<(), DirError> {
     std::fs::read_dir(dir).map(drop).map_err(DirError)

@@ -2,19 +2,15 @@
 
 Reviewed on 2026-12-05 at commit `5b13612`. All of `src/` was read. `cargo test` passed (133 passed, 2 ignored) and `cargo clippy --all-targets` gave 16 warnings, 14 of them collapsible `if`s. The walkthrough suite was not run and nothing was measured in a release build, so the performance notes are from reading the code.
 
-Since then concerns 1 (file loads and git on the main thread), 2 (git calls without a timeout) and 3 (`viewer.rs` doing eight jobs: it is now `src/viewer/`, plus `src/config.rs`) have been fixed, the `open.rs` / `viewer` cycle of concern 4 is gone, and the quick fixes have been made: Ruby highlighting, the two misplaced doc comments, `GIT_OPTIONAL_LOCKS=0`, the collapsible `if`s, the pointer arithmetic in `lookup_at`, the `viewer.rs` module doc and a `px_f64` helper. Clippy now gives only the two "very complex type" warnings. Those items are removed below; line numbers are still those of `5b13612`, when all of the GPUI code was in `src/viewer.rs`.
+Since then concerns 1 (file loads and git on the main thread), 2 (git calls without a timeout), 3 (`viewer.rs` doing eight jobs: it is now `src/viewer/`, plus `src/config.rs`) and 5 (errors erased to `String`: the error enums implement `std::error::Error`, the loaders return them, and `open.rs` has an `OpenError`) have been fixed, the `open.rs` / `viewer` cycle of concern 4 is gone, and the quick fixes have been made: Ruby highlighting, the two misplaced doc comments, `GIT_OPTIONAL_LOCKS=0`, the collapsible `if`s, the pointer arithmetic in `lookup_at`, the `viewer.rs` module doc and a `px_f64` helper. Clippy now gives only the two "very complex type" warnings. Those items are removed below; line numbers are still those of `5b13612`, when all of the GPUI code was in `src/viewer.rs`.
 
-The core is in good shape: the GPUI-free modules are small, tested and carefully bounded. The remaining concerns are errors erased to `String` and a lot of primitive and stringly typing. The concerns keep their original numbers.
+The core is in good shape: the GPUI-free modules are small, tested and carefully bounded. The remaining concerns are `DirConfig`'s closures, the diff computed twice, and a lot of primitive and stringly typing. The concerns keep their original numbers.
 
 ## Architectural concerns
 
 ### 4. `DirConfig` carries three closures
 
 `ViewerConfig`, `DirConfig`, `Start` and `Relisting` now live in the GPUI-free `config.rs`, so `open.rs` no longer imports `viewer`. `DirConfig` still carries three `Arc<dyn Fn>` closures that all capture the same root. A plain `Send + Sync` struct holding `root` and `lang`, with `load`, `list` and `changed` methods, would do the same job.
-
-### 5. Errors are erased to `String` too early
-
-`LoadError`, `GitError` and `DirError` are good enums, but none implements `std::error::Error`, and `dir_config`, `load_rel` and the loader types all return `Result<_, String>`. The cost shows in `reload_open` (`src/viewer.rs:2930`), which has to call `exists()` to rediscover whether the error meant "file gone".
 
 ### 6. The diff is computed twice
 

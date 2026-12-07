@@ -67,6 +67,23 @@ impl fmt::Display for LoadError {
     }
 }
 
+impl std::error::Error for LoadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            LoadError::File(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl LoadError {
+    /// The file isn't there (as opposed to there but unreadable), also when
+    /// a directory above it has become a file.
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, LoadError::File(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory))
+    }
+}
+
 /// Like `io::Error`'s Display, but without the "(os error N)" suffix.
 fn describe_io(e: &io::Error) -> String {
     match e.kind() {
@@ -151,6 +168,17 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn gone_is_told_from_unreadable() {
+        let dir = TempDir::new("gone");
+        let blocker = dir.file("blocker", b"x");
+        let gone = |path: &Path| load_path(path, "x").unwrap_err().is_not_found();
+        assert!(gone(&dir.0.join("missing.rs")));
+        assert!(gone(&blocker.join("below.rs")), "a directory above became a file");
+        assert!(!gone(&dir.0), "a directory");
+        assert!(!gone(&dir.file("b.bin", b"\0\x01")), "binary");
     }
 
     #[test]

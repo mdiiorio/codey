@@ -4,7 +4,10 @@
 
 use std::sync::Arc;
 
-use crate::{diff, dir};
+use crate::dir::{self, DirError};
+use crate::diff;
+use crate::file::LoadError;
+use crate::git::GitError;
 
 pub struct ViewerConfig {
     pub title: String,
@@ -54,7 +57,7 @@ impl ViewerConfig {
 
 /// Loads a file by its path relative to the directory. The loaders are
 /// `Send + Sync` so the watcher can run them off the main thread.
-pub type LoadFile = Arc<dyn Fn(&str) -> Result<ViewerConfig, String> + Send + Sync>;
+pub type LoadFile = Arc<dyn Fn(&str) -> Result<ViewerConfig, LoadError> + Send + Sync>;
 
 /// A listing of the directory, as the window shows it.
 pub struct Relisting {
@@ -66,10 +69,10 @@ pub struct Relisting {
 }
 
 /// Lists the directory again.
-pub type ReloadDir = Arc<dyn Fn() -> Result<Relisting, String> + Send + Sync>;
+pub type ReloadDir = Arc<dyn Fn() -> Result<Relisting, DirError> + Send + Sync>;
 
 /// Lists the changed files under the directory, or says why it can't.
-pub type LoadChanged = Arc<dyn Fn() -> Result<dir::Changed, String> + Send + Sync>;
+pub type LoadChanged = Arc<dyn Fn() -> Result<dir::Changed, GitError> + Send + Sync>;
 
 pub struct DirConfig {
     /// Window title while no file is shown.

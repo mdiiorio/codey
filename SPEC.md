@@ -350,7 +350,8 @@ The optional `walkthrough` feature adds the `--script` and `--script-out` flags 
 
 **Unit (`cargo test`):**
 - Language detection: each extension (including uppercase), filename, and shebang case (`env`, `env -S`, versioned interpreters); filename beats extension; `--lang` beats everything; unknown → plain text.
-- File validation: missing, directory, empty file (allowed), NUL detection, size limit, invalid UTF-8 → lossy flag, CRLF normalized, BOM stripped.
+- File validation: missing, directory, empty file (allowed), NUL detection, size limit, invalid UTF-8 → lossy flag, CRLF normalized, BOM stripped. A missing file, or one below a path that became a file, counts as gone; a directory or a binary file doesn't.
+- Opening errors: a directory that can't be listed, a file that can't be shown and a path that doesn't resolve each keep their path and cause, with the same messages as before; the window's loader tells a gone file from an unreadable one.
 - CLI parsing: `path:N` when the path exists vs. doesn't; a file's root is its repository, or its directory outside one; a real filename containing a colon; `--line` overriding `:N`; `+N`; unknown `--lang` → exit 2.
 - Large-file cutoff by size and by line count.
 - Diff alignment: insertions, deletions, replacements, new/deleted files, trailing-newline differences; unchanged lines land on the same row on both sides; each hunk row is the first row of a change; a line's display row and the line at a row (padding rows give the line above), round-tripping. With lines of varied row counts (wrapping) on each side: unchanged pairs start on the same row, both sides end level, and each change starts on its hunk row; with one row a line, the layout is the unwrapped one.

@@ -353,7 +353,7 @@ async fn open_incoming(incoming: handoff::Incoming, frame: Option<state::Frame>,
     let (config, failed_file) = cx
         .background_spawn(async move {
             match open::dir_config(request.clone(), None) {
-                Err(_) if request.file.is_some() => {
+                Err(open::OpenError::File(..)) => {
                     let failed = request.file.clone().map(|file| (file, request.line, request.diff));
                     (open::dir_config(handoff::Request { file: None, ..request }, None), failed)
                 }

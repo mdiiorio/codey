@@ -51,8 +51,8 @@ fn row_count(tree: &TreeState) -> usize {
 /// first, as showing it does, so it's current. Files that can't be shown or
 /// have no marks (binary, too large, or changed back since) are passed over.
 fn next_changed_file(
-    load_changed: &(dyn Fn() -> Result<dir::Changed, String> + Send + Sync),
-    load: &(dyn Fn(&str) -> Result<ViewerConfig, String> + Send + Sync),
+    load_changed: &(dyn Fn() -> Result<dir::Changed, GitError> + Send + Sync),
+    load: &(dyn Fn(&str) -> Result<ViewerConfig, LoadError> + Send + Sync),
     open: Option<&str>,
     down: bool,
 ) -> Option<(String, ViewerConfig)> {
@@ -298,7 +298,7 @@ impl DirView {
     fn show_start(
         &mut self,
         id: SharedString,
-        loaded: Result<ViewerConfig, String>,
+        loaded: Result<ViewerConfig, LoadError>,
         line: Option<u32>,
         diff: bool,
         window: &mut Window,
@@ -343,7 +343,7 @@ impl DirView {
         id: SharedString,
         window: &mut Window,
         cx: &mut Context<Self>,
-        then: impl FnOnce(&mut Self, SharedString, Result<ViewerConfig, String>, &mut Window, &mut Context<Self>) + 'static,
+        then: impl FnOnce(&mut Self, SharedString, Result<ViewerConfig, LoadError>, &mut Window, &mut Context<Self>) + 'static,
     ) {
         let load = self.load.clone();
         let path = id.to_string();
@@ -509,11 +509,11 @@ impl DirView {
     /// watcher), directories closed by hand stay closed and the selection
     /// stays on its file; otherwise every directory is open and the first row
     /// selected. Unchanged with `keep`, nothing happens.
-    fn apply_changed(&mut self, changed: Result<dir::Changed, String>, keep: bool, cx: &mut Context<Self>) {
+    fn apply_changed(&mut self, changed: Result<dir::Changed, GitError>, keep: bool, cx: &mut Context<Self>) {
         let (nodes, marks, note) = match changed {
             Ok(changed) if changed.nodes.is_empty() => (Vec::new(), Default::default(), Some("No changes".to_string())),
             Ok(changed) => (changed.nodes, changed.marks, None),
-            Err(err) => (Vec::new(), Default::default(), Some(capitalize(&err))),
+            Err(err) => (Vec::new(), Default::default(), Some(capitalize(&err.to_string()))),
         };
         let note = note.map(SharedString::from);
         if keep && *self.marks == marks && self.changed_note == note {
@@ -683,7 +683,7 @@ impl DirView {
     /// Show the open file `id` as read again from disk, if it is still open.
     /// A file that is gone keeps its text with a note in the status bar; one
     /// that can no longer be shown says why, as opening it would.
-    fn reload_open(&mut self, id: SharedString, loaded: Result<ViewerConfig, String>, window: &mut Window, cx: &mut Context<Self>) {
+    fn reload_open(&mut self, id: SharedString, loaded: Result<ViewerConfig, LoadError>, window: &mut Window, cx: &mut Context<Self>) {
         if self.open.as_ref() != Some(&id) {
             return;
         }
@@ -697,7 +697,7 @@ impl DirView {
                 self.message = None;
                 self.pane.load(config, false, window, cx);
             }
-            Err(_) if !self.root.join(id.as_ref()).exists() => {
+            Err(err) if err.is_not_found() => {
                 if self.message.is_some() || self.pane.deleted {
                     return;
                 }
@@ -757,7 +757,7 @@ impl DirView {
     fn show_loaded(
         &mut self,
         id: SharedString,
-        loaded: Result<ViewerConfig, String>,
+        loaded: Result<ViewerConfig, LoadError>,
         at_last_change: bool,
         window: &mut Window,
         cx: &mut Context<Self>,

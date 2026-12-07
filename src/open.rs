@@ -3,9 +3,11 @@
 //! handing it on, so every error reaches the terminal with its exit code;
 //! the app builds the window's config from it.
 
+use std::fmt;
+use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::file::{self, LoadedFile};
+use crate::file::{self, LoadError, LoadedFile};
 use crate::handoff::Request;
 use crate::config::{self, DirConfig, ViewerConfig};
 use crate::{diff, dir, git, language};
@@ -20,6 +22,38 @@ pub struct Failure {
 impl Failure {
     fn new(message: impl Into<String>, code: u8) -> Self {
         Self { message: message.into(), code }
+    }
+}
+
+/// Why the app couldn't open what it was asked for. Each keeps the path it
+/// is about, for the message, and its cause.
+#[derive(Debug)]
+pub enum OpenError {
+    /// The path given doesn't resolve.
+    Path(PathBuf, io::Error),
+    /// The directory can't be listed.
+    Dir(PathBuf, dir::DirError),
+    /// The file asked for (relative to the directory) can't be shown.
+    File(String, LoadError),
+}
+
+impl fmt::Display for OpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OpenError::Path(path, err) => write!(f, "{}: {err}", path.display()),
+            OpenError::Dir(dir, err) => write!(f, "{}: {err}", dir.display()),
+            OpenError::File(rel, err) => write!(f, "{rel}: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for OpenError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            OpenError::Path(_, err) => Some(err),
+            OpenError::Dir(_, err) => Some(err),
+            OpenError::File(_, err) => Some(err),
+        }
     }
 }
 
@@ -99,8 +133,8 @@ pub fn resolve_diff(path: &Path, lang: Option<String>) -> Result<Resolved, Failu
 
 /// A path the app was given by Finder or the Dock, as a request. Nothing is
 /// loaded: the window does that.
-pub fn request_for_path(path: &Path) -> Result<Request, String> {
-    let canonical = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+pub fn request_for_path(path: &Path) -> Result<Request, OpenError> {
+    let canonical = std::fs::canonicalize(path).map_err(|e| OpenError::Path(path.to_path_buf(), e))?;
     if canonical.is_dir() {
         return Ok(Request { dir: canonical, file: None, line: None, diff: false, lang: None });
     }
@@ -131,7 +165,7 @@ pub fn file_root(path: &Path) -> (PathBuf, String) {
 /// The file `rel` under `root`, for a window listing `root`. A file gone
 /// from the working tree that `HEAD` has is shown as its `HEAD` version,
 /// marked as removed.
-fn load_rel(root: &Path, rel: &str, lang: Option<Option<&'static str>>, line: Option<u32>) -> Result<ViewerConfig, String> {
+fn load_rel(root: &Path, rel: &str, lang: Option<Option<&'static str>>, line: Option<u32>) -> Result<ViewerConfig, LoadError> {
     let path = root.join(rel);
     let err = match file::load_path(&path, rel) {
         Ok(loaded) => return Ok(viewer_config(loaded, lang, line)),
@@ -139,9 +173,9 @@ fn load_rel(root: &Path, rel: &str, lang: Option<Option<&'static str>>, line: Op
     };
     // Only for a file that is really gone, not one that can't be read.
     if path.symlink_metadata().is_ok() {
-        return Err(err.to_string());
+        return Err(err);
     }
-    let Some((text, lossy)) = git::deleted_text(&path) else { return Err(err.to_string()) };
+    let Some((text, lossy)) = git::deleted_text(&path) else { return Err(err) };
     let loaded = LoadedFile { name: rel.to_string(), path, text, lossy };
     Ok(config_with_base(loaded, lang, line, Gone::Deleted))
 }
@@ -189,14 +223,14 @@ fn config_with_base(loaded: LoadedFile, lang: Option<Option<&'static str>>, init
 
 /// A window's config for `request`: the directory listed, and its file
 /// loaded unless `start` already holds it. Off the main thread in the app.
-pub fn dir_config(request: Request, start: Option<ViewerConfig>) -> Result<DirConfig, String> {
+pub fn dir_config(request: Request, start: Option<ViewerConfig>) -> Result<DirConfig, OpenError> {
     let Request { dir: root, file, line, diff, lang } = request;
     let lang = parse_lang(&lang);
-    let listing = dir::list(&root).map_err(|err| format!("{}: {err}", root.display()))?;
+    let listing = dir::list(&root).map_err(|err| OpenError::Dir(root.clone(), err))?;
     let start = match (file, start) {
         (Some(rel), Some(config)) => Some(config::Start { path: rel, file: config, diff }),
         (Some(rel), None) => {
-            let file = load_rel(&root, &rel, lang, line).map_err(|e| format!("{rel}: {e}"))?;
+            let file = load_rel(&root, &rel, lang, line).map_err(|e| OpenError::File(rel.clone(), e))?;
             Some(config::Start { path: rel, file, diff })
         }
         (None, _) => None,
@@ -206,15 +240,13 @@ pub fn dir_config(request: Request, start: Option<ViewerConfig>) -> Result<DirCo
     // Read again each time the changed-files tab is shown.
     // `R` in the tree lists the directory again.
     let reload_root = root.clone();
-    let reload = move || match dir::list(&reload_root) {
-        Ok(listing) => {
-            let status = dir_status(&listing);
-            Ok(config::Relisting { status, truncated: listing.truncated, nodes: listing.nodes })
-        }
-        Err(err) => Err(err.to_string()),
+    let reload = move || {
+        let listing = dir::list(&reload_root)?;
+        let status = dir_status(&listing);
+        Ok(config::Relisting { status, truncated: listing.truncated, nodes: listing.nodes })
     };
     let changed_root = root.clone();
-    let changed = move || dir::changed(&changed_root).map_err(|e| e.to_string());
+    let changed = move || dir::changed(&changed_root);
     let load_root = root.clone();
     let load = move |rel: &str| load_rel(&load_root, rel, lang, None);
     Ok(DirConfig {
@@ -290,6 +322,36 @@ fn tildify(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_errors_keep_the_path_and_the_cause() {
+        use std::error::Error as _;
+        let tmp = std::env::temp_dir().join(format!("codey-test-open-errors-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("b.bin"), b"\0\x01").unwrap();
+        let request = |dir: &Path, file: Option<&str>| Request { dir: dir.to_path_buf(), file: file.map(String::from), line: None, diff: false, lang: None };
+
+        let missing = tmp.join("missing");
+        let err = dir_config(request(&missing, None), None).err().unwrap();
+        assert!(matches!(err, OpenError::Dir(..)), "{err:?}");
+        assert_eq!(err.to_string(), format!("{}: No such file or directory", missing.display()));
+        assert!(err.source().is_some());
+
+        let err = dir_config(request(&tmp, Some("b.bin")), None).err().unwrap();
+        assert!(matches!(err, OpenError::File(ref rel, LoadError::Binary) if rel == "b.bin"), "{err:?}");
+        assert_eq!(err.to_string(), "b.bin: binary file not shown");
+
+        let err = request_for_path(&missing).unwrap_err();
+        assert!(matches!(err, OpenError::Path(..)), "{err:?}");
+        assert!(err.to_string().starts_with(&format!("{}: ", missing.display())), "{err}");
+
+        // The window's loader says a file is gone rather than unreadable.
+        let config = dir_config(request(&tmp, None), None).unwrap();
+        assert!((config.load)("never-there.rs").err().unwrap().is_not_found());
+        assert!(!(config.load)("b.bin").err().unwrap().is_not_found());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn title_format() {

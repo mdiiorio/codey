@@ -40,6 +40,8 @@ use gpui_kit::base::input::{DiagnosticColors, InputEditorStyle, InputHit, InputH
 use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _;
 
+use crate::file::LoadError;
+use crate::git::GitError;
 use crate::index::{self, Index};
 use crate::quick_open::{self, QuickOpen};
 use crate::symbols::{self, Symbol};

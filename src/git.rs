@@ -80,6 +80,8 @@ impl fmt::Display for GitError {
     }
 }
 
+impl std::error::Error for GitError {}
+
 /// Where Homebrew puts its tools (Apple silicon, then Intel), such as
 /// `git-lfs`, which git runs as a filter in an LFS repository.
 const TOOL_DIRS: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
