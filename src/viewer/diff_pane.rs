@@ -17,7 +17,12 @@ pub(super) struct DiffPage {
 
 /// The diff of the shown file against its `HEAD` version `base`.
 pub(super) fn diff_page(file: &ViewerConfig, base: &str, text: String) -> DiffPage {
-    let alignment = diff::align(base, &text);
+    // The diff made when the file was loaded, with the text the editor got
+    // from the same load. A deleted file has none: its working tree is empty.
+    let alignment = match &file.line_diff {
+        Some(line_diff) if line_diff.fits(base, &text) => diff::align_with(base, &text, line_diff),
+        _ => diff::align(base, &text),
+    };
     let mut status = format!("{} · \u{2212}{} +{}", file.language_display, alignment.removed, alignment.added);
     status.push_str(if file.lossy { " · UTF-8 (lossy)" } else { " · UTF-8" });
     if file.highlighting_off {

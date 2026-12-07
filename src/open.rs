@@ -198,12 +198,13 @@ fn config_with_base(loaded: LoadedFile, lang: Option<Option<&'static str>>, init
     let line_count = loaded.line_count();
     let too_large = language::too_large_to_highlight(loaded.text.len(), line_count);
     let deleted = matches!(gone, Gone::Deleted);
-    let (base, marks) = if deleted {
-        (Some(loaded.text.clone()), Some(diff::removed_marks(&loaded.text)))
+    let (base, marks, line_diff) = if deleted {
+        (Some(loaded.text.clone()), Some(diff::removed_marks(&loaded.text)), None)
     } else {
         let base = git::head_text(&loaded.path);
-        let marks = base.as_deref().map(|base| diff::gutter_marks(base, &loaded.text));
-        (base, marks)
+        let line_diff = base.as_deref().map(|base| diff::line_diff(base, &loaded.text));
+        let marks = line_diff.as_ref().map(|d| diff::marks(d, &loaded.text));
+        (base, marks, line_diff)
     };
     ViewerConfig {
         title: window_title(&loaded, too_large, false, deleted),
@@ -217,6 +218,7 @@ fn config_with_base(loaded: LoadedFile, lang: Option<Option<&'static str>>, init
         highlighting_off: too_large && detected.is_some(),
         initial_line,
         marks,
+        line_diff,
         text: loaded.text,
     }
 }

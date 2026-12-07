@@ -26,6 +26,10 @@ pub struct ViewerConfig {
     /// Changes against `HEAD` for the gutter; `None` outside git (or for an
     /// ignored file), which leaves the gutter without the marks' strip.
     pub marks: Option<Vec<diff::Mark>>,
+    /// The line diff from `base` to `text` that `marks` came from, kept so the
+    /// diff pane (⌘D) doesn't diff the file again. `None` when `marks` is, and
+    /// for a deleted file.
+    pub line_diff: Option<diff::LineDiff>,
     /// The file's `HEAD` version, which the diff pane (⌘D) compares it
     /// with; `None` when `marks` is.
     pub base: Option<String>,

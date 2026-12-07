@@ -163,13 +163,59 @@ pub fn line_count(text: &str) -> usize {
     text.split('\n').count()
 }
 
-/// Diff `old` against `new` and work out the padding that keeps them level.
-pub fn align(old: &str, new: &str) -> Alignment {
+/// The line diff of two texts, as unchanged runs and changes, with
+/// consecutive changed lines merged into one change. The gutter marks and
+/// the diff pane's alignment are both made from it, so a file is diffed once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LineDiff {
+    runs: Vec<Run>,
+    /// Lines the diff counts on each side: those ending in a newline, and a
+    /// last one without.
+    old_end: usize,
+    new_end: usize,
+    /// The lengths of the texts it was made from.
+    old_bytes: usize,
+    new_bytes: usize,
+}
+
+impl LineDiff {
+    /// Whether it could be the diff of `old` and `new`: they are as long as
+    /// the texts it was made from. A cheap guard, not a comparison.
+    pub fn fits(&self, old: &str, new: &str) -> bool {
+        old.len() == self.old_bytes && new.len() == self.new_bytes
+    }
+}
+
+/// Diff `old` against `new` by lines. Bounded by `DIFF_TIMEOUT`, past which
+/// the rest is one change.
+pub fn line_diff(old: &str, new: &str) -> LineDiff {
     let diff = TextDiff::configure()
         .algorithm(Algorithm::Myers)
         .timeout(DIFF_TIMEOUT)
         .diff_lines(old, new);
+    let mut runs: Vec<Run> = Vec::new();
+    for op in diff.ops() {
+        let (old_range, new_range) = (op.old_range(), op.new_range());
+        let changed = !matches!(op, DiffOp::Equal { .. });
+        match runs.last_mut() {
+            // Consecutive non-equal ops are one change.
+            Some(last) if changed && last.changed => {
+                last.old.end = old_range.end;
+                last.new.end = new_range.end;
+            }
+            _ => runs.push(Run { old: old_range, new: new_range, changed }),
+        }
+    }
+    LineDiff { runs, old_end: diff.old_slices().len(), new_end: diff.new_slices().len(), old_bytes: old.len(), new_bytes: new.len() }
+}
 
+/// Diff `old` against `new` and work out the padding that keeps them level.
+pub fn align(old: &str, new: &str) -> Alignment {
+    align_with(old, new, &line_diff(old, new))
+}
+
+/// `align` with the line diff of `old` and `new` already made.
+pub fn align_with(old: &str, new: &str, diff: &LineDiff) -> Alignment {
     let (old_lines, new_lines) = (line_count(old), line_count(new));
     let mut a = Alignment {
         old: Side::default(),
@@ -183,34 +229,21 @@ pub fn align(old: &str, new: &str) -> Alignment {
         new_lines,
     };
 
-    for op in diff.ops() {
-        let (old_range, new_range) = (op.old_range(), op.new_range());
-        let changed = !matches!(op, DiffOp::Equal { .. });
-        match a.runs.last_mut() {
-            // Consecutive non-equal ops are one change.
-            Some(last) if changed && last.changed => {
-                last.old.end = old_range.end;
-                last.new.end = new_range.end;
-            }
-            _ => {
-                if changed {
-                    a.hunk_lines.push((old_range.start, new_range.start));
-                }
-                a.runs.push(Run { old: old_range.clone(), new: new_range.clone(), changed });
-            }
+    for run in diff.runs.iter().filter(|r| r.changed) {
+        a.hunk_lines.push((run.old.start, run.new.start));
+        if !run.old.is_empty() {
+            a.old.changed.push(run.old.clone());
+            a.removed += run.old.len();
         }
-        if changed && !old_range.is_empty() {
-            a.old.changed.push(old_range.clone());
-            a.removed += old_range.len();
-        }
-        if changed && !new_range.is_empty() {
-            a.new.changed.push(new_range.clone());
-            a.added += new_range.len();
+        if !run.new.is_empty() {
+            a.new.changed.push(run.new.clone());
+            a.added += run.new.len();
         }
     }
+    a.runs = diff.runs.clone();
     // The diff counts lines that end in a newline; the editor also shows the
     // empty line after a final newline.
-    let (old_end, new_end) = (diff.old_slices().len(), diff.new_slices().len());
+    let (old_end, new_end) = (diff.old_end, diff.new_end);
     if old_end < old_lines || new_end < new_lines {
         a.runs.push(Run { old: old_end..old_lines, new: new_end..new_lines, changed: false });
     }
@@ -282,47 +315,26 @@ pub fn removed_marks(text: &str) -> Vec<Mark> {
 
 /// The changes from `old` to `new` as gutter marks on `new`: lines added,
 /// lines modified (a change with lines on both sides), and places where lines
-/// were removed.
+/// were removed. The app makes them with `marks` from a `LineDiff` it keeps.
+#[cfg(test)]
 pub fn gutter_marks(old: &str, new: &str) -> Vec<Mark> {
-    let diff = TextDiff::configure()
-        .algorithm(Algorithm::Myers)
-        .timeout(DIFF_TIMEOUT)
-        .diff_lines(old, new);
+    marks(&line_diff(old, new), new)
+}
 
+/// `gutter_marks` from the line diff of a base and `new`.
+pub fn marks(diff: &LineDiff, new: &str) -> Vec<Mark> {
     // Byte offset of each line start in `new`, plus the end of the text.
     let starts = line_starts(new);
     let offset = |line: usize| starts.get(line).copied().unwrap_or(new.len());
-
-    let mut marks = Vec::new();
-    // The current change: lines removed, and the new lines it covers.
-    let mut removed = 0;
-    let mut added: Option<Range<usize>> = None;
-    let mut flush = |removed: &mut usize, added: &mut Option<Range<usize>>, at: usize| {
-        let mark = match (added.take(), *removed) {
-            (Some(lines), 0) => Mark { kind: MarkKind::Added, bytes: offset(lines.start)..offset(lines.end) },
-            (Some(lines), _) => Mark { kind: MarkKind::Modified, bytes: offset(lines.start)..offset(lines.end) },
-            (None, 0) => return,
-            (None, _) => Mark { kind: MarkKind::Deleted, bytes: offset(at)..offset(at) },
-        };
-        *removed = 0;
-        marks.push(mark);
+    let mark = |run: &Run| {
+        let bytes = offset(run.new.start)..offset(run.new.end);
+        match (run.old.is_empty(), run.new.is_empty()) {
+            (_, true) => Mark { kind: MarkKind::Deleted, bytes: bytes.start..bytes.start },
+            (true, false) => Mark { kind: MarkKind::Added, bytes },
+            (false, false) => Mark { kind: MarkKind::Modified, bytes },
+        }
     };
-    for op in diff.ops() {
-        let (old_range, new_range) = (op.old_range(), op.new_range());
-        if matches!(op, DiffOp::Equal { .. }) {
-            flush(&mut removed, &mut added, new_range.start);
-            continue;
-        }
-        removed += old_range.len();
-        if !new_range.is_empty() {
-            added = Some(match added {
-                Some(a) => a.start..new_range.end,
-                None => new_range,
-            });
-        }
-    }
-    flush(&mut removed, &mut added, diff.new_slices().len());
-    marks
+    diff.runs.iter().filter(|r| r.changed).map(mark).collect()
 }
 
 /// Byte offset of each line start in `text`, plus the end of the text.
@@ -511,6 +523,21 @@ fn merge(ranges: &mut Vec<Range<usize>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marks_and_alignment_share_one_diff() {
+        let old = "a\nb\nc\nd\ne\nf\n";
+        let new = "a\nB\nc\nd\nx\ny\nf\ng";
+        let diff = line_diff(old, new);
+        let marks = super::marks(&diff, new);
+        assert_eq!(marks, gutter_marks(old, new));
+        assert_eq!(align_with(old, new, &diff), align(old, new));
+        // Each mark starts on the line its change starts on in the diff pane.
+        let starts = line_starts(new);
+        let mark_lines: Vec<usize> = marks.iter().map(|m| starts.iter().position(|&s| s == m.bytes.start).unwrap()).collect();
+        let hunk_lines: Vec<usize> = align(old, new).hunk_lines.iter().map(|&(_, n)| n).collect();
+        assert_eq!(mark_lines, hunk_lines);
+    }
 
     /// Total rows each side shows: lines plus padding.
     fn rows(text: &str, side: &Side) -> usize {
