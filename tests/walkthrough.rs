@@ -159,8 +159,8 @@ fn bands(image: &RgbaImage) -> Vec<(u32, u32)> {
         while y < column.len() && column[y] == colour {
             y += 1;
         }
-        // Skip anti-aliased edges and borders.
-        if colour != background && y - start >= 5 {
+        // Skip anti-aliased edges and borders, and the tabs above the editor.
+        if colour != background && y - start >= 5 && start as u32 >= EDITOR_TOP {
             runs.push((start as u32, (y - start) as u32));
         }
     }
@@ -178,12 +178,20 @@ fn bands(image: &RgbaImage) -> Vec<(u32, u32)> {
 /// Rows at the bottom of the window taken by the status bar, at most.
 const STATUS_BAR_HEIGHT: u32 = 30;
 
+/// Where the editor starts: below the Code and Terminal tabs.
+const EDITOR_TOP: u32 = 38;
+
+/// The editor row a band starting at `top` is on, counted from 0.
+fn row_of(top: u32, line_height: u32) -> u32 {
+    (top - EDITOR_TOP) / line_height
+}
+
 /// The current-line highlight: the band that doesn't touch the top or bottom
 /// edge (status bar, find bar). Returns its top and height.
 fn current_line(image: &RgbaImage, name: &str) -> (u32, u32) {
     let inner: Vec<_> = bands(image)
         .into_iter()
-        .filter(|&(top, h)| top > 0 && top + h < image.height())
+        .filter(|&(top, h)| top > EDITOR_TOP && top + h < image.height())
         .collect();
     assert_eq!(inner.len(), 1, "{name}: expected one current-line band, found {inner:?}");
     inner[0]
@@ -211,7 +219,7 @@ fn vi_keys_move_the_cursor_and_view() {
 
     // j j j l l w w: line 5, the fifth row from the top.
     let (top, line_height) = current_line(&motion, "motion");
-    assert_eq!(top / line_height, 4, "motion: band at y={top}, line height {line_height}");
+    assert_eq!(row_of(top, line_height), 4, "motion: band at y={top}, line height {line_height}");
 
     // ctrl-d moves the view, and the cursor with it.
     assert!(halfpage != motion, "ctrl-d changed nothing");
@@ -219,7 +227,7 @@ fn vi_keys_move_the_cursor_and_view() {
 
     // ctrl-e past the cursor pins it to the top row.
     let (top, h) = current_line(&pin_top, "pin_top");
-    assert!(top < h, "pin_top: band at y={top}, not on the top row");
+    assert!(top < EDITOR_TOP + h, "pin_top: band at y={top}, not on the top row");
 
     // ctrl-y past the cursor pins it to the bottom row, just above the status bar.
     let (top, h) = current_line(&pin_bottom, "pin_bottom");
@@ -229,10 +237,10 @@ fn vi_keys_move_the_cursor_and_view() {
     // / opens the find bar across the top and focuses its input, so the
     // editor stops drawing its current-line highlight.
     let top_strip = |image: &RgbaImage| -> Vec<[u8; 4]> {
-        (0..h).flat_map(|y| (0..image.width()).map(move |x| (x, y))).map(|(x, y)| image.get_pixel(x, y).0).collect()
+        (EDITOR_TOP..EDITOR_TOP + h).flat_map(|y| (0..image.width()).map(move |x| (x, y))).map(|(x, y)| image.get_pixel(x, y).0).collect()
     };
     assert!(top_strip(&find) != top_strip(&pin_bottom), "/ drew nothing at the top");
-    let inner = bands(&find).into_iter().filter(|&(t, bh)| t > 0 && t + bh < find.height()).count();
+    let inner = bands(&find).into_iter().filter(|&(t, bh)| t > EDITOR_TOP && t + bh < find.height()).count();
     assert_eq!(inner, 0, "/ left the editor focused (current-line band still drawn)");
 }
 
@@ -298,7 +306,7 @@ fn go_to_symbol_lists_and_jumps_to_symbols() {
     // Enter put `pub struct Shape10` (line 137) on the fourth row, as a --line target.
     let jumped = shot("jumped");
     let (top, line_height) = current_line(&jumped, "jumped");
-    assert_eq!(top / line_height, 3, "jumped: band at y={top}, line height {line_height}");
+    assert_eq!(row_of(top, line_height), 3, "jumped: band at y={top}, line height {line_height}");
     assert!(pane(&jumped) != pane(&shot("start")), "Enter didn't move the view");
     // The second cmd-r selects the symbol at the cursor, so the list scrolls.
     assert!(shot("again") != shot("outline"), "the outline didn't follow the cursor");
@@ -363,7 +371,7 @@ fn file_opens_in_its_repository_at_the_line() {
     assert!(distinct_colours(&pane(&image)) > 50, "file pane looks blank or unhighlighted");
     // Line 60 is placed with 3 lines above it: the fourth row.
     let (top, line_height) = current_line(&image, "open");
-    assert_eq!(top / line_height, 3, "band at y={top}, line height {line_height}");
+    assert_eq!(row_of(top, line_height), 3, "band at y={top}, line height {line_height}");
 }
 
 /// Bands in one column of a diff screenshot that don't touch the top or
@@ -384,7 +392,7 @@ fn inner_bands_at(image: &RgbaImage, x: u32) -> Vec<(u32, u32)> {
             y += 1;
         }
         let (top, h) = (start as u32, (y - start) as u32);
-        if colour != background && h >= 5 && top > 0 && top + h < image.height() {
+        if colour != background && h >= 5 && top > EDITOR_TOP && top + h < image.height() {
             runs.push((top, h));
         }
     }
@@ -846,7 +854,7 @@ fn go_to_definition_and_repository_symbols() {
     let panel = |image: &RgbaImage| image::imageops::crop_imm(image, 330, 60, 620, 400).to_image();
     let row = |name: &str| {
         let (top, line_height) = current_line(&shot(name), name);
-        top / line_height
+        row_of(top, line_height)
     };
 
     let (start, helper) = (shot("start"), shot("helper"));
@@ -887,7 +895,7 @@ fn back_and_forward() {
     let tree = |image: &RgbaImage| image::imageops::crop_imm(image, 0, 0, 260, image.height() - STATUS_BAR_HEIGHT).to_image();
     let row = |name: &str| {
         let (top, line_height) = current_line(&shot(name), name);
-        top / line_height
+        row_of(top, line_height)
     };
     let (start, helper) = (tree(&shot("start")), tree(&shot("helper")));
     assert!(helper != start, "cmd-b didn't open lib.rs");
@@ -962,7 +970,7 @@ fn back_a_word() {
     let shot = |name: &str| image::open(out.join(format!("{name}.png"))).unwrap().to_rgba8();
     let row = |name: &str| {
         let (top, line_height) = current_line(&shot(name), name);
-        top / line_height
+        row_of(top, line_height)
     };
     // b from the end of "four": its start, then "three", the empty line, "one".
     assert_eq!(row("four"), 2, "b left line 3");
@@ -1041,4 +1049,48 @@ fn diff_sides_stay_level_when_markdown_wraps() {
     expected.push(false);
     assert_eq!(right_marks, expected, "wrap marks on the right, by row");
     assert!(!marked(w * 55 / 100, w * 59 / 100 - 4, 0), "no wrap mark beside the unwrapped line on the left");
+}
+
+/// Pixels of the red background `printf '\033[41m…'` paints: ANSI red in
+/// the terminal's palette (`ANSI[1]`).
+fn red_cells(image: &RgbaImage) -> usize {
+    image.pixels().filter(|p| [p[0], p[1], p[2]] == [0xcc, 0x66, 0x66]).count()
+}
+
+/// Pixels of the terminal's black background.
+fn black_cells(image: &RgbaImage) -> usize {
+    image.pixels().filter(|p| [p[0], p[1], p[2]] == [0, 0, 0]).count()
+}
+
+#[test]
+fn terminal_tab_runs_a_shell() {
+    let out = out_dir("walkthrough-terminal");
+    let run = Command::new(env!("CARGO_BIN_EXE_codey"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        // A plain shell, so the user's prompt and rc files don't matter.
+        .env("SHELL", "/bin/sh")
+        .args(["tests/walkthrough/tree", "--script", "tests/walkthrough/terminal.txt", "--script-out", out.to_str().unwrap()])
+        .output()
+        .expect("run codey");
+    let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
+    assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+    for line in results.lines() {
+        assert!(line.contains("-> ok"), "{results}");
+    }
+    assert!(!results.contains("not handled"), "{results}");
+
+    let shot = |name: &str| image::open(out.join(format!("{name}.png"))).unwrap().to_rgba8();
+    let code = shot("code");
+    assert!(pane(&shot("terminal")) != pane(&code), "Ctrl+` didn't show the terminal");
+    // Black, in light and dark mode: most of the pane.
+    let terminal = pane(&shot("terminal"));
+    assert!(black_cells(&terminal) > (terminal.width() * terminal.height()) as usize / 2, "the terminal isn't black");
+    let red = red_cells(&pane(&shot("red")));
+    assert!(red > 1000 && red_cells(&pane(&shot("terminal"))) == 0, "the shell didn't print the red block ({red} px)");
+    // F7 and Ctrl+Tab went to the shell, not to the file's changes or the last file.
+    assert!(red_cells(&pane(&shot("keys_stay"))) > 1000, "F7 or Ctrl+Tab left the terminal");
+    assert!(shot("back") == shot("code_end"), "Ctrl+` didn't give the file back the keys, as it was");
+    assert!(red_cells(&pane(&shot("back"))) == 0, "the terminal still shows over the file");
+    assert!(red_cells(&pane(&shot("again"))) > 1000, "⌘T didn't show the terminal with its screen kept");
+    assert!(shot("restarted") != shot("exited"), "Enter didn't start a new shell");
 }

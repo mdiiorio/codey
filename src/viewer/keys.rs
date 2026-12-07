@@ -47,6 +47,8 @@ actions!(
         LastFile,
         LineStart,
         LineEnd,
+        ToggleTerminal,
+        ShowTerminal,
     ]
 );
 
@@ -82,6 +84,8 @@ pub(super) fn set_menus(cx: &mut App) {
             MenuItem::action("Changed Files", ShowChangedFiles),
             MenuItem::separator(),
             MenuItem::action("Toggle Diff", ToggleDiff),
+            MenuItem::action("Terminal", ShowTerminal),
+            MenuItem::action("Toggle Terminal", ToggleTerminal),
         ]),
         // GPUI makes the menu named "Window" the one macOS lists windows in.
         Menu::new("Window").items([MenuItem::action("Minimize", Minimize), MenuItem::action("Zoom", Zoom)]),
@@ -140,12 +144,16 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", FocusFile, Some(TREE_CONTEXT)),
     ]);
     quick_open::bind_keys(cx);
+    terminal::bind_keys(cx);
+    // As in VS Code, on every platform: the terminal tab and back.
+    cx.bind_keys([KeyBinding::new("ctrl-`", ToggleTerminal, None)]);
     // Ctrl+Tab on every platform, as in browsers and IDEs.
     cx.bind_keys([KeyBinding::new("ctrl-tab", LastFile, None)]);
     #[cfg(target_os = "macos")]
     cx.bind_keys([
         KeyBinding::new("cmd-0", ShowChangedFiles, None),
         KeyBinding::new("cmd-d", ToggleDiff, None),
+        KeyBinding::new("cmd-t", ShowTerminal, None),
         KeyBinding::new("cmd-o", GoToFile, None),
         KeyBinding::new("cmd-r", GoToSymbol, None),
         KeyBinding::new("cmd-shift-r", GoToRepositorySymbol, None),
@@ -167,6 +175,8 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-0", ShowChangedFiles, None),
         // Ctrl+D is vi's half page down.
         KeyBinding::new("ctrl-shift-d", ToggleDiff, None),
+        // Ctrl+T belongs to the shell (transpose).
+        KeyBinding::new("ctrl-shift-t", ShowTerminal, None),
         KeyBinding::new("ctrl-o", GoToFile, None),
         KeyBinding::new("ctrl-r", GoToSymbol, None),
         KeyBinding::new("ctrl-shift-r", GoToRepositorySymbol, None),

@@ -1,0 +1,45 @@
+# The terminal tab: Ctrl+` opens it, keys go to the shell, Ctrl+` goes back.
+wait 1
+key cmd-o
+type alpha
+key enter
+wait 0.5
+shot code
+key ctrl-`
+wait 2
+shot terminal
+# A red block, to find in the screenshot.
+type printf '\033[41m%20s\033[0m\n' ''
+key enter
+wait 1
+shot red
+# F7 and Ctrl+Tab belong to the shell here: the tab stays.
+key f7
+key ctrl-tab
+wait 0.3
+shot keys_stay
+key ctrl-`
+wait 0.3
+# The hidden window gets no focus events, so the block cursor comes back
+# only once it moves: down and up again.
+key j
+key k
+shot back
+# ⌘T switches to the terminal too.
+key cmd-t
+wait 0.3
+shot again
+type exit
+key enter
+wait 1
+shot exited
+key enter
+wait 2
+shot restarted
+# Back to the file once more, to compare with `back`: both late enough for
+# highlighting, which has no signal, to have finished.
+key ctrl-`
+wait 0.3
+key j
+key k
+shot code_end

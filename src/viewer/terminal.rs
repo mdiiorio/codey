@@ -1,0 +1,674 @@
+//! The terminal tab: `alacritty_terminal` runs the shell on a pty and keeps
+//! the screen; this draws the visible rows with GPUI and turns keystrokes
+//! into the bytes a terminal sends.
+//!
+//! Not yet: selection and copy, mouse reporting, IME, links.
+
+use std::borrow::Cow;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use alacritty_terminal::event::{Event, EventListener, WindowSize};
+use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
+use alacritty_terminal::grid::{Dimensions as _, Scroll};
+use alacritty_terminal::sync::FairMutex;
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::test::TermSize;
+use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::tty;
+use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
+use futures::StreamExt as _;
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::*;
+
+actions!(terminal, [Paste]);
+
+/// The terminal's key context.
+const CONTEXT: &str = "Terminal";
+
+/// Lines of scrollback kept.
+const SCROLLBACK: usize = 10_000;
+
+pub(super) fn bind_keys(cx: &mut App) {
+    // Keys the window binds without a context belong to the shell here:
+    // `NoAction` switches the binding off, so the key reaches `key_down`.
+    // Only ⌘ shortcuts and Ctrl+` stay with the window.
+    let to_shell = ["tab", "shift-tab", "f7", "shift-f7", "alt-f7", "shift-alt-f7", "ctrl-tab", "shift-f10", "ctrl-shift-i"];
+    cx.bind_keys(to_shell.map(|key| KeyBinding::new(key, NoAction, Some(CONTEXT))));
+    cx.bind_keys([
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-v", Paste, Some(CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-v", Paste, Some(CONTEXT)),
+    ]);
+}
+
+/// Hands the pty thread's events to the view.
+#[derive(Clone)]
+struct Listener(UnboundedSender<Event>);
+
+impl EventListener for Listener {
+    fn send_event(&self, event: Event) {
+        let _ = self.0.unbounded_send(event);
+    }
+}
+
+/// A shell running on a pty: the screen it draws on, and the pty thread's
+/// inbox. Dropping it ends the thread, which hangs up the shell.
+pub(super) struct Shell {
+    term: Arc<FairMutex<Term<Listener>>>,
+    sender: EventLoopSender,
+    events: Option<UnboundedReceiver<Event>>,
+}
+
+impl Shell {
+    /// Starts the user's login shell in `cwd`, `size` columns by lines.
+    pub(super) fn start(cwd: PathBuf, size: (usize, usize), cell: Size<Pixels>) -> anyhow::Result<Self> {
+        let (tx, events) = unbounded();
+        let listener = Listener(tx);
+        let config = Config { scrolling_history: SCROLLBACK, ..Config::default() };
+        let term = Arc::new(FairMutex::new(Term::new(config, &TermSize::new(size.0, size.1), listener.clone())));
+        let options = tty::Options {
+            shell: None,
+            working_directory: Some(cwd),
+            drain_on_exit: false,
+            env: [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "codey")]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        };
+        let pty = tty::new(&options, window_size(size, cell), 0)?;
+        let event_loop = EventLoop::new(term.clone(), listener, pty, false, false)?;
+        let sender = event_loop.channel();
+        event_loop.spawn();
+        Ok(Self { term, sender, events: Some(events) })
+    }
+
+    fn send(&self, msg: Msg) {
+        let _ = self.sender.send(msg);
+    }
+
+    fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
+        self.send(Msg::Input(bytes.into()));
+    }
+}
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        self.send(Msg::Shutdown);
+    }
+}
+
+fn window_size(size: (usize, usize), cell: Size<Pixels>) -> WindowSize {
+    WindowSize {
+        num_cols: size.0 as u16,
+        num_lines: size.1 as u16,
+        cell_width: f32::from(cell.width) as u16,
+        cell_height: f32::from(cell.height) as u16,
+    }
+}
+
+/// Size the first shell starts at, before the tab is laid out.
+const START_SIZE: (usize, usize) = (80, 24);
+const START_CELL: Size<Pixels> = Size { width: px(8.), height: px(16.) };
+
+pub(super) struct TerminalView {
+    cwd: PathBuf,
+    shell: Shell,
+    focus: FocusHandle,
+    /// Columns and lines the pty was last told, and the cell size then.
+    size: (usize, usize),
+    cell: Size<Pixels>,
+    /// The shell's title (OSC 0/2), if it set one.
+    title: Option<SharedString>,
+    /// The shell exited; Enter starts a new one.
+    exited: bool,
+    /// Why the last restart failed.
+    restart_error: Option<SharedString>,
+    _events: Task<()>,
+}
+
+impl TerminalView {
+    /// A view of `shell`, started in `cwd` with `Shell::start`. The shell is
+    /// started first so that a failure can be shown instead of the tab.
+    pub(super) fn new(cwd: PathBuf, mut shell: Shell, cx: &mut Context<Self>) -> Self {
+        let events = Self::listen(shell.events.take(), cx);
+        Self { cwd, shell, focus: cx.focus_handle(), size: START_SIZE, cell: START_CELL, title: None, exited: false, restart_error: None, _events: events }
+    }
+
+    fn listen(rx: Option<UnboundedReceiver<Event>>, cx: &mut Context<Self>) -> Task<()> {
+        let Some(mut rx) = rx else { return Task::ready(()) };
+        cx.spawn(async move |this, cx| {
+            while let Some(event) = rx.next().await {
+                // Take whatever else is queued, so a burst of output redraws once.
+                let mut batch = vec![event];
+                while let Ok(more) = rx.try_recv() {
+                    batch.push(more);
+                }
+                let alive = this.update(cx, |this, cx| {
+                    for event in batch {
+                        this.on_event(event, cx);
+                    }
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    pub(super) fn focus_handle(&self) -> &FocusHandle {
+        &self.focus
+    }
+
+    pub(super) fn title(&self) -> Option<&SharedString> {
+        self.title.as_ref()
+    }
+
+    /// A new shell in place of one that exited, at the current size.
+    fn restart(&mut self, cx: &mut Context<Self>) {
+        match Shell::start(self.cwd.clone(), self.size, self.cell) {
+            Ok(mut shell) => {
+                self._events = Self::listen(shell.events.take(), cx);
+                self.shell = shell;
+                self.exited = false;
+                self.title = None;
+                self.restart_error = None;
+            }
+            Err(err) => self.restart_error = Some(format!("Can't start a shell: {err}").into()),
+        }
+        cx.notify();
+    }
+
+    fn on_event(&mut self, event: Event, cx: &mut Context<Self>) {
+        match event {
+            Event::PtyWrite(text) => self.shell.write(text.into_bytes()),
+            Event::Title(title) => self.title = Some(title.into()),
+            Event::ResetTitle => self.title = None,
+            Event::ClipboardStore(_, text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            Event::ClipboardLoad(_, format) => {
+                let text = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+                self.shell.write(format(&text).into_bytes());
+            }
+            Event::TextAreaSizeRequest(format) => self.shell.write(format(window_size(self.size, self.cell)).into_bytes()),
+            Event::ChildExit(_) | Event::Exit => self.exited = true,
+            _ => {}
+        }
+    }
+
+    /// Fits the terminal to `bounds`, telling the shell if that changes its size.
+    fn fit(&mut self, bounds: Bounds<Pixels>, cell: Size<Pixels>) {
+        let cols = ((bounds.size.width / cell.width).floor() as usize).max(2);
+        let lines = ((bounds.size.height / cell.height).floor() as usize).max(1);
+        if (cols, lines) == self.size && cell == self.cell {
+            return;
+        }
+        (self.size, self.cell) = ((cols, lines), cell);
+        self.shell.term.lock().resize(TermSize::new(cols, lines));
+        self.shell.send(Msg::Resize(window_size(self.size, cell)));
+    }
+
+    fn write(&mut self, bytes: impl Into<Cow<'static, [u8]>>) {
+        // Typing returns to the bottom, as in other terminals.
+        self.shell.term.lock().scroll_display(Scroll::Bottom);
+        self.shell.write(bytes);
+    }
+
+    fn mode(&self) -> TermMode {
+        *self.shell.term.lock().mode()
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.exited {
+            if event.keystroke.key == "enter" && !event.keystroke.modifiers.modified() {
+                self.restart(cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        let Some(bytes) = key_bytes(&event.keystroke, self.mode()) else {
+            return;
+        };
+        self.write(bytes);
+        cx.stop_propagation();
+    }
+
+    fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else { return };
+        if self.exited {
+            return;
+        }
+        let text = text.replace("\r\n", "\r").replace('\n', "\r");
+        let bytes = if self.mode().contains(TermMode::BRACKETED_PASTE) {
+            format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', ""))
+        } else {
+            text
+        };
+        self.write(bytes.into_bytes());
+    }
+
+    fn scroll(&mut self, event: &ScrollEvent, line_height: Pixels, cx: &mut Context<Self>) {
+        let dy = event.delta.pixel_delta(line_height).y;
+        let lines = (dy / line_height).round() as i32;
+        if lines == 0 {
+            return;
+        }
+        let mode = self.mode();
+        if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
+            // Full-screen programs without mouse reporting get arrow keys.
+            let key: &[u8] = if lines > 0 { b"\x1bOA" } else { b"\x1bOB" };
+            let bytes: Vec<u8> = key.iter().copied().cycle().take(key.len() * lines.unsigned_abs() as usize).collect();
+            self.shell.write(bytes);
+        } else {
+            self.shell.term.lock().scroll_display(Scroll::Delta(lines));
+            cx.notify();
+        }
+    }
+}
+
+impl Render for TerminalView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let font = font(super::code_font(cx));
+        let font_size = cx.theme().mono_font_size;
+        let cell = cell_size(&font, font_size, window);
+        let background: Hsla = rgb(BACKGROUND).into();
+        let view = cx.entity();
+        let exited = self.exited.then(|| {
+            div()
+                .absolute()
+                .bottom_2()
+                .right_3()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(self.restart_error.clone().unwrap_or_else(|| "The shell exited. Press Enter to start a new one.".into()))
+        });
+        div()
+            .id("terminal")
+            .key_context(CONTEXT)
+            .track_focus(&self.focus)
+            .size_full()
+            .relative()
+            .bg(background)
+            .p_1()
+            .on_key_down(cx.listener(Self::key_down))
+            .on_action(cx.listener(Self::paste))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)))
+            .on_scroll(cx.listener(move |this, event, _, cx| this.scroll(event, cell.height, cx)))
+            .child(
+                canvas(
+                    move |bounds, _, cx| {
+                        view.update(cx, |this, _| this.fit(bounds, cell));
+                        view.clone()
+                    },
+                    move |bounds, view, window, cx| {
+                        let focused = view.read(cx).focus.is_focused(window);
+                        let term = view.read(cx).shell.term.clone();
+                        let term = term.lock();
+                        paint(&term, bounds, cell, &font, font_size, focused, window, cx);
+                    },
+                )
+                .size_full(),
+            )
+            .children(exited)
+    }
+}
+
+/// A character cell: the code font's advance, and a line height to match the editor's.
+fn cell_size(font: &Font, font_size: Pixels, window: &Window) -> Size<Pixels> {
+    let text = window.text_system();
+    let id = text.resolve_font(font);
+    let width = text.advance(id, font_size, 'm').map(|s| s.width).unwrap_or(font_size * 0.6);
+    size(width, (font_size * 1.4).round())
+}
+
+/// One run of cells with the same look, painted as one shaped line.
+struct Run {
+    col: usize,
+    cells: usize,
+    text: String,
+    fg: Hsla,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint(
+    term: &Term<Listener>,
+    bounds: Bounds<Pixels>,
+    cell: Size<Pixels>,
+    font: &Font,
+    font_size: Pixels,
+    focused: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let palette = Palette::new(term);
+    let content = term.renderable_content();
+    let offset = content.display_offset as i32;
+    let cursor = content.cursor;
+    let show_cursor = cursor.shape != CursorShape::Hidden && content.mode.contains(TermMode::SHOW_CURSOR);
+    let cursor_at = (cursor.point.line.0 + offset, cursor.point.column.0);
+    let caret: Hsla = rgb(CURSOR).into();
+
+    let lines = term.screen_lines();
+    let mut rows: Vec<Vec<Run>> = (0..lines).map(|_| Vec::new()).collect();
+    let mut quads: Vec<(Bounds<Pixels>, Hsla)> = Vec::new();
+    let origin = bounds.origin;
+    let cell_bounds = |line: usize, col: usize, cells: usize| {
+        Bounds::new(
+            point(origin.x + cell.width * col as f32, origin.y + cell.height * line as f32),
+            size(cell.width * cells as f32, cell.height),
+        )
+    };
+
+    for indexed in content.display_iter {
+        let line = indexed.point.line.0 + offset;
+        if line < 0 || line as usize >= lines {
+            continue;
+        }
+        let line = line as usize;
+        let col = indexed.point.column.0;
+        let flags = indexed.cell.flags;
+        if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+            continue;
+        }
+        let wide = if flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
+        let (mut fg, mut bg) = (palette.color(indexed.cell.fg, flags), palette.color(indexed.cell.bg, Flags::empty()));
+        if flags.contains(Flags::INVERSE) {
+            std::mem::swap(&mut fg, &mut bg);
+        }
+        if flags.contains(Flags::DIM) {
+            fg = fg.opacity(0.7);
+        }
+        let is_cursor = show_cursor && (line as i32, col) == cursor_at;
+        if is_cursor && focused && cursor.shape == CursorShape::Block {
+            bg = caret;
+            fg = palette.background;
+        }
+        if bg != palette.background {
+            match quads.last_mut() {
+                Some((b, c)) if *c == bg && b.top() == cell_bounds(line, col, 1).top() && b.right() == cell_bounds(line, col, 1).left() => {
+                    b.size.width += cell.width * wide as f32;
+                }
+                _ => quads.push((cell_bounds(line, col, wide), bg)),
+            }
+        }
+        if is_cursor && !(focused && cursor.shape == CursorShape::Block) {
+            let b = cell_bounds(line, col, wide);
+            let mark = match cursor.shape {
+                CursorShape::Underline => Bounds::new(point(b.left(), b.bottom() - px(2.)), size(b.size.width, px(2.))),
+                CursorShape::Beam => Bounds::new(b.origin, size(px(2.), b.size.height)),
+                _ => b,
+            };
+            quads.push((mark, caret.opacity(if focused { 1. } else { 0.5 })));
+        }
+        let c = if flags.contains(Flags::HIDDEN) || indexed.cell.c == '\0' { ' ' } else { indexed.cell.c };
+        let bold = flags.contains(Flags::BOLD);
+        let italic = flags.contains(Flags::ITALIC);
+        let underline = flags.intersects(Flags::ALL_UNDERLINES);
+        let row = &mut rows[line];
+        // Wide characters get a run of their own, two cells wide, so the grid stays aligned.
+        match row.last_mut() {
+            Some(run)
+                if wide == 1
+                    && run.text.len() == run.cells
+                    && run.col + run.cells == col
+                    && run.fg == fg
+                    && run.bold == bold
+                    && run.italic == italic
+                    && run.underline == underline
+                    && c.is_ascii() =>
+            {
+                run.text.push(c);
+                run.cells += 1;
+            }
+            _ => row.push(Run { col, cells: wide, text: c.to_string(), fg, bold, italic, underline }),
+        }
+        if let Some(extra) = indexed.cell.zerowidth() {
+            let run = rows[line].last_mut().expect("just pushed");
+            run.text.extend(extra);
+        }
+    }
+
+    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        for (b, color) in quads {
+            window.paint_quad(fill(b, color));
+        }
+        let text = window.text_system().clone();
+        for (line, runs) in rows.into_iter().enumerate() {
+            for run in runs {
+                if run.text.trim().is_empty() {
+                    continue;
+                }
+                let mut f = font.clone();
+                if run.bold {
+                    f.weight = FontWeight::BOLD;
+                }
+                if run.italic {
+                    f.style = FontStyle::Italic;
+                }
+                let style = TextRun {
+                    len: run.text.len(),
+                    font: f,
+                    color: run.fg,
+                    background_color: None,
+                    underline: run.underline.then(|| UnderlineStyle { thickness: px(1.), color: Some(run.fg), wavy: false }),
+                    strikethrough: None,
+                };
+                let chars = run.text.chars().count().max(1);
+                // Every glyph exactly one cell (two for a wide character) wide.
+                let advance = cell.width * (run.cells as f32 / chars as f32);
+                let shaped = text.shape_line(run.text.into(), font_size, &[style], Some(advance));
+                let at = cell_bounds(line, run.col, 1).origin;
+                let _ = shaped.paint(at, cell.height, TextAlign::Left, None, window, cx);
+            }
+        }
+    });
+}
+
+/// The terminal is black in light and dark mode alike, with light text.
+const BACKGROUND: u32 = 0x000000;
+const FOREGROUND: u32 = 0xe5e5e5;
+const CURSOR: u32 = 0xe5e5e5;
+
+/// The terminal's colours: light text on black, a fixed ANSI palette, and
+/// whatever the program changed with OSC 4/10/11.
+struct Palette {
+    foreground: Hsla,
+    background: Hsla,
+    set: alacritty_terminal::term::color::Colors,
+}
+
+impl Palette {
+    fn new(term: &Term<Listener>) -> Self {
+        let set = *term.colors();
+        let rgb_of = |c: Option<Rgb>, fallback: u32| c.map(to_hsla).unwrap_or_else(|| rgb(fallback).into());
+        Self {
+            foreground: rgb_of(set[NamedColor::Foreground], FOREGROUND),
+            background: rgb_of(set[NamedColor::Background], BACKGROUND),
+            set,
+        }
+    }
+
+    fn color(&self, color: Color, flags: Flags) -> Hsla {
+        match color {
+            Color::Spec(rgb) => to_hsla(rgb),
+            Color::Named(NamedColor::Foreground | NamedColor::BrightForeground) => self.foreground,
+            Color::Named(NamedColor::DimForeground) => self.foreground.opacity(0.7),
+            Color::Named(NamedColor::Background) => self.background,
+            Color::Named(NamedColor::Cursor) => self.foreground,
+            Color::Named(named) => {
+                let mut index = named as usize;
+                if index >= NamedColor::DimBlack as usize {
+                    index -= NamedColor::DimBlack as usize;
+                }
+                // Bold text in one of the first eight colours uses its bright twin.
+                if flags.contains(Flags::BOLD) && index < 8 {
+                    index += 8;
+                }
+                self.indexed(index)
+            }
+            Color::Indexed(i) => self.indexed(i as usize),
+        }
+    }
+
+    fn indexed(&self, i: usize) -> Hsla {
+        if let Some(rgb) = self.set[i] {
+            return to_hsla(rgb);
+        }
+        if i < 16 {
+            return rgb(ANSI[i]).into();
+        }
+        if i < 232 {
+            let i = i - 16;
+            let level = |v: usize| if v == 0 { 0 } else { 55 + v as u32 * 40 };
+            let (r, g, b) = (level(i / 36), level(i / 6 % 6), level(i % 6));
+            return rgb((r << 16) | (g << 8) | b).into();
+        }
+        let v = 8 + (i as u32 - 232) * 10;
+        rgb((v << 16) | (v << 8) | v).into()
+    }
+}
+
+fn to_hsla(c: Rgb) -> Hsla {
+    rgb(((c.r as u32) << 16) | ((c.g as u32) << 8) | c.b as u32).into()
+}
+
+/// The 16 ANSI colours, for a black background.
+const ANSI: [u32; 16] = [
+    0x1d1f21, 0xcc6666, 0xb5bd68, 0xf0c674, 0x81a2be, 0xb294bb, 0x8abeb7, 0xc5c8c6, //
+    0x666666, 0xd54e53, 0xb9ca4a, 0xe7c547, 0x7aa6da, 0xc397d8, 0x70c0b1, 0xeaeaea,
+];
+
+/// The bytes a terminal sends for a keystroke, or `None` to leave it to the
+/// window (⌘ shortcuts, bare modifiers).
+fn key_bytes(keystroke: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
+    let m = &keystroke.modifiers;
+    if m.platform || m.function && keystroke.key == "fn" {
+        return None;
+    }
+    let app_cursor = mode.contains(TermMode::APP_CURSOR);
+    // xterm's modifier parameter: 1 + shift + 2·alt + 4·ctrl.
+    let param = 1 + m.shift as u8 + 2 * m.alt as u8 + 4 * m.control as u8;
+    let cursor = |c: char| -> Vec<u8> {
+        if param > 1 {
+            format!("\x1b[1;{param}{c}").into_bytes()
+        } else if app_cursor {
+            format!("\x1bO{c}").into_bytes()
+        } else {
+            format!("\x1b[{c}").into_bytes()
+        }
+    };
+    let tilde = |n: u8| -> Vec<u8> {
+        if param > 1 { format!("\x1b[{n};{param}~").into_bytes() } else { format!("\x1b[{n}~").into_bytes() }
+    };
+    let bytes = match keystroke.key.as_str() {
+        "enter" => {
+            if m.shift || m.alt {
+                b"\x1b\r".to_vec()
+            } else {
+                b"\r".to_vec()
+            }
+        }
+        "backspace" => {
+            if m.alt {
+                b"\x1b\x7f".to_vec()
+            } else if m.control {
+                b"\x08".to_vec()
+            } else {
+                b"\x7f".to_vec()
+            }
+        }
+        "escape" => b"\x1b".to_vec(),
+        "tab" => if m.shift { b"\x1b[Z".to_vec() } else { b"\t".to_vec() },
+        "up" => cursor('A'),
+        "down" => cursor('B'),
+        "right" => cursor('C'),
+        "left" => cursor('D'),
+        "home" => cursor('H'),
+        "end" => cursor('F'),
+        "pageup" => tilde(5),
+        "pagedown" => tilde(6),
+        "delete" => tilde(3),
+        "insert" => tilde(2),
+        "f1" => b"\x1bOP".to_vec(),
+        "f2" => b"\x1bOQ".to_vec(),
+        "f3" => b"\x1bOR".to_vec(),
+        "f4" => b"\x1bOS".to_vec(),
+        "f5" => tilde(15),
+        "f6" => tilde(17),
+        "f7" => tilde(18),
+        "f8" => tilde(19),
+        "f9" => tilde(20),
+        "f10" => tilde(21),
+        "f11" => tilde(23),
+        "f12" => tilde(24),
+        "space" if m.control => vec![0],
+        key if m.control => {
+            let c = key.chars().next()?;
+            if key.chars().count() != 1 {
+                return None;
+            }
+            let byte = match c.to_ascii_lowercase() {
+                c @ 'a'..='z' => c as u8 - b'a' + 1,
+                '@' | '2' => 0,
+                '[' | '3' => 0x1b,
+                '\\' | '4' => 0x1c,
+                ']' | '5' => 0x1d,
+                '^' | '6' => 0x1e,
+                '_' | '-' | '7' => 0x1f,
+                '?' | '8' => 0x7f,
+                _ => return None,
+            };
+            let mut out = if m.alt { vec![0x1b] } else { Vec::new() };
+            out.push(byte);
+            out
+        }
+        key => {
+            // Option as Meta: Escape, then the key itself rather than the
+            // character macOS composes (⌥B would be ∫).
+            if m.alt {
+                let base = if key == "space" { " " } else { key };
+                if base.chars().count() != 1 {
+                    return None;
+                }
+                let base = if m.shift { base.to_uppercase() } else { base.to_string() };
+                let mut out = vec![0x1b];
+                out.extend(base.as_bytes());
+                return Some(out);
+            }
+            let text = keystroke.key_char.clone().or_else(|| (key == "space").then(|| " ".to_string()))?;
+            text.into_bytes()
+        }
+    };
+    Some(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bytes(key: &'static str) -> Option<Vec<u8>> {
+        let mut k = Keystroke::parse(key).unwrap();
+        if k.key_char.is_none() && k.key.chars().count() == 1 && !k.modifiers.control && !k.modifiers.platform {
+            k.key_char = Some(k.key.clone());
+        }
+        key_bytes(&k, TermMode::empty())
+    }
+
+    #[::core::prelude::v1::test]
+    fn keys_map_to_terminal_bytes() {
+        assert_eq!(bytes("a"), Some(b"a".to_vec()));
+        assert_eq!(bytes("enter"), Some(b"\r".to_vec()));
+        assert_eq!(bytes("ctrl-c"), Some(vec![3]));
+        assert_eq!(bytes("up"), Some(b"\x1b[A".to_vec()));
+        assert_eq!(bytes("shift-up"), Some(b"\x1b[1;2A".to_vec()));
+        assert_eq!(bytes("alt-b"), Some(b"\x1bb".to_vec()));
+        assert_eq!(bytes("cmd-c"), None);
+        assert_eq!(key_bytes(&Keystroke::parse("up").unwrap(), TermMode::APP_CURSOR), Some(b"\x1bOA".to_vec()));
+    }
+}

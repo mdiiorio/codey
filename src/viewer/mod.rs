@@ -7,6 +7,7 @@
 //!   over them;
 //! - `file_pane`: one file, or its diff in its place;
 //! - `diff_pane`: old and new side by side;
+//! - `terminal`: the terminal tab beside the file;
 //! - `dir_view`: a window's root view, with `dir_view::jumps` for quick open,
 //!   symbols, definitions and history.
 //!
@@ -54,6 +55,7 @@ mod dir_view;
 mod editor;
 mod file_pane;
 mod keys;
+mod terminal;
 
 use app::*;
 use crate::config::*;
@@ -63,6 +65,7 @@ use dir_view::*;
 use editor::*;
 use file_pane::*;
 use keys::*;
+use terminal::{Shell, TerminalView};
 
 pub use app::{Memory, Mode, Script, run};
 #[cfg(feature = "walkthrough")]

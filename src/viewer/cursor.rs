@@ -193,7 +193,7 @@ pub(super) fn previous_char(text: &gpui_kit::base::input::Rope, at: usize) -> Op
 }
 
 /// The font family code is shown in.
-fn code_font(cx: &App) -> SharedString {
+pub(super) fn code_font(cx: &App) -> SharedString {
     cx.try_global::<CodeFont>().map_or_else(|| cx.theme().mono_font_family.clone(), |f| f.0.clone())
 }
 

@@ -54,7 +54,7 @@ impl DirView {
             return;
         }
         self.pane.place(place.line, place.column, place.from_top, window, cx);
-        self.pane.focus(window, cx);
+        self.focus_code(window, cx);
     }
 
     pub(super) fn navigate_back(&mut self, _: &NavigateBack, window: &mut Window, cx: &mut Context<Self>) {
@@ -80,7 +80,7 @@ impl DirView {
             if let Some(place) = place {
                 view.pane.place(place.line, place.column, place.from_top, window, cx);
             }
-            view.pane.focus(window, cx);
+            view.focus_code(window, cx);
         });
     }
 
@@ -263,7 +263,7 @@ impl DirView {
                 self.show_file_title(window, cx);
             }
             place_line(&self.pane.editor, line, window, cx);
-            self.pane.focus(window, cx);
+            self.focus_code(window, cx);
         } else {
             self.show_request(&path, Some(line + 1), false, window, cx);
         }
@@ -375,7 +375,7 @@ impl DirView {
                     this.show_file_title(window, cx);
                 }
                 place_line(&this.pane.editor, *line, window, cx);
-                this.pane.focus(window, cx);
+                this.focus_code(window, cx);
             }
             quick_open::Event::OpenAt(path, line) => this.open_at(path.clone(), *line, window, cx),
             quick_open::Event::Dismiss => this.close_quick_open(true, window, cx),

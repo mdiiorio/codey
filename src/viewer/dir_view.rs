@@ -130,6 +130,11 @@ pub struct DirView {
     root: std::path::PathBuf,
     /// Sorts what the watcher reports against what the window shows.
     classifier: watch::Classifier,
+    /// The terminal tab's view, made the first time the tab is shown, so no
+    /// shell starts with the window.
+    terminal: Option<Entity<TerminalView>>,
+    /// The terminal tab is shown in place of the file.
+    show_terminal: bool,
     /// Watches the directory while the window is open.
     _watch: Task<()>,
     /// Reading a file to show, in the background. A newer request replaces
@@ -271,6 +276,8 @@ impl DirView {
             index_reading: None,
             definition_wanted: None,
             hovered: None,
+            terminal: None,
+            show_terminal: false,
             _watch: Self::watch(root.clone(), window, cx),
             loading: None,
             changed_reading: None,
@@ -441,7 +448,7 @@ impl DirView {
             self.show_file(id, window, cx, move |view, window, cx| {
                 // A file that can't be shown has no editor to go to.
                 if go_to_file && view.message.is_none() {
-                    view.pane.focus(window, cx);
+                    view.focus_code(window, cx);
                 }
             });
             return;
@@ -740,6 +747,7 @@ impl DirView {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
+        self.show_code(window, cx);
         if self.open.as_ref() == Some(&id) {
             // Asking for the shown file again drops a slower read of another.
             self.loading = None;
@@ -765,6 +773,7 @@ impl DirView {
         if let Some(here) = self.here(window, cx).filter(|here| here.path != id) {
             self.left_at.insert(here.path.clone(), here);
         }
+        self.show_code(window, cx);
         match loaded {
             Ok(config) => {
                 self.message = None;
@@ -804,7 +813,76 @@ impl DirView {
         self.open.is_some() && self.message.is_none()
     }
 
+    /// Ctrl+`: the terminal tab, or back to the file.
+    fn toggle_terminal(&mut self, _: &ToggleTerminal, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_terminal {
+            self.focus_code(window, cx);
+        } else {
+            self.show_terminal(window, cx);
+        }
+    }
+
+    /// ⌘T: the terminal tab, from anywhere.
+    fn show_terminal_tab(&mut self, _: &ShowTerminal, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_terminal(window, cx);
+    }
+
+    /// Shows the terminal tab and gives it the keys, starting its shell the
+    /// first time.
+    fn show_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let terminal = match &self.terminal {
+            Some(terminal) => terminal.clone(),
+            None => match Shell::start(self.root.clone(), (80, 24), size(px(8.), px(16.))) {
+                Ok(shell) => {
+                    let root = self.root.clone();
+                    let terminal = cx.new(|cx| TerminalView::new(root, shell, cx));
+                    // A new title renames the tab.
+                    self._subscriptions.push(cx.observe(&terminal, |_, _, cx| cx.notify()));
+                    self.terminal = Some(terminal.clone());
+                    terminal
+                }
+                Err(err) => {
+                    self.status = format!("Can't start a shell: {err}").into();
+                    cx.notify();
+                    return;
+                }
+            },
+        };
+        self.show_terminal = true;
+        let focus = terminal.read(cx).focus_handle().clone();
+        focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Shows the Code tab. If the hidden terminal had the keys, the file (or,
+    /// without one, the tree) gets them.
+    fn show_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.show_terminal {
+            return;
+        }
+        self.show_terminal = false;
+        let terminal_focused = self.terminal.as_ref().is_some_and(|t| t.read(cx).focus_handle().contains_focused(window, cx));
+        if terminal_focused {
+            if self.message.is_none() && self.open.is_some() {
+                self.pane.focus(window, cx);
+            } else {
+                self.trees[self.mode].update(cx, |tree, cx| tree.focus(window, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Gives the file the keys, showing the Code tab: whatever goes to the
+    /// code goes through here.
+    fn focus_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_code(window, cx);
+        if self.message.is_none() && self.open.is_some() {
+            self.pane.focus(window, cx);
+        }
+    }
+
     fn toggle_diff(&mut self, _: &ToggleDiff, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_code(window, cx);
         if self.showing_file() {
             self.pane.toggle(window, cx);
             self.show_file_title(window, cx);
@@ -817,7 +895,7 @@ impl DirView {
     /// one). Also gives the file the keys, so the cursor shows where it went.
     fn change(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.showing_file() && self.pane.change(down, window, cx) {
-            self.pane.focus(window, cx);
+            self.focus_code(window, cx);
             return;
         }
         self.step_file(down, !down, window, cx);
@@ -846,14 +924,20 @@ impl DirView {
                 view.show_loaded(id.clone(), Ok(config), at_last_change, window, cx);
                 view.pane.place_on_change(!at_last_change, window, cx);
                 view.select_in_tree(&id, cx);
-                view.pane.focus(window, cx);
+                view.focus_code(window, cx);
             });
         }));
     }
 
+    /// Escape in the tree: the keys go to the tab shown.
     fn focus_file(&mut self, _: &FocusFile, window: &mut Window, cx: &mut Context<Self>) {
-        if self.message.is_none() {
-            self.pane.focus(window, cx);
+        match &self.terminal {
+            Some(terminal) if self.show_terminal => {
+                let focus = terminal.read(cx).focus_handle().clone();
+                focus.focus(window, cx);
+            }
+            _ if self.message.is_none() => self.pane.focus(window, cx),
+            _ => {}
         }
     }
 
@@ -956,6 +1040,31 @@ impl Render for DirView {
                 .into_any_element(),
             None => self.pane.element(cx),
         };
+        let file = match (&self.terminal, self.show_terminal) {
+            (Some(terminal), true) => terminal.clone().into_any_element(),
+            _ => file,
+        };
+        // Code and Terminal, above whichever is shown.
+        let code_label: SharedString = self
+            .open
+            .as_ref()
+            .filter(|_| self.message.is_none())
+            .map_or_else(|| "Code".into(), |open| open.rsplit('/').next().unwrap_or(open).to_string().into());
+        let terminal_label: SharedString =
+            self.terminal.as_ref().and_then(|t| t.read(cx).title().cloned()).unwrap_or_else(|| "Terminal".into());
+        let editor_tabs = TabBar::new("editor-tabs")
+            .underline()
+            .small()
+            .selected_index(self.show_terminal as usize)
+            .on_click(cx.listener(|this, ix: &usize, window, cx| {
+                if *ix == 1 {
+                    this.show_terminal(window, cx);
+                } else {
+                    this.focus_code(window, cx);
+                }
+            }))
+            .child(Tab::new().label(code_label))
+            .child(Tab::new().label(terminal_label));
 
         // Quick open floats over the top of the window, centred, with a 16 px
         // margin when the window is narrower than the panel.
@@ -996,6 +1105,8 @@ impl Render for DirView {
             .on_action(cx.listener(Self::tree_last))
             .on_action(cx.listener(Self::tree_refresh))
             .on_action(cx.listener(Self::toggle_diff))
+            .on_action(cx.listener(Self::toggle_terminal))
+            .on_action(cx.listener(Self::show_terminal_tab))
             .on_action(cx.listener(Self::next_file))
             .on_action(cx.listener(Self::previous_file))
             .on_action(cx.listener(|this, _: &ScrollLineDown, w, cx| this.vi(ViScroll::Line { down: true }, w, cx)))
@@ -1029,7 +1140,12 @@ impl Render for DirView {
                                         .child(div().flex_1().min_h_0().child(list)),
                                 ),
                         )
-                        .child(resizable_panel().child(v_flex().size_full().child(file))),
+                        .child(resizable_panel().child(
+                            v_flex()
+                                .size_full()
+                                .child(div().flex_none().p_1().child(editor_tabs))
+                                .child(div().flex_1().min_h_0().child(file)),
+                        )),
                 ),
             )
             .child({
