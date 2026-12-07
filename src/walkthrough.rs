@@ -214,10 +214,18 @@ async fn run(command: &Command, out_dir: &Path, window: AnyWindowHandle, cx: &mu
         }
         Command::Shot(name) => {
             draw_frames(window, cx).await?;
-            let image = cx
-                .update_window(window, |_, window, _| window.render_to_image())
-                .map_err(|e| e.to_string())?
+            let (image, viewport) = cx
+                .update_window(window, |_, window, _| (window.render_to_image(), window.viewport_size()))
                 .map_err(|e| e.to_string())?;
+            let mut image = image.map_err(|e| e.to_string())?;
+            // The scene is drawn at 1x (see `draw_frames`), but the image is the
+            // size of the window's drawable, which is 2x on a Retina display.
+            // The frame fills its top left corner.
+            let (width, height) = (f32::from(viewport.width).round() as u32, f32::from(viewport.height).round() as u32);
+            if image.width() > width || image.height() > height {
+                image = image::imageops::crop_imm(&image, 0, 0, width.min(image.width()), height.min(image.height()))
+                    .to_image();
+            }
             let path = out_dir.join(format!("{name}.png"));
             image.save(&path).map_err(|e| e.to_string())?;
             Ok(path.display().to_string())
@@ -232,11 +240,19 @@ async fn run(command: &Command, out_dir: &Path, window: AnyWindowHandle, cx: &mu
 /// the commands before it. The runner drives the frames itself because macOS
 /// stops delivering them to a window that is hidden or covered, which is the
 /// usual case when an agent launches the app.
+///
+/// Every frame is drawn at a scale of 1, whatever the display's, so a
+/// screenshot's pixels are window points: tests can hard-code positions, and
+/// `click` coordinates match the screenshots.
 async fn draw_frames(window: AnyWindowHandle, cx: &mut AsyncApp) -> Result<(), String> {
     for frame in 0..MAX_FRAMES {
         // One update per frame, so effects queued by a frame run before the next.
         let callbacks = cx
             .update_window(window, |_, window, cx| {
+                // Set again each frame: a bounds change resets it to the display's.
+                if window.scale_factor() != 1.0 {
+                    window.set_scale_factor(1.0);
+                }
                 let callbacks = window.simulate_next_frame(cx);
                 window.draw(cx).clear(cx);
                 callbacks
