@@ -25,6 +25,10 @@ const TREE_FONT_SIZE: Pixels = px(13.);
 const TREE_INDENT: Pixels = px(19.);
 const TREE_PADDING_LEFT: Pixels = px(12.);
 
+/// Code and Terminal share one width, about twice the narrower's label, so
+/// they don't jump as the file changes. A longer file name ends in `…`.
+const EDITOR_TAB_WIDTH: Pixels = px(120.);
+
 /// The tree's two lists, in tab order.
 const ALL_FILES: usize = 0;
 const CHANGED_FILES: usize = 1;
@@ -1051,6 +1055,8 @@ impl Render for DirView {
         let editor_tabs = TabBar::new("editor-tabs")
             .underline()
             .small()
+            // Caps each tab, which ends a longer file name with an ellipsis.
+            .max_width(EDITOR_TAB_WIDTH)
             .selected_index(self.show_terminal as usize)
             .on_click(cx.listener(|this, ix: &usize, window, cx| {
                 if *ix == 1 {
@@ -1059,8 +1065,8 @@ impl Render for DirView {
                     this.focus_code(window, cx);
                 }
             }))
-            .child(Tab::new().label(code_label))
-            .child(Tab::new().label("Terminal"));
+            .child(Tab::new().label(code_label).w(EDITOR_TAB_WIDTH))
+            .child(Tab::new().label("Terminal").w(EDITOR_TAB_WIDTH));
 
         // Quick open floats over the top of the window, centred, with a 16 px
         // margin when the window is narrower than the panel.
