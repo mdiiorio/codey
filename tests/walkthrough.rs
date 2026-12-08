@@ -1054,7 +1054,7 @@ fn diff_sides_stay_level_when_markdown_wraps() {
 /// Pixels of the red background `printf '\033[41m…'` paints: ANSI red in
 /// the terminal's palette (`ANSI[1]`).
 fn red_cells(image: &RgbaImage) -> usize {
-    image.pixels().filter(|p| [p[0], p[1], p[2]] == [0xcc, 0x66, 0x66]).count()
+    image.pixels().filter(|p| [p[0], p[1], p[2]] == [0xb4, 0x3c, 0x2a]).count()
 }
 
 /// Pixels of the terminal's selection highlight (`SELECTION`).
