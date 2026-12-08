@@ -2,19 +2,25 @@
 //! the screen; this draws the visible rows with GPUI and turns keystrokes
 //! into the bytes a terminal sends.
 //!
-//! Not yet: selection and copy, mouse reporting, IME, links.
+//! Dragging selects (double-click a word, triple-click a line, Option-drag
+//! a block, Shift-click extends) and ⌘C copies.
+//!
+//! Not yet: mouse reporting, IME, links.
 
 use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::grid::{Dimensions as _, Scroll};
+use alacritty_terminal::index::{Column, Direction as Side, Point as GridPoint};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::test::TermSize;
-use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::term::{Config, Term, TermMode, viewport_to_point};
 use alacritty_terminal::tty;
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
 use futures::StreamExt as _;
@@ -23,7 +29,7 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
 
-actions!(terminal, [Paste]);
+actions!(terminal, [Paste, CopySelection]);
 
 /// The terminal's key context.
 const CONTEXT: &str = "Terminal";
@@ -42,6 +48,11 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-v", Paste, Some(CONTEXT)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-shift-v", Paste, Some(CONTEXT)),
+        // In place of the window's own ⌘C, which has nothing to copy here.
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-c", CopySelection, Some(CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-c", CopySelection, Some(CONTEXT)),
     ]);
 }
 
@@ -127,15 +138,43 @@ pub(super) struct TerminalView {
     exited: bool,
     /// Why the last restart failed.
     restart_error: Option<SharedString>,
+    /// Where the rows are drawn, from the last layout.
+    grid: Bounds<Pixels>,
+    /// The left button went down in the terminal and hasn't come up: moves extend the selection.
+    selecting: bool,
+    /// Where the mouse last was while selecting, for scrolling past an edge.
+    drag_at: Point<Pixels>,
+    /// Scrolling while the mouse is held above or below the rows.
+    autoscroll: Option<Task<()>>,
     _events: Task<()>,
 }
+
+/// How often the view scrolls while a selection is dragged past an edge.
+const AUTOSCROLL_EVERY: Duration = Duration::from_millis(50);
+
+/// Behind selected cells: a muted blue (VS Code's) that reads on black and under any text colour.
+const SELECTION: u32 = 0x264f78;
 
 impl TerminalView {
     /// A view of `shell`, started in `cwd` with `Shell::start`. The shell is
     /// started first so that a failure can be shown instead of the tab.
     pub(super) fn new(cwd: PathBuf, mut shell: Shell, cx: &mut Context<Self>) -> Self {
         let events = Self::listen(shell.events.take(), cx);
-        Self { cwd, shell, focus: cx.focus_handle(), size: START_SIZE, cell: START_CELL, title: None, exited: false, restart_error: None, _events: events }
+        Self {
+            cwd,
+            shell,
+            focus: cx.focus_handle(),
+            size: START_SIZE,
+            cell: START_CELL,
+            title: None,
+            exited: false,
+            restart_error: None,
+            grid: Bounds::default(),
+            selecting: false,
+            drag_at: Point::default(),
+            autoscroll: None,
+            _events: events,
+        }
     }
 
     fn listen(rx: Option<UnboundedReceiver<Event>>, cx: &mut Context<Self>) -> Task<()> {
@@ -201,6 +240,7 @@ impl TerminalView {
 
     /// Fits the terminal to `bounds`, telling the shell if that changes its size.
     fn fit(&mut self, bounds: Bounds<Pixels>, cell: Size<Pixels>) {
+        self.grid = bounds;
         let cols = ((bounds.size.width / cell.width).floor() as usize).max(2);
         let lines = ((bounds.size.height / cell.height).floor() as usize).max(1);
         if (cols, lines) == self.size && cell == self.cell {
@@ -212,9 +252,120 @@ impl TerminalView {
     }
 
     fn write(&mut self, bytes: impl Into<Cow<'static, [u8]>>) {
-        // Typing returns to the bottom, as in other terminals.
-        self.shell.term.lock().scroll_display(Scroll::Bottom);
+        // Typing returns to the bottom and drops the selection, as in other terminals.
+        let mut term = self.shell.term.lock();
+        term.scroll_display(Scroll::Bottom);
+        term.selection = None;
+        drop(term);
         self.shell.write(bytes);
+    }
+
+    /// The cell under `position`, clamped to the rows shown, and which half
+    /// of it: a selection starting in a cell's right half leaves that cell out.
+    fn cell_at(&self, position: Point<Pixels>, display_offset: usize) -> (GridPoint, Side) {
+        let x = (position.x - self.grid.origin.x) / self.cell.width;
+        let y = (position.y - self.grid.origin.y) / self.cell.height;
+        let (cols, lines) = self.size;
+        let col = (x.max(0.) as usize).min(cols - 1);
+        let line = (y.max(0.) as usize).min(lines - 1);
+        let side = if x < 0. || (x >= 0. && x.fract() < 0.5 && (x as usize) < cols) { Side::Left } else { Side::Right };
+        (viewport_to_point(display_offset, GridPoint::new(line, Column(col))), side)
+    }
+
+    fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        let mut term = self.shell.term.lock();
+        let (point, side) = self.cell_at(event.position, term.grid().display_offset());
+        match &mut term.selection {
+            // Shift-click moves the end of the selection there.
+            Some(selection) if event.modifiers.shift => selection.update(point, side),
+            selection => {
+                let ty = match event.click_count {
+                    2 => SelectionType::Semantic,
+                    n if n >= 3 => SelectionType::Lines,
+                    _ if event.modifiers.alt => SelectionType::Block,
+                    _ => SelectionType::Simple,
+                };
+                *selection = Some(Selection::new(ty, point, side));
+            }
+        }
+        drop(term);
+        self.selecting = true;
+        self.drag_at = event.position;
+        cx.notify();
+    }
+
+    fn drag_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.drag_at = position;
+        self.extend_selection();
+        if self.edge_direction() != 0 && self.autoscroll.is_none() {
+            self.autoscroll = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(AUTOSCROLL_EVERY).await;
+                    let more = this.update(cx, |this, cx| this.autoscroll_step(cx)).unwrap_or(false);
+                    if !more {
+                        break;
+                    }
+                }
+            }));
+        }
+        cx.notify();
+    }
+
+    /// 1 while the mouse is held above the rows (scroll back), -1 below, else 0.
+    fn edge_direction(&self) -> i32 {
+        if !self.selecting {
+            0
+        } else if self.drag_at.y < self.grid.top() {
+            1
+        } else if self.drag_at.y >= self.grid.top() + self.cell.height * self.size.1 as f32 {
+            -1
+        } else {
+            0
+        }
+    }
+
+    /// One step of scrolling past an edge. False once the mouse is back
+    /// over the rows or released, which ends the task.
+    fn autoscroll_step(&mut self, cx: &mut Context<Self>) -> bool {
+        let direction = self.edge_direction();
+        if direction == 0 {
+            self.autoscroll = None;
+            return false;
+        }
+        self.shell.term.lock().scroll_display(Scroll::Delta(direction));
+        self.extend_selection();
+        cx.notify();
+        true
+    }
+
+    fn extend_selection(&mut self) {
+        let mut term = self.shell.term.lock();
+        let (point, side) = self.cell_at(self.drag_at, term.grid().display_offset());
+        if let Some(selection) = &mut term.selection {
+            selection.update(point, side);
+        }
+    }
+
+    fn mouse_up(&mut self, cx: &mut Context<Self>) {
+        if !self.selecting {
+            return;
+        }
+        self.selecting = false;
+        self.autoscroll = None;
+        // A click without a drag selects nothing, and clears what was selected.
+        let mut term = self.shell.term.lock();
+        if term.selection.as_ref().is_some_and(|s| s.is_empty()) {
+            term.selection = None;
+        }
+        cx.notify();
+    }
+
+    fn copy(&mut self, _: &CopySelection, _: &mut Window, cx: &mut Context<Self>) {
+        let text = self.shell.term.lock().selection_to_string();
+        if let Some(text) = text.filter(|t| !t.is_empty()) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
     }
 
     fn mode(&self) -> TermMode {
@@ -295,7 +446,10 @@ impl Render for TerminalView {
             .p_1()
             .on_key_down(cx.listener(Self::key_down))
             .on_action(cx.listener(Self::paste))
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)))
+            .on_action(cx.listener(Self::copy))
+            // An I-beam over the text, since dragging selects it.
+            .cursor_text()
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_scroll(cx.listener(move |this, event, _, cx| this.scroll(event, cell.height, cx)))
             .child(
                 canvas(
@@ -304,6 +458,23 @@ impl Render for TerminalView {
                         view.clone()
                     },
                     move |bounds, view, window, cx| {
+                        // A drag goes on outside the terminal, so these listen to the whole window.
+                        let moved = view.downgrade();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Bubble && event.pressed_button == Some(MouseButton::Left) {
+                                let _ = moved.update(cx, |this, cx| {
+                                    if this.selecting {
+                                        this.drag_to(event.position, cx);
+                                    }
+                                });
+                            }
+                        });
+                        let released = view.downgrade();
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
+                                let _ = released.update(cx, |this, cx| this.mouse_up(cx));
+                            }
+                        });
                         let focused = view.read(cx).focus.is_focused(window);
                         let term = view.read(cx).shell.term.clone();
                         let term = term.lock();
@@ -353,6 +524,8 @@ fn paint(
     let show_cursor = cursor.shape != CursorShape::Hidden && content.mode.contains(TermMode::SHOW_CURSOR);
     let cursor_at = (cursor.point.line.0 + offset, cursor.point.column.0);
     let caret: Hsla = rgb(CURSOR).into();
+    let selection = content.selection;
+    let selected_bg: Hsla = rgb(SELECTION).into();
 
     let lines = term.screen_lines();
     let mut rows: Vec<Vec<Run>> = (0..lines).map(|_| Vec::new()).collect();
@@ -383,6 +556,9 @@ fn paint(
         }
         if flags.contains(Flags::DIM) {
             fg = fg.opacity(0.7);
+        }
+        if selection.is_some_and(|s| s.contains(indexed.point)) {
+            bg = selected_bg;
         }
         let is_cursor = show_cursor && (line as i32, col) == cursor_at;
         if is_cursor && focused && cursor.shape == CursorShape::Block {

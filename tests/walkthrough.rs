@@ -1057,6 +1057,11 @@ fn red_cells(image: &RgbaImage) -> usize {
     image.pixels().filter(|p| [p[0], p[1], p[2]] == [0xcc, 0x66, 0x66]).count()
 }
 
+/// Pixels of the terminal's selection highlight (`SELECTION`).
+fn selected_cells(image: &RgbaImage) -> usize {
+    image.pixels().filter(|p| [p[0], p[1], p[2]] == [0x26, 0x4f, 0x78]).count()
+}
+
 /// Pixels of the terminal's black background.
 fn black_cells(image: &RgbaImage) -> usize {
     image.pixels().filter(|p| [p[0], p[1], p[2]] == [0, 0, 0]).count()
@@ -1087,6 +1092,10 @@ fn terminal_tab_runs_a_shell() {
     assert!(black_cells(&terminal) > (terminal.width() * terminal.height()) as usize / 2, "the terminal isn't black");
     let red = red_cells(&pane(&shot("red")));
     assert!(red > 1000 && red_cells(&pane(&shot("terminal"))) == 0, "the shell didn't print the red block ({red} px)");
+    // A drag selects (⌘C, which copies it, is handled); a click clears it.
+    let selected = selected_cells(&pane(&shot("selected")));
+    assert!(selected > 2000 && selected_cells(&pane(&shot("red"))) == 0, "the drag selected nothing ({selected} px)");
+    assert!(selected_cells(&pane(&shot("unselected"))) == 0, "a click left the selection");
     // F7 and Ctrl+Tab went to the shell, not to the file's changes or the last file.
     assert!(red_cells(&pane(&shot("keys_stay"))) > 1000, "F7 or Ctrl+Tab left the terminal");
     assert!(shot("back") == shot("code_end"), "Ctrl+` didn't give the file back the keys, as it was");

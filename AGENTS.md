@@ -43,7 +43,7 @@ cargo build --features walkthrough
 ./target/debug/codey src/main.rs:40 --script tests/walkthrough/smoke.txt --script-out /tmp/shots
 ```
 
-- Commands, one per line: `wait <seconds>`, `key <keystroke>` (GPUI syntax: `cmd-f`, `pagedown`, `shift-down`), `type <text>` (one keystroke per character, into a focused field), `click <x> <y>` (left click, window points from the top left; these equal screenshot pixels), `shot <name>`, `write <path> <text>` and `remove <path>` (change the disk, to test the watcher; `\n` is a newline), `quit`. `#` starts a comment.
+- Commands, one per line: `wait <seconds>`, `key <keystroke>` (GPUI syntax: `cmd-f`, `pagedown`, `shift-down`), `type <text>` (one keystroke per character, into a focused field), `click <x> <y>` (left click, window points from the top left; these equal screenshot pixels), `drag <x1> <y1> <x2> <y2>` (left button down, moved in ten steps, up), `shot <name>`, `write <path> <text>` and `remove <path>` (change the disk, to test the watcher; `\n` is a newline), `quit`. `#` starts a comment.
 - Output: `<out>/<name>.png` and `<out>/result.txt` with one `ok` or `failed:` line per command. Exit 0 if all succeeded, 1 if any failed, 2 if the script doesn't parse.
 - `tests/walkthrough/vi.txt` and its test show how to assert where the cursor is: find the current-line highlight band in a pixel column right of the text.
 - `--script` also works with a directory (`codey . --script ...`) and with `--diff`, so the diff pane can be checked the same way (`key cmd-d` swaps it with the editor, `key f7` steps to the next change).
@@ -51,7 +51,7 @@ cargo build --features walkthrough
 - Highlighting finishes in the background and there is no signal for it, so start a script with a `wait`.
 - A scripted run turns on GPUI's reduced motion, so fades snap and repeat runs give identical PNGs on one machine. Wall-clock state can still differ if a `shot` lands on a boundary, such as the caret blink. Whether PNGs match across machines is untested, so there are no stored reference images.
 - The hidden window is never active, so GPUI sends it no focus or blur events: anything drawn from them (the block cursor hiding when the editor loses focus) looks stale in screenshots but works in the app.
-- There is no scroll wheel, drag or right click yet. Add a command in `src/walkthrough.rs` if you need one.
+- There is no scroll wheel, right click, double click or modifier click yet. Add a command in `src/walkthrough.rs` if you need one.
 - `walkthrough` turns on GPUI's `test-support` feature. Never enable it for a release build.
 
 The runner can't show the title bar, the app coming to the front, or how scrolling feels. After UI changes, check what you can with a script, then ask the user to run the remaining items in SPEC.md's manual acceptance list, and don't claim those work until they confirm.

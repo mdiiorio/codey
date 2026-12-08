@@ -13,6 +13,13 @@ type printf '\033[41m%20s\033[0m\n' ''
 key enter
 wait 1
 shot red
+# Drag across the printf line (the second row) to select it; ⌘C copies.
+drag 270 69 560 69
+key cmd-c
+shot selected
+# A click without a drag clears the selection.
+click 700 400
+shot unselected
 # F7 and Ctrl+Tab belong to the shell here: the tab stays.
 key f7
 key ctrl-tab

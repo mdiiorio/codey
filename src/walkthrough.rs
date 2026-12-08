@@ -9,6 +9,7 @@
 //! key <keystroke>     # GPUI syntax, e.g. `cmd-f`, `pagedown`, `shift-down`
 //! type <text>         # one keystroke per character, e.g. into a search field (no `#`)
 //! click <x> <y>       # left click, in window points from the top left
+//! drag <x1> <y1> <x2> <y2>  # left button down at the first point, moved to the second, up
 //! shot <name>         # writes <out>/<name>.png
 //! write <path> <text> # replaces a file on disk (`\n` is a newline), for the watcher
 //! remove <path>       # deletes a file on disk
@@ -38,6 +39,7 @@ enum Command {
     Key(Keystroke),
     Type(Vec<Keystroke>),
     Click(f32, f32),
+    Drag(f32, f32, f32, f32),
     Shot(String),
     Write(PathBuf, String),
     Remove(PathBuf),
@@ -99,6 +101,15 @@ fn parse_line(line: &str) -> Result<Command, String> {
             match coords[..] {
                 [x, y] if arg.split_whitespace().count() == 2 && x >= 0.0 && y >= 0.0 => Ok(Command::Click(x, y)),
                 _ => Err(format!("click needs x and y, got '{arg}'")),
+            }
+        }
+        "drag" => {
+            let coords: Vec<f32> = arg.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+            match coords[..] {
+                [x1, y1, x2, y2] if arg.split_whitespace().count() == 4 && coords.iter().all(|&v| v >= 0.0) => {
+                    Ok(Command::Drag(x1, y1, x2, y2))
+                }
+                _ => Err(format!("drag needs x1 y1 x2 y2, got '{arg}'")),
             }
         }
         "shot" => {
@@ -212,6 +223,30 @@ async fn run(command: &Command, out_dir: &Path, window: AnyWindowHandle, cx: &mu
             .map_err(|e| e.to_string())?;
             Ok(String::new())
         }
+        Command::Drag(x1, y1, x2, y2) => {
+            draw_frames(window, cx).await?;
+            let (from, to) = (point(px(*x1), px(*y1)), point(px(*x2), px(*y2)));
+            let modifiers = Modifiers::default();
+            let button = MouseButton::Left;
+            // Ten steps between, as a hand would move.
+            let mut events = vec![
+                PlatformInput::MouseMove(MouseMoveEvent { position: from, pressed_button: None, modifiers }),
+                PlatformInput::MouseDown(MouseDownEvent { button, position: from, modifiers, click_count: 1, first_mouse: false }),
+            ];
+            for i in 1..=10 {
+                let t = i as f32 / 10.0;
+                let position = point(px(x1 + (x2 - x1) * t), px(y1 + (y2 - y1) * t));
+                events.push(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: Some(button), modifiers }));
+            }
+            events.push(PlatformInput::MouseUp(MouseUpEvent { button, position: to, modifiers, click_count: 1 }));
+            cx.update_window(window, |_, window, cx| {
+                for event in events {
+                    window.dispatch_event(event, cx);
+                }
+            })
+            .map_err(|e| e.to_string())?;
+            Ok(String::new())
+        }
         Command::Shot(name) => {
             draw_frames(window, cx).await?;
             let (image, viewport) = cx
@@ -273,7 +308,7 @@ mod tests {
 
     #[test]
     fn parses_each_command() {
-        let script = "# comment\n\nwait 0.5\nKEY cmd-f  # trailing\nclick 40 12.5\nshot find_open\nwrite a/b.rs x\\ny\nremove a/b.rs\nquit\n";
+        let script = "# comment\n\nwait 0.5\nKEY cmd-f  # trailing\nclick 40 12.5\ndrag 1 2 3.5 4\nshot find_open\nwrite a/b.rs x\\ny\nremove a/b.rs\nquit\n";
         let commands: Vec<Command> = parse(script).unwrap().into_iter().map(|(_, c)| c).collect();
         assert_eq!(
             commands,
@@ -281,6 +316,7 @@ mod tests {
                 Command::Wait(Duration::from_millis(500)),
                 Command::Key(Keystroke::parse("cmd-f").unwrap()),
                 Command::Click(40.0, 12.5),
+                Command::Drag(1.0, 2.0, 3.5, 4.0),
                 Command::Shot("find_open".into()),
                 Command::Write("a/b.rs".into(), "x\ny".into()),
                 Command::Remove("a/b.rs".into()),
@@ -299,6 +335,8 @@ mod tests {
         assert!(parse("click 10").is_err());
         assert!(parse("click 10 x").is_err());
         assert!(parse("click 10 20 30").is_err());
+        assert!(parse("drag 1 2 3").is_err());
+        assert!(parse("drag 1 2 3 x").is_err());
         assert!(parse("quit now").is_err());
         assert!(parse("type").is_err());
         assert!(parse("write a.rs").is_err());
