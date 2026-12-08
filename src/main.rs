@@ -11,6 +11,7 @@ mod link;
 mod open;
 mod program_status;
 mod quick_open;
+mod run;
 mod state;
 mod symbols;
 mod vi;

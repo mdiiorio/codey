@@ -1142,3 +1142,31 @@ fn terminal_links_open_files() {
     assert!(shot("cmd_clicked") == shot("mouse_on"), "a ⌘-click was reported to the program");
     assert!(shot("clicked") != shot("mouse_on"), "a plain click wasn't reported, so the ⌘-click check proves nothing");
 }
+
+#[test]
+fn cmd_g_runs_the_run_script() {
+    // Outside any repository, so no branch at the right end of the status bar.
+    let dir = std::env::temp_dir().join(format!("codey-run-walkthrough-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("notes.txt"), "a file to list\n").unwrap();
+    let script = dir.join("run.sh");
+    std::fs::write(&script, "#!/bin/sh\ntouch ran\n").unwrap();
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let out = out_dir("walkthrough-run");
+    let commands = out_dir("walkthrough-run-script").with_extension("txt");
+    std::fs::write(&commands, "wait 1\nshot before\nkey cmd-g\nwait 1\nshot after\nquit\n").unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_codey"))
+        .current_dir(&dir)
+        .env("SHELL", "/bin/sh")
+        .args([".", "--script", commands.to_str().unwrap(), "--script-out", out.to_str().unwrap()])
+        .output()
+        .expect("run codey");
+    let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
+    assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+    let ran = dir.join("ran").exists();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(ran, "⌘G didn't run run.sh in the window's directory");
+    let shot = |name: &str| image::open(out.join(format!("{name}.png"))).unwrap().to_rgba8();
+    assert!(status_text_end(&shot("after")) != status_text_end(&shot("before")), "the status bar didn't say it ran");
+}

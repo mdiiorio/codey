@@ -49,6 +49,7 @@ actions!(
         LineEnd,
         ToggleTerminal,
         ShowTerminal,
+        RunScript,
     ]
 );
 
@@ -86,6 +87,8 @@ pub(super) fn set_menus(cx: &mut App) {
             MenuItem::action("Toggle Diff", ToggleDiff),
             MenuItem::action("Terminal", ShowTerminal),
             MenuItem::action("Toggle Terminal", ToggleTerminal),
+            MenuItem::separator(),
+            MenuItem::action("Run run.sh", RunScript),
         ]),
         // GPUI makes the menu named "Window" the one macOS lists windows in.
         Menu::new("Window").items([MenuItem::action("Minimize", Minimize), MenuItem::action("Zoom", Zoom)]),
@@ -154,6 +157,7 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-0", ShowChangedFiles, None),
         KeyBinding::new("cmd-d", ToggleDiff, None),
         KeyBinding::new("cmd-t", ShowTerminal, None),
+        KeyBinding::new("cmd-g", RunScript, None),
         KeyBinding::new("cmd-o", GoToFile, None),
         KeyBinding::new("cmd-r", GoToSymbol, None),
         KeyBinding::new("cmd-shift-r", GoToRepositorySymbol, None),
@@ -177,6 +181,7 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-d", ToggleDiff, None),
         // Ctrl+T belongs to the shell (transpose).
         KeyBinding::new("ctrl-shift-t", ShowTerminal, None),
+        KeyBinding::new("ctrl-g", RunScript, None),
         KeyBinding::new("ctrl-o", GoToFile, None),
         KeyBinding::new("ctrl-r", GoToSymbol, None),
         KeyBinding::new("ctrl-shift-r", GoToRepositorySymbol, None),

@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::program_status;
+use crate::run;
 
 mod jumps;
 
@@ -928,6 +929,23 @@ impl DirView {
         }
     }
 
+    /// ⌘G: runs `./run.sh` in the listed directory, in the background, and
+    /// says in the status bar how it went. Its output isn't shown: it starts
+    /// an app and returns.
+    fn run_script(&mut self, _: &RunScript, _: &mut Window, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        self.status = format!("Running {}…", run::SCRIPT).into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx.background_spawn(async move { run::run(&root, run::SCRIPT) }).await;
+            let _ = this.update(cx, |view, cx| {
+                view.status = outcome.status(run::SCRIPT).into();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn toggle_diff(&mut self, _: &ToggleDiff, window: &mut Window, cx: &mut Context<Self>) {
         self.show_code(window, cx);
         if self.showing_file() {
@@ -1164,6 +1182,7 @@ impl Render for DirView {
             .on_action(cx.listener(Self::tree_last))
             .on_action(cx.listener(Self::tree_refresh))
             .on_action(cx.listener(Self::toggle_diff))
+            .on_action(cx.listener(Self::run_script))
             .on_action(cx.listener(Self::toggle_terminal))
             .on_action(cx.listener(Self::show_terminal_tab))
             .on_action(cx.listener(Self::next_file))
