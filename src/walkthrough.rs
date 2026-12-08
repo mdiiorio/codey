@@ -9,6 +9,8 @@
 //! key <keystroke>     # GPUI syntax, e.g. `cmd-f`, `pagedown`, `shift-down`
 //! type <text>         # one keystroke per character, e.g. into a search field (no `#`)
 //! click <x> <y>       # left click, in window points from the top left
+//! cmd-click <x> <y>   # the same with ⌘ (Ctrl elsewhere) held
+//! cmd-move <x> <y>    # the mouse moved there with ⌘ (Ctrl elsewhere) held, no button
 //! drag <x1> <y1> <x2> <y2>  # left button down at the first point, moved to the second, up
 //! shot <name>         # writes <out>/<name>.png
 //! write <path> <text> # replaces a file on disk (`\n` is a newline), for the watcher
@@ -38,7 +40,10 @@ enum Command {
     Wait(Duration),
     Key(Keystroke),
     Type(Vec<Keystroke>),
-    Click(f32, f32),
+    /// A left click; true with ⌘ (Ctrl elsewhere) held.
+    Click(f32, f32, bool),
+    /// The mouse moved with ⌘ (Ctrl elsewhere) held and no button down.
+    CmdMove(f32, f32),
     Drag(f32, f32, f32, f32),
     Shot(String),
     Write(PathBuf, String),
@@ -81,7 +86,8 @@ fn parse_line(line: &str) -> Result<Command, String> {
         Some((verb, arg)) => (verb, arg.trim()),
         None => (line, ""),
     };
-    match verb.to_ascii_lowercase().as_str() {
+    let name = verb.to_ascii_lowercase();
+    match name.as_str() {
         "wait" => {
             let seconds: f64 = arg.parse().map_err(|_| format!("wait needs seconds, got '{arg}'"))?;
             if !seconds.is_finite() || seconds < 0.0 {
@@ -96,11 +102,14 @@ fn parse_line(line: &str) -> Result<Command, String> {
         }
         "type" if arg.is_empty() => Err("type needs text".into()),
         "type" => Ok(Command::Type(arg.chars().map(typed).collect())),
-        "click" => {
+        "click" | "cmd-click" | "cmd-move" => {
             let coords: Vec<f32> = arg.split_whitespace().filter_map(|v| v.parse().ok()).collect();
             match coords[..] {
-                [x, y] if arg.split_whitespace().count() == 2 && x >= 0.0 && y >= 0.0 => Ok(Command::Click(x, y)),
-                _ => Err(format!("click needs x and y, got '{arg}'")),
+                [x, y] if arg.split_whitespace().count() == 2 && x >= 0.0 && y >= 0.0 => Ok(match name.as_str() {
+                    "cmd-move" => Command::CmdMove(x, y),
+                    name => Command::Click(x, y, name == "cmd-click"),
+                }),
+                _ => Err(format!("{name} needs x and y, got '{arg}'")),
             }
         }
         "drag" => {
@@ -198,11 +207,18 @@ async fn run(command: &Command, out_dir: &Path, window: AnyWindowHandle, cx: &mu
             }
             Ok(if unhandled == 0 { String::new() } else { format!("({unhandled} not handled)") })
         }
-        Command::Click(x, y) => {
+        Command::CmdMove(x, y) => {
+            draw_frames(window, cx).await?;
+            let event = MouseMoveEvent { position: point(px(*x), px(*y)), pressed_button: None, modifiers: secondary() };
+            cx.update_window(window, |_, window, cx| window.dispatch_event(PlatformInput::MouseMove(event), cx))
+                .map_err(|e| e.to_string())?;
+            Ok(String::new())
+        }
+        Command::Click(x, y, cmd) => {
             // Hit testing uses the last drawn frame, so draw what earlier commands changed.
             draw_frames(window, cx).await?;
             let position = point(px(*x), px(*y));
-            let modifiers = Modifiers::default();
+            let modifiers = if *cmd { secondary() } else { Modifiers::default() };
             let button = MouseButton::Left;
             cx.update_window(window, |_, window, cx| {
                 let events = [
@@ -302,20 +318,27 @@ async fn draw_frames(window: AnyWindowHandle, cx: &mut AsyncApp) -> Result<(), S
     Ok(())
 }
 
+/// ⌘ on macOS, Ctrl elsewhere, as GPUI's `Modifiers::secondary` reads it.
+fn secondary() -> Modifiers {
+    if cfg!(target_os = "macos") { Modifiers { platform: true, ..Modifiers::default() } } else { Modifiers { control: true, ..Modifiers::default() } }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn parses_each_command() {
-        let script = "# comment\n\nwait 0.5\nKEY cmd-f  # trailing\nclick 40 12.5\ndrag 1 2 3.5 4\nshot find_open\nwrite a/b.rs x\\ny\nremove a/b.rs\nquit\n";
+        let script = "# comment\n\nwait 0.5\nKEY cmd-f  # trailing\nclick 40 12.5\ncmd-click 1 2\ncmd-move 3 4\ndrag 1 2 3.5 4\nshot find_open\nwrite a/b.rs x\\ny\nremove a/b.rs\nquit\n";
         let commands: Vec<Command> = parse(script).unwrap().into_iter().map(|(_, c)| c).collect();
         assert_eq!(
             commands,
             vec![
                 Command::Wait(Duration::from_millis(500)),
                 Command::Key(Keystroke::parse("cmd-f").unwrap()),
-                Command::Click(40.0, 12.5),
+                Command::Click(40.0, 12.5, false),
+                Command::Click(1.0, 2.0, true),
+                Command::CmdMove(3.0, 4.0),
                 Command::Drag(1.0, 2.0, 3.5, 4.0),
                 Command::Shot("find_open".into()),
                 Command::Write("a/b.rs".into(), "x\ny".into()),

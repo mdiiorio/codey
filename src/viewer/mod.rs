@@ -46,7 +46,7 @@ use crate::git::GitError;
 use crate::index::{self, Index};
 use crate::quick_open::{self, QuickOpen};
 use crate::symbols::{self, Symbol};
-use crate::{diff, dir, git, handoff, language, open, state, vi, watch};
+use crate::{diff, dir, git, handoff, language, link, open, state, vi, watch};
 
 mod app;
 mod cursor;
@@ -65,7 +65,7 @@ use dir_view::*;
 use editor::*;
 use file_pane::*;
 use keys::*;
-use terminal::{Shell, StatusChanged, TerminalView};
+use terminal::{Shell, StatusChanged, TerminalEvent, TerminalView};
 
 pub use app::{Memory, Mode, Script, run};
 #[cfg(feature = "walkthrough")]

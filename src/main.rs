@@ -7,6 +7,7 @@ mod git;
 mod handoff;
 mod index;
 mod language;
+mod link;
 mod open;
 mod program_status;
 mod quick_open;

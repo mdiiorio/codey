@@ -857,6 +857,9 @@ impl DirView {
                     let terminal = cx.new(|cx| TerminalView::new(root, shell, cx));
                     // Redraw the tab's status mark when a program reports, not on every output.
                     self._subscriptions.push(cx.subscribe(&terminal, |_, _, _: &StatusChanged, cx| cx.notify()));
+                    self._subscriptions.push(cx.subscribe_in(&terminal, window, |this, _, event, window, cx| match event {
+                        TerminalEvent::OpenLink(uri) => this.open_link(uri, window, cx),
+                    }));
                     self.terminal = Some(terminal.clone());
                     terminal
                 }
@@ -871,6 +874,31 @@ impl DirView {
         let focus = terminal.read(cx).focus_handle().clone();
         focus.focus(window, cx);
         cx.notify();
+    }
+
+    /// A link ⌘-clicked in the terminal: a file under the listed directory
+    /// opens in the Code tab, at its line if the link names one; anything else
+    /// the system opens (a web page in the browser, a file elsewhere in its app).
+    fn open_link(&mut self, uri: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match link::parse(uri) {
+            Ok(link::Target::Web(url)) => cx.open_url(&url),
+            Ok(link::Target::File { path, line, column: _ }) => {
+                // The root is canonical, so the path must be too (a symlinked /tmp, say).
+                let path = path.canonicalize().unwrap_or(path);
+                let rel = path.strip_prefix(&self.root).ok().filter(|_| path.is_file()).and_then(|rel| rel.to_str());
+                match rel {
+                    Some(rel) => self.show_request(rel, line, false, window, cx),
+                    None => cx.open_url(&link::file_url(&path)),
+                }
+            }
+            Err(scheme) => {
+                self.status = match scheme.as_str() {
+                    "" | "file" => format!("Can't open the link {uri}").into(),
+                    _ => format!("Can't open {scheme}: links").into(),
+                };
+                cx.notify();
+            }
+        }
     }
 
     /// Shows the Code tab. If the hidden terminal had the keys, the file (or,

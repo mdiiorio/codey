@@ -13,7 +13,10 @@
 //! SGR, UTF-8 or X10 encoding) gets clicks, drags, moves and the wheel;
 //! Shift keeps them for selecting and scrolling back here.
 //!
-//! Not yet: IME, links.
+//! Links a program writes (OSC 8) are underlined while ⌘ is held over them,
+//! and ⌘-click hands them to the window to open (`TerminalEvent::OpenLink`).
+//!
+//! Not yet: IME, links found in plain text.
 
 use std::borrow::Cow;
 use std::path::PathBuf;
@@ -26,7 +29,7 @@ use alacritty_terminal::grid::{Dimensions as _, Scroll};
 use alacritty_terminal::index::{Column, Direction as Side, Point as GridPoint};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::cell::{Flags, Hyperlink};
 use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::term::{Config, Term, TermMode, viewport_to_point};
 use alacritty_terminal::tty;
@@ -41,6 +44,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 actions!(terminal, [Paste, CopySelection]);
+
+/// What the terminal asks of the window around it.
+pub(super) enum TerminalEvent {
+    /// A link was ⌘-clicked: its URI, as the program wrote it.
+    OpenLink(String),
+}
 
 /// The terminal's key context.
 const CONTEXT: &str = "Terminal";
@@ -181,7 +190,9 @@ impl Shell {
             shell: None,
             working_directory: Some(cwd),
             drain_on_exit: false,
-            env: [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "codey")]
+            // FORCE_HYPERLINK: programs that check a list of terminals before
+            // writing links (Claude Code, through `supports-hyperlinks`) don't know codey.
+            env: [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "codey"), ("FORCE_HYPERLINK", "1")]
                 .into_iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
@@ -254,6 +265,10 @@ pub(super) struct TerminalView {
     bar: Bounds<Pixels>,
     /// Dragging the scrollbar's thumb: how far below the thumb's top it was grabbed.
     bar_grab: Option<Pixels>,
+    /// The link under the mouse while ⌘ is held, underlined and followed on click.
+    link: Option<Hyperlink>,
+    /// Where the mouse last was over the rows, to find a link when ⌘ goes down.
+    mouse_at: Option<Point<Pixels>>,
     _events: Task<()>,
 }
 
@@ -261,6 +276,8 @@ pub(super) struct TerminalView {
 pub(super) struct StatusChanged;
 
 impl EventEmitter<StatusChanged> for TerminalView {}
+
+impl EventEmitter<TerminalEvent> for TerminalView {}
 
 /// How often the view scrolls while a selection is dragged past an edge.
 const AUTOSCROLL_EVERY: Duration = Duration::from_millis(50);
@@ -291,6 +308,8 @@ impl TerminalView {
             reported_at: None,
             bar: Bounds::default(),
             bar_grab: None,
+            link: None,
+            mouse_at: None,
             _events: events,
         }
     }
@@ -431,6 +450,14 @@ impl TerminalView {
     /// program takes the mouse.
     fn button_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
+        // ⌘-click on a link opens it, even in a program that takes the mouse.
+        if event.button == MouseButton::Left && event.modifiers.secondary(cx) && !self.bar.contains(&event.position) {
+            self.hover(Some(event.position), &event.modifiers, cx);
+            if let Some(link) = &self.link {
+                cx.emit(TerminalEvent::OpenLink(link.uri().to_string()));
+                return;
+            }
+        }
         if self.bar.contains(&event.position) {
             if event.button == MouseButton::Left {
                 self.bar_down(event.position, cx);
@@ -481,6 +508,8 @@ impl TerminalView {
             self.bar_drag(event.position.y - self.bar.top() - grab, cx);
             return;
         }
+        let over = (event.pressed_button.is_none() && self.grid.contains(&event.position)).then_some(event.position);
+        self.hover(over, &event.modifiers, cx);
         if self.selecting {
             if event.pressed_button == Some(MouseButton::Left) {
                 self.drag_to(event.position, cx);
@@ -497,6 +526,27 @@ impl TerminalView {
             return;
         }
         self.report(Report::Move(self.reporting), event.position, &event.modifiers);
+    }
+
+    /// Finds the link under the mouse at `at` (None: not over the rows) while
+    /// ⌘ is held, to underline it. One cell is read, so it costs nothing.
+    fn hover(&mut self, at: Option<Point<Pixels>>, modifiers: &Modifiers, cx: &mut Context<Self>) {
+        self.mouse_at = at;
+        let link = at.filter(|_| modifiers.secondary(cx) && !self.exited).and_then(|at| {
+            let term = self.shell.term.lock();
+            let (col, line) = self.viewport_cell(at);
+            let point = viewport_to_point(term.grid().display_offset(), GridPoint::new(line, Column(col)));
+            term.grid()[point].hyperlink()
+        });
+        if link != self.link {
+            self.link = link;
+            cx.notify();
+        }
+    }
+
+    /// ⌘ went down or up with the mouse still: underline or drop the link under it.
+    fn modifiers_changed(&mut self, event: &ModifiersChangedEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.hover(self.mouse_at, &event.modifiers, cx);
     }
 
     /// A button released anywhere in the window.
@@ -764,7 +814,17 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::copy))
             // An I-beam over the text, since dragging selects it; an arrow
             // while the program takes the mouse.
-            .map(|this| if self.reports_mouse(&Modifiers::default()) { this.cursor_default() } else { this.cursor_text() })
+            // A hand over a link while ⌘ is held.
+            .map(|this| {
+                if self.link.is_some() {
+                    this.cursor_pointer()
+                } else if self.reports_mouse(&Modifiers::default()) {
+                    this.cursor_default()
+                } else {
+                    this.cursor_text()
+                }
+            })
+            .on_modifiers_changed(cx.listener(Self::modifiers_changed))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::button_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::button_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::button_down))
@@ -791,10 +851,11 @@ impl Render for TerminalView {
                         });
                         let focused = view.read(cx).focus.is_focused(window);
                         let dragging_bar = view.read(cx).bar_grab.is_some();
+                        let link = view.read(cx).link.clone();
                         let term = view.read(cx).shell.term.clone();
                         let term = term.lock();
                         let (grid, bar) = split_bar(bounds);
-                        paint(&term, grid, cell, &font, font_size, focused, window, cx);
+                        paint(&term, grid, cell, &font, font_size, focused, link.as_ref(), window, cx);
                         paint_bar(&term, bar, dragging_bar, window);
                     },
                 )
@@ -833,6 +894,7 @@ fn paint(
     font: &Font,
     font_size: Pixels,
     focused: bool,
+    link: Option<&Hyperlink>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -904,7 +966,8 @@ fn paint(
         let c = if flags.contains(Flags::HIDDEN) || indexed.cell.c == '\0' { ' ' } else { indexed.cell.c };
         let bold = flags.contains(Flags::BOLD);
         let italic = flags.contains(Flags::ITALIC);
-        let underline = flags.intersects(Flags::ALL_UNDERLINES);
+        // The hovered link's cells: every cell carrying it, so a link that wraps is underlined whole.
+        let underline = flags.intersects(Flags::ALL_UNDERLINES) || link.is_some_and(|l| indexed.cell.hyperlink().as_ref() == Some(l));
         let row = &mut rows[line];
         // Wide characters get a run of their own, two cells wide, so the grid stays aligned.
         match row.last_mut() {

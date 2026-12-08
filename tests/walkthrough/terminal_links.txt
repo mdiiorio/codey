@@ -1,0 +1,19 @@
+# Links in the terminal: a program's OSC 8 link is underlined while ⌘ is
+# held over it, and ⌘-click opens the file it names at its line.
+wait 1
+key ctrl-`
+wait 2
+# alpha.rs, linked at line 3, on the second row.
+type printf '\033]8;;file://%s/alpha.rs:3\033\\alpha.rs:3\033]8;;\033\\\n' "$PWD"
+key enter
+wait 1
+shot printed
+cmd-move 290 69
+shot hovered
+# Moving off the link drops the underline.
+cmd-move 700 400
+shot off
+cmd-move 290 69
+cmd-click 290 69
+wait 1
+shot opened

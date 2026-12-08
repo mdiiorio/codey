@@ -1103,3 +1103,27 @@ fn terminal_tab_runs_a_shell() {
     assert!(red_cells(&pane(&shot("again"))) > 1000, "⌘T didn't show the terminal with its screen kept");
     assert!(shot("restarted") != shot("exited"), "Enter didn't start a new shell");
 }
+
+#[test]
+fn terminal_links_open_files() {
+    let out = out_dir("walkthrough-terminal-links");
+    let run = Command::new(env!("CARGO_BIN_EXE_codey"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("SHELL", "/bin/sh")
+        .args(["tests/walkthrough/tree", "--script", "tests/walkthrough/terminal_links.txt", "--script-out", out.to_str().unwrap()])
+        .output()
+        .expect("run codey");
+    let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
+    assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+    for line in results.lines() {
+        assert!(line.contains("-> ok"), "{results}");
+    }
+
+    let shot = |name: &str| pane(&image::open(out.join(format!("{name}.png"))).unwrap().to_rgba8());
+    // ⌘ over the link underlines it, and moving off drops the underline.
+    assert!(shot("hovered") != shot("printed"), "⌘-hover didn't underline the link");
+    assert!(shot("off") == shot("printed"), "the underline stayed after the mouse left the link");
+    // ⌘-click shows the Code tab with the file: no longer the black terminal.
+    let opened = shot("opened");
+    assert!(black_cells(&opened) < (opened.width() * opened.height()) as usize / 10, "⌘-click didn't open the file");
+}
