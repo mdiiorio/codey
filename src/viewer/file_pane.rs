@@ -241,11 +241,6 @@ impl FilePane {
         }
     }
 
-    pub(super) fn title(&self) -> Option<&str> {
-        let file = self.file.as_ref()?;
-        Some(if self.showing_diff() { &file.diff_title } else { &file.title })
-    }
-
     pub(super) fn status(&self, cx: &App) -> Option<SharedString> {
         let file = self.file.as_ref()?;
         let status: SharedString = match &self.diff {

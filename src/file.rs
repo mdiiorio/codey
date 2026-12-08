@@ -14,8 +14,6 @@ const BOM: &[u8] = b"\xEF\xBB\xBF";
 /// A file ready to display.
 #[derive(Debug)]
 pub struct LoadedFile {
-    /// Name used in messages and the title: the path as typed.
-    pub name: String,
     /// Canonical path.
     pub path: PathBuf,
     /// Decoded text: BOM stripped, LF line endings.
@@ -100,8 +98,8 @@ fn describe_io(e: &io::Error) -> String {
     }
 }
 
-/// Load and validate a file from disk. `name` is the path as the user typed it.
-pub fn load_path(path: &Path, name: &str) -> Result<LoadedFile, LoadError> {
+/// Load and validate a file from disk.
+pub fn load_path(path: &Path) -> Result<LoadedFile, LoadError> {
     let meta = std::fs::metadata(path).map_err(LoadError::File)?;
     if meta.is_dir() {
         return Err(LoadError::IsDirectory);
@@ -113,7 +111,7 @@ pub fn load_path(path: &Path, name: &str) -> Result<LoadedFile, LoadError> {
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let bytes = read_limited(&mut file)?;
     let (text, lossy) = decode(bytes)?;
-    Ok(LoadedFile { name: name.to_string(), path: canonical, text, lossy })
+    Ok(LoadedFile { path: canonical, text, lossy })
 }
 
 /// Read everything, failing once past `MAX_BYTES`.
@@ -174,7 +172,7 @@ mod tests {
     fn gone_is_told_from_unreadable() {
         let dir = TempDir::new("gone");
         let blocker = dir.file("blocker", b"x");
-        let gone = |path: &Path| load_path(path, "x").unwrap_err().is_not_found();
+        let gone = |path: &Path| load_path(path).unwrap_err().is_not_found();
         assert!(gone(&dir.0.join("missing.rs")));
         assert!(gone(&blocker.join("below.rs")), "a directory above became a file");
         assert!(!gone(&dir.0), "a directory");
@@ -183,7 +181,7 @@ mod tests {
 
     #[test]
     fn missing_file() {
-        let err = load_path(Path::new("/definitely/not/here.rs"), "here.rs").unwrap_err();
+        let err = load_path(Path::new("/definitely/not/here.rs")).unwrap_err();
         assert_eq!(err.exit_code(), 1);
         assert_eq!(err.to_string(), "No such file or directory");
     }
@@ -191,7 +189,7 @@ mod tests {
     #[test]
     fn directory() {
         let dir = TempDir::new("dir");
-        let err = load_path(&dir.0, ".").unwrap_err();
+        let err = load_path(&dir.0).unwrap_err();
         assert!(matches!(err, LoadError::IsDirectory));
         assert_eq!(err.exit_code(), 1);
     }
@@ -200,7 +198,7 @@ mod tests {
     fn empty_file_is_allowed() {
         let dir = TempDir::new("empty");
         let p = dir.file("empty.rs", b"");
-        let f = load_path(&p, "empty.rs").unwrap();
+        let f = load_path(&p).unwrap();
         assert_eq!(f.text, "");
         assert!(!f.lossy);
         assert_eq!(f.line_count(), 1);
@@ -228,7 +226,7 @@ mod tests {
         let p = dir.0.join("big.txt");
         let f = File::create(&p).unwrap();
         f.set_len(MAX_BYTES + 1).unwrap(); // sparse; never read
-        let err = load_path(&p, "big.txt").unwrap_err();
+        let err = load_path(&p).unwrap_err();
         assert!(matches!(err, LoadError::TooLarge));
         assert_eq!(err.exit_code(), 3);
     }
@@ -257,8 +255,7 @@ mod tests {
     fn first_line_and_line_count() {
         let dir = TempDir::new("lines");
         let p = dir.file("run.sh", b"#!/bin/sh\necho hi\n");
-        let f = load_path(&p, "run.sh").unwrap();
-        assert_eq!(f.name, "run.sh");
+        let f = load_path(&p).unwrap();
         assert_eq!(f.first_line(), "#!/bin/sh");
         assert_eq!(f.line_count(), 3);
     }
@@ -270,7 +267,7 @@ mod tests {
         let dir = TempDir::new("perm");
         let p = dir.file("secret.rs", b"x");
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let result = load_path(&p, "secret.rs");
+        let result = load_path(&p);
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
         // Root can read anything; only assert when the open actually failed.
         if let Err(err) = result {

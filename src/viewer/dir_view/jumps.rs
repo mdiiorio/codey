@@ -260,7 +260,7 @@ impl DirView {
             // The symbol is in the editor: swap it back for the diff pane.
             if self.pane.showing_diff() {
                 self.pane.toggle(window, cx);
-                self.show_file_title(window, cx);
+                self.show_file_status(cx);
             }
             place_line(&self.pane.editor, line, window, cx);
             self.focus_code(window, cx);
@@ -372,7 +372,7 @@ impl DirView {
                 // The symbol is in the editor: swap it back for the diff pane.
                 if this.pane.showing_diff() {
                     this.pane.toggle(window, cx);
-                    this.show_file_title(window, cx);
+                    this.show_file_status(cx);
                 }
                 place_line(&this.pane.editor, *line, window, cx);
                 this.focus_code(window, cx);

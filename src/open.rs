@@ -82,7 +82,7 @@ pub fn resolve_path(path: &Path, line: Option<u32>, lang: Option<String>) -> Res
         let request = Request { dir, file: None, line: None, diff: false, lang };
         return Ok(Resolved { request, start: None });
     }
-    let (canonical, loaded) = load(path, &path.to_string_lossy())?;
+    let (canonical, loaded) = load(path)?;
     let config = viewer_config(loaded, parse_lang(&lang), line);
     let (dir, rel) = file_root(&canonical);
     check_dir(&dir)?;
@@ -114,7 +114,7 @@ pub fn resolve_diff(path: &Path, lang: Option<String>) -> Result<Resolved, Failu
         let request = Request { dir, file: Some(rel), line: None, diff: true, lang };
         return Ok(Resolved { request, start: Some(config) });
     }
-    let (canonical, loaded) = load(path, &path.to_string_lossy())?;
+    let (canonical, loaded) = load(path)?;
     let config = viewer_config(loaded, parsed, None);
     match &config.marks {
         None => {
@@ -142,8 +142,8 @@ pub fn request_for_path(path: &Path) -> Result<Request, OpenError> {
     Ok(Request { dir, file: Some(rel), line: None, diff: false, lang: None })
 }
 
-fn load(path: &Path, name: &str) -> Result<(PathBuf, LoadedFile), Failure> {
-    let loaded = file::load_path(path, name).map_err(|err| Failure::new(format!("{}: {err}", path.display()), err.exit_code() as u8))?;
+fn load(path: &Path) -> Result<(PathBuf, LoadedFile), Failure> {
+    let loaded = file::load_path(path).map_err(|err| Failure::new(format!("{}: {err}", path.display()), err.exit_code() as u8))?;
     Ok((loaded.path.clone(), loaded))
 }
 
@@ -167,7 +167,7 @@ pub fn file_root(path: &Path) -> (PathBuf, String) {
 /// marked as removed.
 fn load_rel(root: &Path, rel: &str, lang: Option<Option<&'static str>>, line: Option<u32>) -> Result<ViewerConfig, LoadError> {
     let path = root.join(rel);
-    let err = match file::load_path(&path, rel) {
+    let err = match file::load_path(&path) {
         Ok(loaded) => return Ok(viewer_config(loaded, lang, line)),
         Err(err) => err,
     };
@@ -176,7 +176,7 @@ fn load_rel(root: &Path, rel: &str, lang: Option<Option<&'static str>>, line: Op
         return Err(err);
     }
     let Some((text, lossy)) = git::deleted_text(&path) else { return Err(err) };
-    let loaded = LoadedFile { name: rel.to_string(), path, text, lossy };
+    let loaded = LoadedFile { path, text, lossy };
     Ok(config_with_base(loaded, lang, line, Gone::Deleted))
 }
 
@@ -207,8 +207,6 @@ fn config_with_base(loaded: LoadedFile, lang: Option<Option<&'static str>>, init
         (base, marks, line_diff)
     };
     ViewerConfig {
-        title: window_title(&loaded, too_large, false, deleted),
-        diff_title: window_title(&loaded, too_large, true, deleted),
         deleted,
         base,
         language: if too_large { None } else { detected },
@@ -264,13 +262,9 @@ pub fn dir_config(request: Request, start: Option<ViewerConfig>) -> Result<DirCo
     })
 }
 
-/// `codey — ~/src`.
+/// `~/src/codey`.
 fn dir_title(root: &Path) -> String {
-    let name = root.file_name().map_or_else(|| root.display().to_string(), |n| n.to_string_lossy().into_owned());
-    match root.parent() {
-        Some(parent) => format!("{name} — {}", tildify(parent)),
-        None => name,
-    }
+    tildify(root)
 }
 
 /// `128 files · ignored files hidden`, plus a note when the listing was cut short.
@@ -284,28 +278,6 @@ fn dir_status(listing: &dir::Listing) -> String {
         s.push_str(" · ignored files hidden");
     }
     s
-}
-
-/// `main.rs — ~/src/codey/src`, plus `— diff` with `diff`, plus notes.
-fn window_title(f: &LoadedFile, too_large: bool, diff: bool, deleted: bool) -> String {
-    let name = f.path.file_name().map_or_else(|| f.name.clone(), |n| n.to_string_lossy().into_owned());
-    let mut title = match f.path.parent() {
-        Some(parent) => format!("{name} — {}", tildify(parent)),
-        None => name,
-    };
-    if diff {
-        title.push_str(" — diff");
-    }
-    if deleted {
-        title.push_str(" — (deleted)");
-    }
-    if f.lossy {
-        title.push_str(" — (invalid UTF-8)");
-    }
-    if too_large {
-        title.push_str(" — (highlighting off: large file)");
-    }
-    title
 }
 
 fn tildify(path: &Path) -> String {
@@ -353,19 +325,6 @@ mod tests {
         assert!((config.load)("never-there.rs").err().unwrap().is_not_found());
         assert!(!(config.load)("b.bin").err().unwrap().is_not_found());
         let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn title_format() {
-        let home = std::env::var("HOME").unwrap();
-        let f = LoadedFile {
-            name: "main.rs".into(),
-            path: PathBuf::from(format!("{home}/src/codey/src/main.rs")),
-            text: String::new(),
-            lossy: true,
-        };
-        assert_eq!(window_title(&f, false, false, false), "main.rs — ~/src/codey/src — (invalid UTF-8)");
-        assert_eq!(window_title(&f, false, true, true), "main.rs — ~/src/codey/src — diff — (deleted) — (invalid UTF-8)");
     }
 
     #[test]

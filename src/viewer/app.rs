@@ -393,10 +393,10 @@ fn open_dir_window(
     hidden: bool,
     cx: &mut App,
 ) -> anyhow::Result<AnyWindowHandle> {
-    let (title, kind, window_size) = match &config.start {
-        Some(Start { file, diff: true, .. }) => (file.diff_title.clone(), "diff", DIFF_WINDOW),
-        Some(Start { file, .. }) => (file.title.clone(), "dir", DIR_WINDOW),
-        None => (config.title.clone(), "dir", DIR_WINDOW),
+    let title = config.title.clone();
+    let (kind, window_size) = match &config.start {
+        Some(Start { diff: true, .. }) => ("diff", DIFF_WINDOW),
+        _ => ("dir", DIR_WINDOW),
     };
     let root = config.root.clone();
     // Read each time, so a window opens where the last one of its kind closed.

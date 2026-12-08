@@ -91,7 +91,6 @@ pub struct DirView {
     /// Shown in place of the editor: a hint before a file is picked, or why
     /// the selected one can't be shown.
     message: Option<SharedString>,
-    title: String,
     dir_status: SharedString,
     status: SharedString,
     load: LoadFile,
@@ -216,7 +215,7 @@ impl Place {
 
 impl DirView {
     pub(super) fn new(config: DirConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let DirConfig { title, status, root, nodes, truncated, load, reload, changed, start } = config;
+        let DirConfig { status, root, title: _, nodes, truncated, load, reload, changed, start } = config;
         let message = if nodes.is_empty() { "No files" } else { "Select a file" };
 
         let files = Rc::new(dir::file_paths(&nodes));
@@ -258,7 +257,6 @@ impl DirView {
             pane,
             open: None,
             message: Some(message.into()),
-            title,
             status: dir_status.clone(),
             dir_status,
             load,
@@ -715,7 +713,6 @@ impl DirView {
                 self.pane.deleted = true;
             }
             Err(err) => {
-                window.set_window_title(&self.title);
                 self.status = self.dir_status.clone();
                 self.message = Some(format!("{id}: {err}").into());
                 return cx.notify();
@@ -723,7 +720,7 @@ impl DirView {
         }
         self.read_symbols(window, cx);
         self.refresh_breadcrumb(cx);
-        self.show_file_title(window, cx);
+        self.show_file_status(cx);
         cx.notify();
     }
 
@@ -782,10 +779,9 @@ impl DirView {
             Ok(config) => {
                 self.message = None;
                 self.pane.load(config, at_last_change, window, cx);
-                self.show_file_title(window, cx);
+                self.show_file_status(cx);
             }
             Err(err) => {
-                window.set_window_title(&self.title);
                 self.status = self.dir_status.clone();
                 self.message = Some(format!("{id}: {err}").into());
             }
@@ -803,11 +799,8 @@ impl DirView {
         cx.notify();
     }
 
-    /// The shown file's title and status, which change with ⌘D.
-    fn show_file_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(title) = self.pane.title() {
-            window.set_window_title(title);
-        }
+    /// The shown file's status, which changes with ⌘D.
+    fn show_file_status(&mut self, cx: &mut Context<Self>) {
         if let Some(status) = self.pane.status(cx) {
             self.status = status;
         }
@@ -887,7 +880,7 @@ impl DirView {
         self.show_code(window, cx);
         if self.showing_file() {
             self.pane.toggle(window, cx);
-            self.show_file_title(window, cx);
+            self.show_file_status(cx);
             cx.notify();
         }
     }

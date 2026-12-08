@@ -10,9 +10,6 @@ use crate::file::LoadError;
 use crate::git::GitError;
 
 pub struct ViewerConfig {
-    pub title: String,
-    /// The window title while the diff pane is shown.
-    pub diff_title: String,
     pub text: String,
     /// Highlighter id; `None` is plain text.
     pub language: Option<&'static str>,
