@@ -836,8 +836,6 @@ impl DirView {
                 Ok(shell) => {
                     let root = self.root.clone();
                     let terminal = cx.new(|cx| TerminalView::new(root, shell, cx));
-                    // A new title renames the tab.
-                    self._subscriptions.push(cx.observe(&terminal, |_, _, cx| cx.notify()));
                     self.terminal = Some(terminal.clone());
                     terminal
                 }
@@ -1050,8 +1048,6 @@ impl Render for DirView {
             .as_ref()
             .filter(|_| self.message.is_none())
             .map_or_else(|| "Code".into(), |open| open.rsplit('/').next().unwrap_or(open).to_string().into());
-        let terminal_label: SharedString =
-            self.terminal.as_ref().and_then(|t| t.read(cx).title().cloned()).unwrap_or_else(|| "Terminal".into());
         let editor_tabs = TabBar::new("editor-tabs")
             .underline()
             .small()
@@ -1064,7 +1060,7 @@ impl Render for DirView {
                 }
             }))
             .child(Tab::new().label(code_label))
-            .child(Tab::new().label(terminal_label));
+            .child(Tab::new().label("Terminal"));
 
         // Quick open floats over the top of the window, centred, with a 16 px
         // margin when the window is narrower than the panel.

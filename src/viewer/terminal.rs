@@ -132,8 +132,6 @@ pub(super) struct TerminalView {
     /// Columns and lines the pty was last told, and the cell size then.
     size: (usize, usize),
     cell: Size<Pixels>,
-    /// The shell's title (OSC 0/2), if it set one.
-    title: Option<SharedString>,
     /// The shell exited; Enter starts a new one.
     exited: bool,
     /// Why the last restart failed.
@@ -166,7 +164,6 @@ impl TerminalView {
             focus: cx.focus_handle(),
             size: START_SIZE,
             cell: START_CELL,
-            title: None,
             exited: false,
             restart_error: None,
             grid: Bounds::default(),
@@ -203,10 +200,6 @@ impl TerminalView {
         &self.focus
     }
 
-    pub(super) fn title(&self) -> Option<&SharedString> {
-        self.title.as_ref()
-    }
-
     /// A new shell in place of one that exited, at the current size.
     fn restart(&mut self, cx: &mut Context<Self>) {
         match Shell::start(self.cwd.clone(), self.size, self.cell) {
@@ -214,7 +207,6 @@ impl TerminalView {
                 self._events = Self::listen(shell.events.take(), cx);
                 self.shell = shell;
                 self.exited = false;
-                self.title = None;
                 self.restart_error = None;
             }
             Err(err) => self.restart_error = Some(format!("Can't start a shell: {err}").into()),
@@ -225,8 +217,6 @@ impl TerminalView {
     fn on_event(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
             Event::PtyWrite(text) => self.shell.write(text.into_bytes()),
-            Event::Title(title) => self.title = Some(title.into()),
-            Event::ResetTitle => self.title = None,
             Event::ClipboardStore(_, text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
             Event::ClipboardLoad(_, format) => {
                 let text = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();

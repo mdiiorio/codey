@@ -237,7 +237,7 @@ Typing, paste, cut, and undo do nothing.
 
 The file shares its place with a terminal, to run a command-line agent (Claude Code) or anything else beside the code it changes.
 
-- **Two tabs** sit above the file, always: **Code**, named after the open file (`Code` before one is open), and **Terminal**, named after the title the shell sets (`Terminal` until it sets one). The shown one is underlined. Clicking a tab shows it and gives it the keys.
+- **Two tabs** sit above the file, always: **Code**, named after the open file (`Code` before one is open), and **Terminal**, always named so (titles the shell sets are ignored). The shown one is underlined. Clicking a tab shows it and gives it the keys.
 - **⌘T** (Ctrl+Shift+T elsewhere, since Ctrl+T belongs to the shell; View ▸ Terminal) shows the terminal and gives it the keys, from anywhere; pressed in the terminal it does nothing more. **Ctrl+`** (on every platform, as in VS Code; View ▸ Toggle Terminal) shows the terminal, or goes back to the file, giving the keys to the one shown.
 - **The shell starts lazily**: the first time the Terminal tab is shown, never with the window. It is the user's login shell (`$SHELL`), started in the listed directory with `TERM=xterm-256color`, `COLORTERM=truecolor` and `TERM_PROGRAM=codey`. It keeps running while the file is shown and is hung up when the window closes. If it can't start, the status bar says why and the file stays. When it exits, the tab says so, and Enter starts a new one.
 - **Whatever gives the file the keys shows Code**: opening a file (from the tree, quick open, ⌘B, ⌘[ / ⌘], Ctrl+Tab), F7 and Alt+F7 from the tree or file, ⌘D, ⌘R and Enter. Esc in the tree gives the keys to the tab shown.
