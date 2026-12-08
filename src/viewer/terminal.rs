@@ -1176,9 +1176,9 @@ fn paint_bar(term: &Term<Listener>, bar: Bounds<Pixels>, dragging: bool, window:
     window.paint_quad(fill(thumb, white.opacity(if dragging { 0.5 } else { 0.3 })).corner_radii(px(3.)));
 }
 
-/// The terminal is black in light and dark mode alike, with light text.
+/// The terminal is black in light and dark mode alike, with white text (as iTerm2 draws it).
 const BACKGROUND: u32 = 0x000000;
-const FOREGROUND: u32 = 0xdcdcdc;
+const FOREGROUND: u32 = 0xffffff;
 const CURSOR: u32 = 0xffffff;
 
 /// The terminal's colours: light text on black, a fixed ANSI palette, and
