@@ -638,8 +638,8 @@ fn paint(
 
 /// The terminal is black in light and dark mode alike, with light text.
 const BACKGROUND: u32 = 0x000000;
-const FOREGROUND: u32 = 0xe5e5e5;
-const CURSOR: u32 = 0xe5e5e5;
+const FOREGROUND: u32 = 0xdcdcdc;
+const CURSOR: u32 = 0xffffff;
 
 /// The terminal's colours: light text on black, a fixed ANSI palette, and
 /// whatever the program changed with OSC 4/10/11.
