@@ -250,6 +250,10 @@ pub(super) struct TerminalView {
     reporting: Option<MouseButton>,
     /// The cell (column, line) the program last heard about, so a move within it says nothing.
     reported_at: Option<(usize, usize)>,
+    /// The scrollbar's track, right of the rows, from the last layout.
+    bar: Bounds<Pixels>,
+    /// Dragging the scrollbar's thumb: how far below the thumb's top it was grabbed.
+    bar_grab: Option<Pixels>,
     _events: Task<()>,
 }
 
@@ -285,6 +289,8 @@ impl TerminalView {
             scroll_px: px(0.),
             reporting: None,
             reported_at: None,
+            bar: Bounds::default(),
+            bar_grab: None,
             _events: events,
         }
     }
@@ -364,7 +370,8 @@ impl TerminalView {
 
     /// Fits the terminal to `bounds`, telling the shell if that changes its size.
     fn fit(&mut self, bounds: Bounds<Pixels>, cell: Size<Pixels>) {
-        self.grid = bounds;
+        let (bounds, bar) = split_bar(bounds);
+        (self.grid, self.bar) = (bounds, bar);
         let cols = ((bounds.size.width / cell.width).floor() as usize).max(2);
         let lines = ((bounds.size.height / cell.height).floor() as usize).max(1);
         if (cols, lines) == self.size && cell == self.cell {
@@ -424,7 +431,11 @@ impl TerminalView {
     /// program takes the mouse.
     fn button_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
-        if self.reports_mouse(&event.modifiers) {
+        if self.bar.contains(&event.position) {
+            if event.button == MouseButton::Left {
+                self.bar_down(event.position, cx);
+            }
+        } else if self.reports_mouse(&event.modifiers) {
             if self.reporting.is_none() {
                 self.shell.term.lock().selection = None;
                 self.reporting = Some(event.button);
@@ -436,8 +447,40 @@ impl TerminalView {
         }
     }
 
+    /// The thumb's top and height in the track, as the view is now.
+    fn thumb(&self) -> (Pixels, Pixels) {
+        let term = self.shell.term.lock();
+        let grid = term.grid();
+        thumb(self.bar.size.height, grid.screen_lines(), grid.history_size(), grid.display_offset())
+    }
+
+    /// The left button down on the scrollbar: grab the thumb, or move it so
+    /// its middle is under the pointer and grab it there.
+    fn bar_down(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let y = position.y - self.bar.top();
+        let (top, height) = self.thumb();
+        let grab = if y >= top && y < top + height { y - top } else { height / 2. };
+        self.bar_grab = Some(grab);
+        self.bar_drag(y - grab, cx);
+    }
+
+    /// Scrolls so the thumb's top is `top` below the track's.
+    fn bar_drag(&mut self, top: Pixels, cx: &mut Context<Self>) {
+        let mut term = self.shell.term.lock();
+        let (lines, history, now) = (term.grid().screen_lines(), term.grid().history_size(), term.grid().display_offset());
+        let offset = offset_for_thumb(top, self.bar.size.height, lines, history);
+        if offset != now {
+            term.scroll_display(Scroll::Delta(offset as i32 - now as i32));
+            cx.notify();
+        }
+    }
+
     /// The mouse moved anywhere in the window (a drag goes on outside the terminal).
     fn mouse_moved(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if let Some(grab) = self.bar_grab {
+            self.bar_drag(event.position.y - self.bar.top() - grab, cx);
+            return;
+        }
         if self.selecting {
             if event.pressed_button == Some(MouseButton::Left) {
                 self.drag_to(event.position, cx);
@@ -458,7 +501,10 @@ impl TerminalView {
 
     /// A button released anywhere in the window.
     fn button_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
-        if self.reporting == Some(event.button) {
+        if self.bar_grab.is_some() && event.button == MouseButton::Left {
+            self.bar_grab = None;
+            cx.notify();
+        } else if self.reporting == Some(event.button) {
             self.reporting = None;
             if !self.exited {
                 self.report(Report::Release(event.button), event.position, &event.modifiers);
@@ -744,13 +790,18 @@ impl Render for TerminalView {
                             }
                         });
                         let focused = view.read(cx).focus.is_focused(window);
+                        let dragging_bar = view.read(cx).bar_grab.is_some();
                         let term = view.read(cx).shell.term.clone();
                         let term = term.lock();
-                        paint(&term, bounds, cell, &font, font_size, focused, window, cx);
+                        let (grid, bar) = split_bar(bounds);
+                        paint(&term, grid, cell, &font, font_size, focused, window, cx);
+                        paint_bar(&term, bar, dragging_bar, window);
                     },
                 )
                 .size_full(),
             )
+            // An arrow over the scrollbar, which the canvas paints at the right edge.
+            .child(div().absolute().top_1().bottom_1().right_1().w(SCROLLBAR_WIDTH).cursor_default())
             .children(exited)
     }
 }
@@ -912,6 +963,57 @@ fn paint(
             }
         }
     });
+}
+
+/// The scrollbar's width, right of the rows; always shown.
+const SCROLLBAR_WIDTH: Pixels = px(12.);
+/// The thumb never gets shorter than this, so it stays easy to grab in long scrollback.
+const THUMB_MIN: Pixels = px(24.);
+
+/// `bounds` split into the rows' area and the scrollbar's track right of it.
+fn split_bar(bounds: Bounds<Pixels>) -> (Bounds<Pixels>, Bounds<Pixels>) {
+    let width = (bounds.size.width - SCROLLBAR_WIDTH).max(px(0.));
+    let grid = Bounds::new(bounds.origin, size(width, bounds.size.height));
+    let bar = Bounds::new(point(bounds.origin.x + width, bounds.origin.y), size(bounds.size.width - width, bounds.size.height));
+    (grid, bar)
+}
+
+/// The thumb's top (from the track's) and height: the screen's share of
+/// scrollback plus screen, at the view's place in it (`offset` lines up from
+/// the bottom). With no scrollback (a new shell, a full-screen program) it
+/// fills the track.
+fn thumb(track: Pixels, lines: usize, history: usize, offset: usize) -> (Pixels, Pixels) {
+    let total = (lines + history).max(1) as f32;
+    let height = (track * (lines as f32 / total)).max(THUMB_MIN.min(track));
+    let room = track - height;
+    let top = if history == 0 { px(0.) } else { room * (1. - offset.min(history) as f32 / history as f32) };
+    (top, height)
+}
+
+/// The view's offset (lines up from the bottom) that puts the thumb's top at
+/// `top` below the track's, clamped to the scrollback there is.
+fn offset_for_thumb(top: Pixels, track: Pixels, lines: usize, history: usize) -> usize {
+    let (_, height) = thumb(track, lines, history, 0);
+    let room = track - height;
+    if history == 0 || room <= px(0.) {
+        return 0;
+    }
+    let from_bottom = 1. - (top / room).clamp(0., 1.);
+    (from_bottom * history as f32).round() as usize
+}
+
+/// The scrollbar: a faint track and a light thumb, brighter while dragged.
+fn paint_bar(term: &Term<Listener>, bar: Bounds<Pixels>, dragging: bool, window: &mut Window) {
+    let grid = term.grid();
+    let (top, height) = thumb(bar.size.height, grid.screen_lines(), grid.history_size(), grid.display_offset());
+    let white: Hsla = rgb(0xffffff).into();
+    window.paint_quad(fill(bar, white.opacity(0.04)));
+    let inset = px(3.);
+    let thumb = Bounds::new(
+        point(bar.origin.x + inset, bar.origin.y + top),
+        size((bar.size.width - inset * 2.).max(px(2.)), height),
+    );
+    window.paint_quad(fill(thumb, white.opacity(if dragging { 0.5 } else { 0.3 })).corner_radii(px(3.)));
 }
 
 /// The terminal is black in light and dark mode alike, with light text.
@@ -1179,6 +1281,27 @@ mod tests {
         assert_eq!(whole_lines(&mut pending, px(-19.), line), 0);
         assert_eq!(whole_lines(&mut pending, px(-2.), line), -1);
         assert_eq!(whole_lines(&mut pending, px(-60.), line), -3);
+    }
+
+    #[::core::prelude::v1::test]
+    fn thumb_follows_the_view() {
+        // No scrollback: the thumb fills the track.
+        assert_eq!(thumb(px(400.), 40, 0, 0), (px(0.), px(400.)));
+        // 40 lines shown of 200: a fifth of the track, at the bottom.
+        assert_eq!(thumb(px(400.), 40, 160, 0), (px(320.), px(80.)));
+        // Scrolled all the way back: at the top. Halfway: in the middle.
+        assert_eq!(thumb(px(400.), 40, 160, 160), (px(0.), px(80.)));
+        assert_eq!(thumb(px(400.), 40, 160, 80), (px(160.), px(80.)));
+        // Long scrollback keeps a thumb that can be grabbed.
+        assert_eq!(thumb(px(400.), 40, 10_000, 0).1, THUMB_MIN);
+        // Dragging the thumb back gives the offset that put it there.
+        for offset in [0, 1, 80, 159, 160] {
+            let (top, _) = thumb(px(400.), 40, 160, offset);
+            assert_eq!(offset_for_thumb(top, px(400.), 40, 160), offset);
+        }
+        assert_eq!(offset_for_thumb(px(-50.), px(400.), 40, 160), 160);
+        assert_eq!(offset_for_thumb(px(900.), px(400.), 40, 160), 0);
+        assert_eq!(offset_for_thumb(px(10.), px(400.), 40, 0), 0);
     }
 
     #[::core::prelude::v1::test]
