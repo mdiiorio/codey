@@ -1126,4 +1126,11 @@ fn terminal_links_open_files() {
     // ⌘-click shows the Code tab with the file: no longer the black terminal.
     let opened = shot("opened");
     assert!(black_cells(&opened) < (opened.width() * opened.height()) as usize / 10, "⌘-click didn't open the file");
+    // A path in plain text is a link too.
+    assert!(shot("plain_hovered") != shot("plain_printed"), "⌘-hover didn't underline the plain-text path");
+    let opened = shot("plain_opened");
+    assert!(black_cells(&opened) < (opened.width() * opened.height()) as usize / 10, "⌘-click didn't open the plain-text path");
+    // ⌘-click stays with codey; a plain click goes to the program.
+    assert!(shot("cmd_clicked") == shot("mouse_on"), "a ⌘-click was reported to the program");
+    assert!(shot("clicked") != shot("mouse_on"), "a plain click wasn't reported, so the ⌘-click check proves nothing");
 }

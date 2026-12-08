@@ -16,17 +16,20 @@
 //! Links a program writes (OSC 8) are underlined while ⌘ is held over them,
 //! and ⌘-click hands them to the window to open (`TerminalEvent::OpenLink`).
 //!
-//! Not yet: IME, links found in plain text.
+//! A `path:line` or web address written as plain text is a link too, when
+//! the path names a file. ⌘-click is always codey's, never the program's.
+//!
+//! Not yet: IME.
 
 use std::borrow::Cow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::grid::{Dimensions as _, Scroll};
-use alacritty_terminal::index::{Column, Direction as Side, Point as GridPoint};
+use alacritty_terminal::index::{Column, Direction as Side, Line, Point as GridPoint};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::{Flags, Hyperlink};
@@ -37,6 +40,7 @@ use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 
+use crate::link;
 use crate::program_status::{self, Record, Records, Signal};
 
 use gpui_kit::component::ActiveTheme as _;
@@ -266,7 +270,7 @@ pub(super) struct TerminalView {
     /// Dragging the scrollbar's thumb: how far below the thumb's top it was grabbed.
     bar_grab: Option<Pixels>,
     /// The link under the mouse while ⌘ is held, underlined and followed on click.
-    link: Option<Hyperlink>,
+    link: Option<Hover>,
     /// Where the mouse last was over the rows, to find a link when ⌘ goes down.
     mouse_at: Option<Point<Pixels>>,
     _events: Task<()>,
@@ -383,6 +387,7 @@ impl TerminalView {
                 self.exited = true;
                 self.update_status(Records::program_ended, cx);
             }
+            Event::Wakeup => self.recheck_link(cx),
             _ => {}
         }
     }
@@ -453,8 +458,14 @@ impl TerminalView {
         // ⌘-click on a link opens it, even in a program that takes the mouse.
         if event.button == MouseButton::Left && event.modifiers.secondary(cx) && !self.bar.contains(&event.position) {
             self.hover(Some(event.position), &event.modifiers, cx);
-            if let Some(link) = &self.link {
-                cx.emit(TerminalEvent::OpenLink(link.uri().to_string()));
+            if let Some(link) = self.link.take() {
+                // Dropped now: the Code tab is shown, so ⌘ going up won't reach the terminal.
+                cx.emit(TerminalEvent::OpenLink(link.uri()));
+                cx.notify();
+                return;
+            }
+            // ⌘-click is codey's: a program that takes the mouse never sees it.
+            if self.reports_mouse(&event.modifiers) {
                 return;
             }
         }
@@ -529,15 +540,36 @@ impl TerminalView {
     }
 
     /// Finds the link under the mouse at `at` (None: not over the rows) while
-    /// ⌘ is held, to underline it. One cell is read, so it costs nothing.
+    /// ⌘ is held, to underline it: a program's OSC 8 link, else a `path:line`
+    /// or web address in the text. Reads one line and stats one word, so it
+    /// costs next to nothing.
     fn hover(&mut self, at: Option<Point<Pixels>>, modifiers: &Modifiers, cx: &mut Context<Self>) {
         self.mouse_at = at;
-        let link = at.filter(|_| modifiers.secondary(cx) && !self.exited).and_then(|at| {
-            let term = self.shell.term.lock();
-            let (col, line) = self.viewport_cell(at);
-            let point = viewport_to_point(term.grid().display_offset(), GridPoint::new(line, Column(col)));
-            term.grid()[point].hyperlink()
-        });
+        let link = at.filter(|_| modifiers.secondary(cx) && !self.exited).and_then(|at| self.link_at(at));
+        self.set_link(link, cx);
+    }
+
+    /// The link under `at`, if any.
+    fn link_at(&self, at: Point<Pixels>) -> Option<Hover> {
+        let term = self.shell.term.lock();
+        let (col, line) = self.viewport_cell(at);
+        let point = viewport_to_point(term.grid().display_offset(), GridPoint::new(line, Column(col)));
+        match term.grid()[point].hyperlink() {
+            Some(link) => Some(Hover::Program(link)),
+            None => text_link(&term, point, &self.cwd),
+        }
+    }
+
+    /// The text moved under a held ⌘ (output, scrolling): look again, so an
+    /// underline found in plain text never sits on other text.
+    fn recheck_link(&mut self, cx: &mut Context<Self>) {
+        if let (Some(_), Some(at)) = (&self.link, self.mouse_at) {
+            let link = self.link_at(at);
+            self.set_link(link, cx);
+        }
+    }
+
+    fn set_link(&mut self, link: Option<Hover>, cx: &mut Context<Self>) {
         if link != self.link {
             self.link = link;
             cx.notify();
@@ -716,6 +748,7 @@ impl TerminalView {
             self.shell.write(bytes);
         } else {
             self.shell.term.lock().scroll_display(Scroll::Delta(lines));
+            self.recheck_link(cx);
             cx.notify();
         }
     }
@@ -867,6 +900,65 @@ impl Render for TerminalView {
     }
 }
 
+/// A link under the mouse while ⌘ is held.
+#[derive(Clone, PartialEq)]
+enum Hover {
+    /// One a program wrote (OSC 8): every cell carrying it is underlined.
+    Program(Hyperlink),
+    /// A `path:line` or web address found in the text, from `start` to `end`
+    /// (the cells, inclusive, perhaps on several wrapped rows).
+    Text { start: GridPoint, end: GridPoint, uri: String },
+}
+
+impl Hover {
+    /// What the window opens: the program's URI as written, or one made for the text.
+    fn uri(&self) -> String {
+        match self {
+            Hover::Program(link) => link.uri().to_string(),
+            Hover::Text { uri, .. } => uri.clone(),
+        }
+    }
+}
+
+/// How many rows a wrapped line is read across, up and down, to find a link.
+const WRAPPED_ROWS: i32 = 8;
+
+/// The link written as text around `point`: its line is read, wrapped rows
+/// joined, and the word under the pointer checked with [`link::find_in_text`].
+fn text_link(term: &Term<Listener>, point: GridPoint, cwd: &Path) -> Option<Hover> {
+    let grid = term.grid();
+    let last = Column(grid.columns() - 1);
+    let wraps = |line: Line| grid[line][last].flags.contains(Flags::WRAPLINE);
+    let mut first = point.line;
+    while first > grid.topmost_line() && point.line - first < WRAPPED_ROWS && wraps(first - 1) {
+        first -= 1;
+    }
+    let mut end = point.line;
+    while end < grid.bottommost_line() && end - point.line < WRAPPED_ROWS && wraps(end) {
+        end += 1;
+    }
+    // One char per cell, the spacer after a wide character left out.
+    let (mut text, mut points) = (Vec::new(), Vec::new());
+    let mut at = None;
+    for line in first.0..=end.0 {
+        for col in 0..grid.columns() {
+            let p = GridPoint::new(Line(line), Column(col));
+            let cell = &grid[p];
+            if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                continue;
+            }
+            if p == point {
+                at = Some(text.len());
+            }
+            text.push(if cell.c == '\0' { ' ' } else { cell.c });
+            points.push(p);
+        }
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let (range, target) = link::find_in_text(&text, at?, cwd, home.as_deref())?;
+    Some(Hover::Text { start: points[range.start], end: points[range.end - 1], uri: link::uri(&target) })
+}
+
 /// A character cell: the code font's advance, and a line height to match the editor's.
 fn cell_size(font: &Font, font_size: Pixels, window: &Window) -> Size<Pixels> {
     let text = window.text_system();
@@ -894,7 +986,7 @@ fn paint(
     font: &Font,
     font_size: Pixels,
     focused: bool,
-    link: Option<&Hyperlink>,
+    link: Option<&Hover>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -967,7 +1059,12 @@ fn paint(
         let bold = flags.contains(Flags::BOLD);
         let italic = flags.contains(Flags::ITALIC);
         // The hovered link's cells: every cell carrying it, so a link that wraps is underlined whole.
-        let underline = flags.intersects(Flags::ALL_UNDERLINES) || link.is_some_and(|l| indexed.cell.hyperlink().as_ref() == Some(l));
+        let underline = flags.intersects(Flags::ALL_UNDERLINES)
+            || match link {
+                Some(Hover::Program(l)) => indexed.cell.hyperlink().as_ref() == Some(l),
+                Some(Hover::Text { start, end, .. }) => (*start..=*end).contains(&indexed.point),
+                None => false,
+            };
         let row = &mut rows[line];
         // Wide characters get a run of their own, two cells wide, so the grid stays aligned.
         match row.last_mut() {

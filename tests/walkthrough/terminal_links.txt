@@ -3,6 +3,11 @@
 wait 1
 key ctrl-`
 wait 2
+# Clear first: a login shell may print a "Last login" line, which would move
+# the link down a row.
+type clear
+key enter
+wait 1
 # alpha.rs, linked at line 3, on the second row.
 type printf '\033]8;;file://%s/alpha.rs:3\033\\alpha.rs:3\033]8;;\033\\\n' "$PWD"
 key enter
@@ -17,3 +22,35 @@ cmd-move 290 69
 cmd-click 290 69
 wait 1
 shot opened
+# The same place written as plain text: ⌘ underlines it, ⌘-click opens it.
+key ctrl-`
+wait 1
+type clear
+key enter
+wait 1
+type echo alpha.rs:3
+key enter
+wait 1
+shot plain_printed
+cmd-move 290 69
+shot plain_hovered
+cmd-click 290 69
+wait 1
+shot plain_opened
+# A program that takes the mouse never hears of a ⌘-click; it does hear a
+# plain click, which the shell echoes as text.
+key ctrl-`
+wait 1
+type clear
+key enter
+wait 1
+type printf '\033[?1000h\033[?1006h'
+key enter
+wait 1
+shot mouse_on
+cmd-click 700 400
+wait 1
+shot cmd_clicked
+click 700 400
+wait 1
+shot clicked
