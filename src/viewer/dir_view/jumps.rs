@@ -343,7 +343,7 @@ impl DirView {
 
     /// If the panel is shown listing `kind`, give it the keys and return
     /// true. Another kind is closed.
-    fn refocus_panel(&mut self, kind: PanelKind, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn refocus_panel(&mut self, kind: PanelKind, window: &mut Window, cx: &mut Context<Self>) -> bool {
         match &self.quick_open {
             Some(panel) if panel.kind == kind => {
                 panel.view.focus_handle(cx).focus(window, cx);
@@ -362,7 +362,7 @@ impl DirView {
         }
     }
 
-    fn show_panel(&mut self, view: Entity<QuickOpen>, kind: PanelKind, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn show_panel(&mut self, view: Entity<QuickOpen>, kind: PanelKind, window: &mut Window, cx: &mut Context<Self>) {
         let return_focus = window.focused(cx);
         let events = cx.subscribe_in(&view, window, |this, _, event: &quick_open::Event, window, cx| match event {
             quick_open::Event::Open(path) => this.go_to_path(path.clone(), None, window, cx),
@@ -378,6 +378,10 @@ impl DirView {
                 this.focus_code(window, cx);
             }
             quick_open::Event::OpenAt(path, line) => this.open_at(path.clone(), *line, window, cx),
+            quick_open::Event::Run(script) => {
+                this.close_quick_open(true, window, cx);
+                this.run(script.clone(), cx);
+            }
             quick_open::Event::Dismiss => this.close_quick_open(true, window, cx),
         });
         // A click elsewhere, or a key that moves the keyboard (⌘1, F7), closes it.

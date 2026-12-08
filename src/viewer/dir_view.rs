@@ -171,6 +171,8 @@ enum PanelKind {
     Repository,
     /// Go to definition found more than one.
     Definitions,
+    /// ⌘G: the scripts to run.
+    Scripts,
 }
 
 /// A name to find the definitions of, and where it was asked for: the
@@ -929,17 +931,29 @@ impl DirView {
         }
     }
 
-    /// ⌘G: runs `./run.sh` in the listed directory, in the background, and
-    /// says in the status bar how it went. Its output isn't shown: it starts
-    /// an app and returns.
-    fn run_script(&mut self, _: &RunScript, _: &mut Window, cx: &mut Context<Self>) {
+    /// ⌘G: lists the scripts to run, or gives the list the keys again if it
+    /// is shown. Enter runs the selected one (`run`).
+    fn choose_script(&mut self, _: &RunScript, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refocus_panel(PanelKind::Scripts, window, cx) {
+            return;
+        }
+        let scripts = run::SCRIPTS.iter().map(|&s| SharedString::from(s)).collect();
+        let view = cx.new(|cx| QuickOpen::scripts(scripts, window, cx));
+        self.show_panel(view, PanelKind::Scripts, window, cx);
+    }
+
+    /// Runs `script` in the listed directory, in the background, and says in
+    /// the status bar how it went. Its output isn't shown: it starts an app
+    /// and returns.
+    pub(super) fn run(&mut self, script: SharedString, cx: &mut Context<Self>) {
         let root = self.root.clone();
-        self.status = format!("Running {}…", run::SCRIPT).into();
+        self.status = format!("Running {script}…").into();
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let outcome = cx.background_spawn(async move { run::run(&root, run::SCRIPT) }).await;
+            let name = script.clone();
+            let outcome = cx.background_spawn(async move { run::run(&root, &name) }).await;
             let _ = this.update(cx, |view, cx| {
-                view.status = outcome.status(run::SCRIPT).into();
+                view.status = outcome.status(&script).into();
                 cx.notify();
             });
         })
@@ -1182,7 +1196,7 @@ impl Render for DirView {
             .on_action(cx.listener(Self::tree_last))
             .on_action(cx.listener(Self::tree_refresh))
             .on_action(cx.listener(Self::toggle_diff))
-            .on_action(cx.listener(Self::run_script))
+            .on_action(cx.listener(Self::choose_script))
             .on_action(cx.listener(Self::toggle_terminal))
             .on_action(cx.listener(Self::show_terminal_tab))
             .on_action(cx.listener(Self::next_file))

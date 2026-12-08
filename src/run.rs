@@ -1,5 +1,5 @@
-//! Running a script of the user's from the window (⌘G runs `./run.sh`). No
-//! GPUI here, so it can be tested on its own.
+//! Running a script of the user's from the window (⌘G lists [`SCRIPTS`] to
+//! choose from). No GPUI here, so it can be tested on its own.
 //!
 //! The script is expected to start something (an app) and return, so its
 //! output isn't shown: it goes nowhere, except that standard error is kept in
@@ -11,8 +11,11 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-/// The script ⌘G runs, from the window's directory.
-pub const SCRIPT: &str = "./run.sh";
+/// The scripts ⌘G offers, run from the window's directory.
+pub const SCRIPTS: &[&str] = &["./run.sh", "./unreal-editor.sh"];
+
+#[cfg(test)]
+const SCRIPT: &str = "./run.sh";
 
 /// How a run ended, for the status bar.
 #[derive(Debug, PartialEq, Eq)]

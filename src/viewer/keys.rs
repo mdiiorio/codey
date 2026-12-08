@@ -88,7 +88,7 @@ pub(super) fn set_menus(cx: &mut App) {
             MenuItem::action("Terminal", ShowTerminal),
             MenuItem::action("Toggle Terminal", ToggleTerminal),
             MenuItem::separator(),
-            MenuItem::action("Run run.sh", RunScript),
+            MenuItem::action("Run Script…", RunScript),
         ]),
         // GPUI makes the menu named "Window" the one macOS lists windows in.
         Menu::new("Window").items([MenuItem::action("Minimize", Minimize), MenuItem::action("Zoom", Zoom)]),

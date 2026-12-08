@@ -2,7 +2,8 @@
 //! name (see `fuzzy`), with the best matches listed below it. The same panel
 //! lists the shown file's symbols for Go to Symbol (⌘R), the repository's
 //! for Go to Symbol in Repository (⇧⌘R), and the definitions to choose
-//! from when go to definition finds more than one.
+//! from when go to definition finds more than one, and, without the field,
+//! the scripts ⌘G can run.
 
 use std::ops::Range;
 use std::rc::Rc;
@@ -14,6 +15,7 @@ use gpui_kit::component::{
     list::{List, ListDelegate, ListEvent, ListItem, ListState},
     v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::fuzzy;
@@ -25,6 +27,9 @@ actions!(quick_open, [SelectNext, SelectPrevious, SelectPageDown, SelectPageUp, 
 /// The panel's key context. Its keys are bound on the field inside it, which
 /// would otherwise take them (a one-line field swallows ↑ and ↓).
 const CONTEXT: &str = "QuickOpen";
+/// The panel without a field (the scripts to run): its keys are bound on the
+/// panel itself, and letters are free for j / k.
+const PICKER_CONTEXT: &str = "QuickPick";
 
 /// Most rows listed; a query this loose is refined by typing more.
 const MAX_ROWS: usize = 500;
@@ -44,17 +49,27 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("pageup", SelectPageUp, Some(&field)),
         KeyBinding::new("enter", Open, Some(&field)),
         KeyBinding::new("escape", Dismiss, Some(&field)),
+        KeyBinding::new("down", SelectNext, Some(PICKER_CONTEXT)),
+        KeyBinding::new("up", SelectPrevious, Some(PICKER_CONTEXT)),
+        KeyBinding::new("j", SelectNext, Some(PICKER_CONTEXT)),
+        KeyBinding::new("k", SelectPrevious, Some(PICKER_CONTEXT)),
+        KeyBinding::new("enter", Open, Some(PICKER_CONTEXT)),
+        KeyBinding::new("escape", Dismiss, Some(PICKER_CONTEXT)),
     ]);
     // vi's j / k, with the modifier so the letters still type.
     #[cfg(target_os = "macos")]
     cx.bind_keys([
         KeyBinding::new("cmd-j", SelectNext, Some(&field)),
         KeyBinding::new("cmd-k", SelectPrevious, Some(&field)),
+        KeyBinding::new("cmd-j", SelectNext, Some(PICKER_CONTEXT)),
+        KeyBinding::new("cmd-k", SelectPrevious, Some(PICKER_CONTEXT)),
     ]);
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([
         KeyBinding::new("ctrl-j", SelectNext, Some(&field)),
         KeyBinding::new("ctrl-k", SelectPrevious, Some(&field)),
+        KeyBinding::new("ctrl-j", SelectNext, Some(PICKER_CONTEXT)),
+        KeyBinding::new("ctrl-k", SelectPrevious, Some(PICKER_CONTEXT)),
     ]);
 }
 
@@ -65,6 +80,8 @@ pub enum Event {
     GoTo(u32),
     /// Open this file at this line (0-based).
     OpenAt(SharedString, u32),
+    /// Run this script.
+    Run(SharedString),
     Dismiss,
 }
 
@@ -80,6 +97,8 @@ pub enum Symbols {
 
 pub struct QuickOpen {
     input: Entity<InputState>,
+    /// The panel's own focus, for the panel without a field.
+    focus: FocusHandle,
     list: Entity<ListState<Rows>>,
     /// A repository search running in the background; replacing it cancels it.
     search_task: Task<()>,
@@ -91,7 +110,7 @@ impl EventEmitter<Event> for QuickOpen {}
 /// The keys go to the field.
 impl Focusable for QuickOpen {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.input.focus_handle(cx)
+        if self.has_field(cx) { self.input.focus_handle(cx) } else { self.focus.clone() }
     }
 }
 
@@ -106,6 +125,16 @@ impl QuickOpen {
     /// order, with the one the cursor (on line `cursor_line`) is in selected.
     pub fn symbols(symbols: Symbols, cursor_line: u32, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::with_source(Source::Symbols { symbols, cursor_line }, "Symbol name", window, cx)
+    }
+
+    /// The scripts ⌘G can run, the first selected; no field.
+    pub fn scripts(scripts: Vec<SharedString>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::with_source(Source::Scripts(scripts), "", window, cx)
+    }
+
+    /// Whether the panel has a field to type in: all but the scripts.
+    fn has_field(&self, cx: &App) -> bool {
+        !matches!(self.list.read(cx).delegate().source, Source::Scripts(_))
     }
 
     /// Go to Symbol in Repository over `index`, `None` while it is first read.
@@ -168,7 +197,8 @@ impl QuickOpen {
                 }
             }),
         ];
-        let mut this = Self { input, list, search_task: Task::ready(()), _subscriptions: subscriptions };
+        let focus = cx.focus_handle();
+        let mut this = Self { input, focus, list, search_task: Task::ready(()), _subscriptions: subscriptions };
         this.search(window, cx);
         this
     }
@@ -243,6 +273,7 @@ impl QuickOpen {
             Some(Row::File { path, .. }) => Event::Open(path.clone()),
             Some(Row::Symbol { line, .. }) => Event::GoTo(*line),
             Some(Row::Located { path, line, .. }) => Event::OpenAt(path.clone(), *line),
+            Some(Row::Script(name)) => Event::Run(name.clone()),
             None => return,
         };
         cx.emit(event);
@@ -257,10 +288,17 @@ impl QuickOpen {
 
 impl Render for QuickOpen {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let has_field = self.has_field(cx);
         let theme = cx.theme();
-        let field = Input::new(&self.input).prefix(Icon::new(IconName::Search).text_color(theme.muted_foreground)).appearance(false);
+        let field = has_field.then(|| {
+            let input = Input::new(&self.input).prefix(Icon::new(IconName::Search).text_color(theme.muted_foreground)).appearance(false);
+            div().flex_none().px_2().py_1().border_b_1().border_color(theme.border).child(input)
+        });
+        // Without a field the panel is as tall as its rows.
+        let height = if has_field { PANEL_HEIGHT } else { ROW_HEIGHT * self.list.read(cx).delegate().rows.len() as f32 + px(10.) };
         v_flex()
-            .key_context(CONTEXT)
+            .key_context(if has_field { CONTEXT } else { PICKER_CONTEXT })
+            .when(!has_field, |this| this.track_focus(&self.focus))
             .on_action(cx.listener(|this, _: &SelectNext, w, cx| this.select(true, false, w, cx)))
             .on_action(cx.listener(|this, _: &SelectPrevious, w, cx| this.select(false, false, w, cx)))
             .on_action(cx.listener(|this, _: &SelectPageDown, w, cx| this.select(true, true, w, cx)))
@@ -268,15 +306,15 @@ impl Render for QuickOpen {
             .on_action(cx.listener(Self::open))
             .on_action(cx.listener(|_, _: &Dismiss, _, cx| cx.emit(Event::Dismiss)))
             .w_full()
-            .h(PANEL_HEIGHT)
+            .h(height)
             .bg(theme.popover)
             .border_1()
             .border_color(theme.border)
             .rounded(theme.radius_lg)
             .shadow_lg()
             .overflow_hidden()
-            .child(div().flex_none().px_2().py_1().border_b_1().border_color(theme.border).child(field))
-            .child(div().flex_1().min_h_0().child(List::new(&self.list)))
+            .children(field)
+            .child(div().flex_1().min_h_0().py_1().child(List::new(&self.list)))
     }
 }
 
@@ -287,6 +325,8 @@ enum Source {
     /// The repository's symbols, `None` while first read. With `candidates`,
     /// only those: the definitions of `name`.
     Repository { index: Option<Arc<Index>>, candidates: Option<Vec<usize>>, name: SharedString },
+    /// Scripts to run, listed as they are, with no field.
+    Scripts(Vec<SharedString>),
 }
 
 /// The list's rows: the matches, or (with an empty field) the recent files
@@ -328,6 +368,8 @@ enum Row {
         line: u32,
         name_ranges: Vec<Range<usize>>,
     },
+    /// A script to run.
+    Script(SharedString),
 }
 
 fn located_row(hit: Hit, name_ranges: Vec<Range<usize>>) -> Row {
@@ -398,6 +440,7 @@ impl Rows {
                 symbols.iter().map(|s| symbol_row(s, Vec::new())).collect()
             }
             Source::Symbols { .. } => Vec::new(),
+            Source::Scripts(scripts) => scripts.iter().cloned().map(Row::Script).collect(),
         };
         None
     }
@@ -449,6 +492,7 @@ impl ListDelegate for Rows {
                     .child(div().flex_1())
                     .child(div().flex_none().text_xs().text_color(muted).child(format!("{file}:{}", line + 1)))
             }
+            Row::Script(name) => h_flex().text_size(FONT_SIZE).child(name.clone()),
         };
         Some(ListItem::new(ix.row).h(ROW_HEIGHT).py_0().px_3().selected(self.selected == Some(ix.row)).child(content))
     }
@@ -459,6 +503,7 @@ impl ListDelegate for Rows {
 
     fn render_empty(&mut self, _: &mut Window, cx: &mut Context<ListState<Self>>) -> impl IntoElement {
         let note: SharedString = match (&self.source, self.searching) {
+            (Source::Scripts(_), _) => "No scripts".into(),
             (Source::Files { .. }, true) => "No matching files".into(),
             (Source::Files { .. }, false) => "Type part of a file name".into(),
             (Source::Symbols { symbols: Symbols::Loading, .. }, _) => "Reading symbols…".into(),

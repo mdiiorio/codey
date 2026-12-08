@@ -1144,18 +1144,27 @@ fn terminal_links_open_files() {
 }
 
 #[test]
-fn cmd_g_runs_the_run_script() {
+fn cmd_g_lists_scripts_and_runs_the_chosen_one() {
     // Outside any repository, so no branch at the right end of the status bar.
     let dir = std::env::temp_dir().join(format!("codey-run-walkthrough-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("notes.txt"), "a file to list\n").unwrap();
-    let script = dir.join("run.sh");
-    std::fs::write(&script, "#!/bin/sh\ntouch ran\n").unwrap();
-    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    for (name, marker) in [("run.sh", "ran-run"), ("unreal-editor.sh", "ran-editor")] {
+        let script = dir.join(name);
+        std::fs::write(&script, format!("#!/bin/sh\ntouch {marker}\n")).unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
     let out = out_dir("walkthrough-run");
     let commands = out_dir("walkthrough-run-script").with_extension("txt");
-    std::fs::write(&commands, "wait 1\nshot before\nkey cmd-g\nwait 1\nshot after\nquit\n").unwrap();
+    std::fs::write(
+        &commands,
+        "wait 1\nshot before\n\
+         key cmd-g\nwait 0.3\nshot picker\nkey escape\nwait 0.3\nshot closed\n\
+         key cmd-g\nwait 0.3\nkey enter\nwait 1\nshot ran_first\n\
+         key cmd-g\nwait 0.3\nkey down\nwait 0.3\nshot second_selected\nkey cmd-k\nwait 0.3\nshot back_to_first\nkey cmd-j\nwait 0.3\nshot second_again\nkey enter\nwait 1\nshot ran_second\nquit\n",
+    )
+    .unwrap();
     let run = Command::new(env!("CARGO_BIN_EXE_codey"))
         .current_dir(&dir)
         .env("SHELL", "/bin/sh")
@@ -1163,10 +1172,21 @@ fn cmd_g_runs_the_run_script() {
         .output()
         .expect("run codey");
     let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
-    assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
-    let ran = dir.join("ran").exists();
+    let (ran_run, ran_editor) = (dir.join("ran-run").exists(), dir.join("ran-editor").exists());
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(ran, "⌘G didn't run run.sh in the window's directory");
+    assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+    for line in results.lines() {
+        assert!(line.contains("-> ok"), "{results}");
+    }
     let shot = |name: &str| image::open(out.join(format!("{name}.png"))).unwrap().to_rgba8();
-    assert!(status_text_end(&shot("after")) != status_text_end(&shot("before")), "the status bar didn't say it ran");
+    assert!(shot("picker") != shot("before"), "⌘G didn't show the scripts");
+    assert!(shot("closed") == shot("before"), "Escape didn't close the scripts");
+    assert!(ran_run, "Enter on the first row didn't run run.sh in the window's directory");
+    assert!(ran_editor, "↓ then Enter didn't run unreal-editor.sh");
+    assert!(shot("second_selected") != shot("picker"), "↓ didn't move the selection");
+    // The panel alone: the status bar has changed since the first ⌘G.
+    let panel = |name: &str| image::imageops::crop_imm(&shot(name), 300, 50, 680, 90).to_image();
+    assert!(panel("back_to_first") == panel("picker"), "⌘K didn't move the selection up");
+    assert!(panel("second_again") == panel("second_selected"), "⌘J didn't move the selection down");
+    assert!(status_text_end(&shot("ran_first")) != status_text_end(&shot("before")), "the status bar didn't say it ran");
 }
