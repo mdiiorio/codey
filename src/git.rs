@@ -182,6 +182,47 @@ pub fn git_dir(dir: &Path) -> Result<PathBuf, GitError> {
     Ok(std::fs::canonicalize(&path).unwrap_or(path))
 }
 
+/// What the working tree has checked out, for the status bar: `main`, a
+/// linked worktree's name with its branch (`worktree wt2 · fix-scroll`, or
+/// `worktree fix-scroll` when they match), `detached 1a2b3c4`, with
+/// ` (rebasing)` or ` (merging)` in the middle of one. Read from the files in
+/// `git_dir` (as `git_dir` returns it) without running git, so it costs a few
+/// small file reads; `None` if `HEAD` can't be read.
+pub fn head_label(git_dir: &Path) -> Option<String> {
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let read = |name: &str| std::fs::read_to_string(git_dir.join(name)).ok();
+    // A rebase detaches `HEAD`; the branch being rebased is kept aside.
+    let rebasing = read("rebase-merge/head-name").or_else(|| read("rebase-apply/head-name"));
+    let mut label = match rebasing.as_deref().and_then(branch_name).or_else(|| branch_name(&head)) {
+        Some(branch) => branch.to_string(),
+        None => format!("detached {}", head.trim().get(..7)?),
+    };
+    // A linked worktree's git directory is `.git/worktrees/<name>`, with a
+    // `commondir` file pointing back at the main one.
+    if git_dir.join("commondir").is_file()
+        && let Some(name) = git_dir.file_name().and_then(|n| n.to_str())
+    {
+        label = if name == label { format!("worktree {name}") } else { format!("worktree {name} \u{b7} {label}") };
+    }
+    if rebasing.is_some() || git_dir.join("rebase-apply").is_dir() {
+        label.push_str(" (rebasing)");
+    } else if git_dir.join("MERGE_HEAD").is_file() {
+        label.push_str(" (merging)");
+    }
+    Some(label)
+}
+
+/// The branch a symbolic ref names: `ref: refs/heads/main` (or a bare
+/// `refs/heads/main`) is `main`; another ref is shown whole.
+fn branch_name(head: &str) -> Option<&str> {
+    let target = head.trim();
+    let target = target.strip_prefix("ref:").map(str::trim).unwrap_or(target);
+    if !target.starts_with("refs/") {
+        return None;
+    }
+    Some(target.strip_prefix("refs/heads/").unwrap_or(target))
+}
+
 /// The ignored directories under `dir`, relative to it, each ending in `/`
 /// (`target/`). git stops at an ignored directory, so this stays quick
 /// however much is inside one. Ignored files outside them aren't listed.
@@ -408,6 +449,50 @@ mod tests {
         assert_eq!(ignored_dirs(root).unwrap(), ["target/"]);
         // Relative to a subdirectory.
         assert!(ignored_dirs(&root.join("src")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn branch_names() {
+        assert_eq!(branch_name("ref: refs/heads/main\n"), Some("main"));
+        assert_eq!(branch_name("ref: refs/heads/feature/x\n"), Some("feature/x"));
+        assert_eq!(branch_name("refs/heads/topic\n"), Some("topic"));
+        assert_eq!(branch_name("ref: refs/remotes/origin/main\n"), Some("refs/remotes/origin/main"));
+        assert_eq!(branch_name("1a2b3c4d5e6f7a8b9c0d1a2b3c4d5e6f7a8b9c0d\n"), None);
+    }
+
+    #[test]
+    fn head_labels() {
+        let Some(repo) = Repo::new("label") else { return };
+        let root = &repo.0;
+        repo.run(&["symbolic-ref", "HEAD", "refs/heads/trunk"]).unwrap();
+        let git = git_dir(root).unwrap();
+        // No commits yet: the branch to be.
+        assert_eq!(head_label(&git).as_deref(), Some("trunk"));
+        repo.write("a.rs", b"x");
+        repo.commit();
+        assert_eq!(head_label(&git).as_deref(), Some("trunk"));
+
+        repo.run(&["checkout", "-q", "--detach"]).unwrap();
+        let label = head_label(&git).unwrap();
+        assert!(label.starts_with("detached ") && label.len() == "detached ".len() + 7, "{label}");
+        repo.run(&["checkout", "-q", "trunk"]).unwrap();
+
+        // Linked worktrees, named after their directory.
+        let wt = root.join("wt-same");
+        repo.run(&["worktree", "add", "-q", "-b", "wt-same", wt.to_str().unwrap()]).unwrap();
+        assert_eq!(head_label(&git_dir(&wt).unwrap()).as_deref(), Some("worktree wt-same"));
+        let wt = root.join("wt2");
+        repo.run(&["worktree", "add", "-q", "-b", "fix", wt.to_str().unwrap()]).unwrap();
+        assert_eq!(head_label(&git_dir(&wt).unwrap()).as_deref(), Some("worktree wt2 \u{b7} fix"));
+
+        // In the middle of a rebase, the branch being rebased.
+        std::fs::create_dir_all(git.join("rebase-merge")).unwrap();
+        std::fs::write(git.join("rebase-merge/head-name"), "refs/heads/trunk\n").unwrap();
+        repo.run(&["checkout", "-q", "--detach"]).unwrap();
+        assert_eq!(head_label(&git).as_deref(), Some("trunk (rebasing)"));
+        std::fs::remove_dir_all(git.join("rebase-merge")).unwrap();
+
+        assert_eq!(head_label(&root.join("nowhere")), None);
     }
 
     #[test]

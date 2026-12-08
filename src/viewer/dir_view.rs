@@ -116,6 +116,9 @@ pub struct DirView {
     symbols_reading: Option<(u64, Task<()>)>,
     /// The symbol the cursor is in, for the status bar (`impl Viewer › open`).
     breadcrumb: SharedString,
+    /// What the repository has checked out (`main`, `worktree wt2 · fix`),
+    /// at the right end of the status bar; empty outside git.
+    branch: SharedString,
     /// The file generation and cursor line `breadcrumb` is for.
     breadcrumb_at: Option<(u64, u32)>,
     /// Every listed file's symbols, for ⇧⌘R and go to definition. Read on
@@ -272,6 +275,7 @@ impl DirView {
             quick_open: None,
             symbols_reading: None,
             breadcrumb: SharedString::default(),
+            branch: SharedString::default(),
             breadcrumb_at: None,
             index: None,
             index_stale: false,
@@ -592,13 +596,17 @@ impl DirView {
     fn watch(root: std::path::PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn_in(window, async move |this, cx| {
             let git_root = root.clone();
-            let (git_dir, ignored) = cx
+            let (git_dir, ignored, branch) = cx
                 .background_spawn(async move {
                     let git_dir = git::git_dir(&git_root).ok();
                     let ignored = if git_dir.is_some() { git::ignored_dirs(&git_root).unwrap_or_default() } else { Vec::new() };
-                    (git_dir, ignored)
+                    let branch = git_dir.as_deref().and_then(git::head_label);
+                    (git_dir, ignored, branch)
                 })
                 .await;
+            if this.update(cx, |view, cx| view.set_branch(branch, cx)).is_err() {
+                return;
+            }
             // Without a watcher the window works as before: R and ⌘0 refresh.
             let Ok((_watcher, mut events)) = watch::start(&root, git_dir.as_deref()) else { return };
             let in_git = git_dir.is_some();
@@ -677,6 +685,11 @@ impl DirView {
                 this.update(cx, |view, _| view.classifier.set_ignored(ignored))?;
             }
         }
+        // Switching branches, or a rebase starting or ending, writes `HEAD`.
+        if effect.changed && let Some(git_dir) = this.update(cx, |view, _| view.classifier.git_dir().map(std::path::Path::to_path_buf))? {
+            let branch = cx.background_spawn(async move { git::head_label(&git_dir) }).await;
+            this.update(cx, |view, cx| view.set_branch(branch, cx))?;
+        }
         if effect.changed && changed_wanted {
             let changed = cx.background_spawn(async move { load_changed() }).await;
             this.update(cx, |view, cx| view.apply_changed(changed, true, cx))?;
@@ -687,6 +700,14 @@ impl DirView {
             this.update_in(cx, |view, window, cx| view.reload_open(id, loaded, window, cx))?;
         }
         Ok(())
+    }
+
+    fn set_branch(&mut self, branch: Option<String>, cx: &mut Context<Self>) {
+        let branch: SharedString = branch.unwrap_or_default().into();
+        if branch != self.branch {
+            self.branch = branch;
+            cx.notify();
+        }
     }
 
     /// Show the open file `id` as read again from disk, if it is still open.
@@ -1147,10 +1168,17 @@ impl Render for DirView {
                 let bar = StatusBar::new().left(div().flex_none().text_xs().child(self.status.clone()));
                 // The editor's cursor isn't the diff pane's, so the breadcrumb
                 // shows with the editor only.
-                if self.breadcrumb.is_empty() || self.pane.showing_diff() {
+                let bar = if self.breadcrumb.is_empty() || self.pane.showing_diff() {
                     bar
                 } else {
                     bar.right(div().min_w_0().truncate().text_xs().child(self.breadcrumb.clone()))
+                };
+                if self.branch.is_empty() {
+                    bar
+                } else {
+                    // A rule sets it apart from the breadcrumb.
+                    let rule = cx.theme().status_bar_border;
+                    bar.right(div().flex_none().pl_2().border_l_1().border_color(rule).text_xs().child(self.branch.clone()))
                 }
             })
             .children(quick_open)
