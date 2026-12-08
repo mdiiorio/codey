@@ -332,13 +332,19 @@ fn go_to_symbol_lists_and_jumps_to_symbols() {
 #[test]
 fn breadcrumb_follows_the_cursor() {
     let out = out_dir("walkthrough-breadcrumb");
+    // A copy outside any repository: in one, the branch takes the right end of the status bar.
+    let dir = std::env::temp_dir().join(format!("codey-breadcrumb-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sample = dir.join("sample.rs");
+    std::fs::copy("tests/walkthrough/sample.rs", &sample).unwrap();
     let run = codey(&[
-        "tests/walkthrough/sample.rs",
+        sample.to_str().unwrap(),
         "--script",
         "tests/walkthrough/breadcrumb.txt",
         "--script-out",
         out.to_str().unwrap(),
     ]);
+    let _ = std::fs::remove_dir_all(&dir);
     let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
     assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
     for line in results.lines() {
@@ -745,7 +751,8 @@ fn all_list_shows_change_letters_from_launch() {
 fn status_text_end(image: &RgbaImage) -> u32 {
     let dark = |p: [u8; 4]| (p[0] as u32 + p[1] as u32 + p[2] as u32) < 450;
     let ys = image.height() - 20..image.height() - 8;
-    (0..image.width()).rev().find(|&x| ys.clone().any(|y| dark(image.get_pixel(x, y).0))).unwrap_or(0)
+    // The branch (`main`) sits at the right end; the text is left of it.
+    (0..image.width() - 200).rev().find(|&x| ys.clone().any(|y| dark(image.get_pixel(x, y).0))).unwrap_or(0)
 }
 
 #[test]
@@ -764,7 +771,8 @@ fn window_follows_changes_on_disk() {
         assert!(ok, "git {args:?}");
     };
     let lines: Vec<String> = (1..=120).map(|i| format!("line {i}")).collect();
-    git(&["init", "-q"]);
+    // A short branch name, so it stays out of the part of the status bar `status_text_end` reads.
+    git(&["init", "-q", "-b", "main"]);
     std::fs::write(repo.join("lines.txt"), lines.join("\n") + "\n").unwrap();
     git(&["add", "."]);
     git(&["commit", "-q", "-m", "base"]);
