@@ -5,6 +5,10 @@
 //! Dragging selects (double-click a word, triple-click a line, Option-drag
 //! a block, Shift-click extends) and ⌘C copies.
 //!
+//! Programs report their status (working, waiting on the user, done) with
+//! OSC 7501, which `alacritty_terminal` drops: [`TappedPty`] scans the
+//! output for it on the pty thread, before the parser.
+//!
 //! Not yet: mouse reporting, IME, links.
 
 use std::borrow::Cow;
@@ -25,6 +29,8 @@ use alacritty_terminal::tty;
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+
+use crate::program_status::{self, Record, Records, Signal};
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
@@ -56,13 +62,98 @@ pub(super) fn bind_keys(cx: &mut App) {
     ]);
 }
 
+/// What the pty thread tells the view.
+enum ShellEvent {
+    Term(Event),
+    /// An OSC 7501 query or report, or a mark that clears reports.
+    Status(Signal),
+}
+
 /// Hands the pty thread's events to the view.
 #[derive(Clone)]
-struct Listener(UnboundedSender<Event>);
+struct Listener(UnboundedSender<ShellEvent>);
 
 impl EventListener for Listener {
     fn send_event(&self, event: Event) {
-        let _ = self.0.unbounded_send(event);
+        let _ = self.0.unbounded_send(ShellEvent::Term(event));
+    }
+}
+
+/// The shell's pty, with its output scanned for OSC 7501 as the pty thread
+/// reads it. The scan reads a second handle on the pty, which shares the
+/// first's buffer and non-blocking flag, so the event loop polls the pty as
+/// before and parses exactly the bytes the scanner saw.
+#[cfg(unix)]
+struct TappedPty {
+    pty: tty::Pty,
+    reader: Tap,
+}
+
+#[cfg(unix)]
+struct Tap {
+    file: std::fs::File,
+    scanner: program_status::Scanner,
+    listener: Listener,
+}
+
+#[cfg(unix)]
+impl TappedPty {
+    fn new(pty: tty::Pty, listener: Listener) -> std::io::Result<Self> {
+        let file = pty.file().try_clone()?;
+        Ok(Self { pty, reader: Tap { file, scanner: Default::default(), listener } })
+    }
+}
+
+#[cfg(unix)]
+impl std::io::Read for Tap {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.file.read(buf)?;
+        let tx = &self.listener.0;
+        self.scanner.feed(&buf[..n], |signal| {
+            let _ = tx.unbounded_send(ShellEvent::Status(signal));
+        });
+        Ok(n)
+    }
+}
+
+#[cfg(unix)]
+impl tty::EventedReadWrite for TappedPty {
+    type Reader = Tap;
+    type Writer = std::fs::File;
+
+    unsafe fn register(&mut self, poll: &Arc<polling::Poller>, interest: polling::Event, mode: polling::PollMode) -> std::io::Result<()> {
+        // SAFETY: the pty is owned by `self`, so it outlives its registration as the caller requires.
+        unsafe { self.pty.register(poll, interest, mode) }
+    }
+
+    fn reregister(&mut self, poll: &Arc<polling::Poller>, interest: polling::Event, mode: polling::PollMode) -> std::io::Result<()> {
+        self.pty.reregister(poll, interest, mode)
+    }
+
+    fn deregister(&mut self, poll: &Arc<polling::Poller>) -> std::io::Result<()> {
+        self.pty.deregister(poll)
+    }
+
+    fn reader(&mut self) -> &mut Tap {
+        &mut self.reader
+    }
+
+    fn writer(&mut self) -> &mut std::fs::File {
+        self.pty.writer()
+    }
+}
+
+#[cfg(unix)]
+impl tty::EventedPty for TappedPty {
+    fn next_child_event(&mut self) -> Option<tty::ChildEvent> {
+        self.pty.next_child_event()
+    }
+}
+
+#[cfg(unix)]
+impl alacritty_terminal::event::OnResize for TappedPty {
+    fn on_resize(&mut self, size: WindowSize) {
+        self.pty.on_resize(size)
     }
 }
 
@@ -71,7 +162,7 @@ impl EventListener for Listener {
 pub(super) struct Shell {
     term: Arc<FairMutex<Term<Listener>>>,
     sender: EventLoopSender,
-    events: Option<UnboundedReceiver<Event>>,
+    events: Option<UnboundedReceiver<ShellEvent>>,
 }
 
 impl Shell {
@@ -91,6 +182,8 @@ impl Shell {
                 .collect(),
         };
         let pty = tty::new(&options, window_size(size, cell), 0)?;
+        #[cfg(unix)]
+        let pty = TappedPty::new(pty, listener.clone())?;
         let event_loop = EventLoop::new(term.clone(), listener, pty, false, false)?;
         let sender = event_loop.channel();
         event_loop.spawn();
@@ -144,8 +237,15 @@ pub(super) struct TerminalView {
     drag_at: Point<Pixels>,
     /// Scrolling while the mouse is held above or below the rows.
     autoscroll: Option<Task<()>>,
+    /// What programs reported with OSC 7501.
+    status: Records,
     _events: Task<()>,
 }
+
+/// The view's status changed: what [`TerminalView::status`] gives.
+pub(super) struct StatusChanged;
+
+impl EventEmitter<StatusChanged> for TerminalView {}
 
 /// How often the view scrolls while a selection is dragged past an edge.
 const AUTOSCROLL_EVERY: Duration = Duration::from_millis(50);
@@ -170,11 +270,12 @@ impl TerminalView {
             selecting: false,
             drag_at: Point::default(),
             autoscroll: None,
+            status: Records::default(),
             _events: events,
         }
     }
 
-    fn listen(rx: Option<UnboundedReceiver<Event>>, cx: &mut Context<Self>) -> Task<()> {
+    fn listen(rx: Option<UnboundedReceiver<ShellEvent>>, cx: &mut Context<Self>) -> Task<()> {
         let Some(mut rx) = rx else { return Task::ready(()) };
         cx.spawn(async move |this, cx| {
             while let Some(event) = rx.next().await {
@@ -214,7 +315,23 @@ impl TerminalView {
         cx.notify();
     }
 
-    fn on_event(&mut self, event: Event, cx: &mut Context<Self>) {
+    /// The record that most needs the user, if any program reported one.
+    pub(super) fn status(&self) -> Option<&Record> {
+        self.status.summary()
+    }
+
+    fn update_status(&mut self, change: impl FnOnce(&mut Records) -> bool, cx: &mut Context<Self>) {
+        if change(&mut self.status) {
+            cx.emit(StatusChanged);
+        }
+    }
+
+    fn on_event(&mut self, event: ShellEvent, cx: &mut Context<Self>) {
+        let event = match event {
+            ShellEvent::Term(event) => event,
+            ShellEvent::Status(Signal::Query) => return self.shell.write(program_status::QUERY_REPLY),
+            ShellEvent::Status(signal) => return self.update_status(|s| s.apply(signal), cx),
+        };
         match event {
             Event::PtyWrite(text) => self.shell.write(text.into_bytes()),
             Event::ClipboardStore(_, text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
@@ -223,7 +340,10 @@ impl TerminalView {
                 self.shell.write(format(&text).into_bytes());
             }
             Event::TextAreaSizeRequest(format) => self.shell.write(format(window_size(self.size, self.cell)).into_bytes()),
-            Event::ChildExit(_) | Event::Exit => self.exited = true,
+            Event::ChildExit(_) | Event::Exit => {
+                self.exited = true;
+                self.update_status(Records::program_ended, cx);
+            }
             _ => {}
         }
     }
@@ -374,6 +494,8 @@ impl TerminalView {
             return;
         };
         self.write(bytes);
+        // The user is back: a result shown as done or failed has been seen.
+        self.update_status(Records::seen, cx);
         cx.stop_propagation();
     }
 
@@ -818,6 +940,53 @@ fn key_bytes(keystroke: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A program's OSC 7501 report reaches the view through the tap, and the
+    /// parser still gets every byte: the text after it is on the screen.
+    #[cfg(unix)]
+    #[::core::prelude::v1::test]
+    fn the_tap_finds_status_reports_and_the_parser_sees_all_output() {
+        let (tx, mut rx) = unbounded();
+        let listener = Listener(tx);
+        let term = Arc::new(FairMutex::new(Term::new(Config::default(), &TermSize::new(40, 5), listener.clone())));
+        let script = r"printf 'before\033]7501;state=blocked:kind=question\033\\after'; sleep 1";
+        let options = tty::Options {
+            shell: Some(tty::Shell::new("/bin/sh".into(), vec!["-c".into(), script.into()])),
+            working_directory: None,
+            drain_on_exit: true,
+            env: Default::default(),
+        };
+        let pty = tty::new(&options, window_size((40, 5), START_CELL), 0).unwrap();
+        let pty = TappedPty::new(pty, listener.clone()).unwrap();
+        let event_loop = EventLoop::new(term.clone(), listener, pty, true, false).unwrap();
+        let sender = event_loop.channel();
+        event_loop.spawn();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut report = None;
+        while report.is_none() && std::time::Instant::now() < deadline {
+            match rx.try_recv() {
+                Ok(ShellEvent::Status(Signal::Report(r))) => report = Some(r),
+                Ok(_) => {}
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        let report = report.expect("no status report");
+        assert_eq!((report.state, report.kind), (Some(program_status::State::Blocked), Some(program_status::Kind::Question)));
+
+        let mut screen = String::new();
+        while std::time::Instant::now() < deadline {
+            let term = term.lock();
+            screen = (0..10).map(|c| term.grid()[alacritty_terminal::index::Line(0)][Column(c)].c).collect();
+            if screen == "beforeafte" {
+                break;
+            }
+            drop(term);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(screen, "beforeafte");
+        let _ = sender.send(Msg::Shutdown);
+    }
 
     fn bytes(key: &'static str) -> Option<Vec<u8>> {
         let mut k = Keystroke::parse(key).unwrap();

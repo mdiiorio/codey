@@ -13,7 +13,7 @@ codey is a read-only native source viewer built on GPUI. `SPEC.md` is the source
 ## Rules
 
 - Keep codey **fast**. Performance is a feature, not a later cleanup: launch time, scrolling and opening a file should feel instant. Before adding work to launch, file loading or per-frame paths (a git call, a diff, a scan of the text), consider its cost on a large file and in a large repository, bound it (size cutoffs, timeouts, only the visible rows), and measure it with a release build when in doubt. SPEC.md's performance targets are the floor.
-- `file.rs`, `language.rs`, `git.rs`, `diff.rs`, `dir.rs`, `vi.rs`, `fuzzy.rs`, `symbols.rs`, `index.rs`, `state.rs`, `watch.rs`, `handoff.rs` and `config.rs` must not depend on GPUI.
+- `file.rs`, `language.rs`, `git.rs`, `diff.rs`, `dir.rs`, `vi.rs`, `fuzzy.rs`, `symbols.rs`, `index.rs`, `state.rs`, `watch.rs`, `handoff.rs`, `config.rs` and `program_status.rs` must not depend on GPUI.
 - Anything that can fail (arguments, file loading, validation) happens in `main.rs` (through `open.rs`) before GPUI starts or the request is handed to the app, so errors reach the terminal with the right exit code (see SPEC.md).
 - `gpui-kit` is pinned to `=0.12.0`. Don't bump it casually: GPUI's API changes between releases.
 

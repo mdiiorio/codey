@@ -65,7 +65,7 @@ use dir_view::*;
 use editor::*;
 use file_pane::*;
 use keys::*;
-use terminal::{Shell, TerminalView};
+use terminal::{Shell, StatusChanged, TerminalView};
 
 pub use app::{Memory, Mode, Script, run};
 #[cfg(feature = "walkthrough")]

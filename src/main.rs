@@ -8,6 +8,7 @@ mod handoff;
 mod index;
 mod language;
 mod open;
+mod program_status;
 mod quick_open;
 mod state;
 mod symbols;

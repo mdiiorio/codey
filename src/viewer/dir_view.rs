@@ -2,6 +2,7 @@
 //! its two lists, opening files, the status bar and the watcher.
 
 use super::*;
+use crate::program_status;
 
 mod jumps;
 
@@ -854,6 +855,8 @@ impl DirView {
                 Ok(shell) => {
                     let root = self.root.clone();
                     let terminal = cx.new(|cx| TerminalView::new(root, shell, cx));
+                    // Redraw the tab's status mark when a program reports, not on every output.
+                    self._subscriptions.push(cx.subscribe(&terminal, |_, _, _: &StatusChanged, cx| cx.notify()));
                     self.terminal = Some(terminal.clone());
                     terminal
                 }
@@ -1066,6 +1069,18 @@ impl Render for DirView {
             .as_ref()
             .filter(|_| self.message.is_none())
             .map_or_else(|| "Code".into(), |open| open.rsplit('/').next().unwrap_or(open).to_string().into());
+        // A dot after "Terminal" for what a program in it reported (OSC 7501).
+        let terminal_mark = self.terminal.as_ref().and_then(|t| t.read(cx).status().map(|r| r.state)).and_then(|state| {
+            let theme = cx.theme();
+            let color = match state {
+                program_status::State::Idle => return None,
+                program_status::State::Working => theme.muted_foreground,
+                program_status::State::Blocked => theme.warning,
+                program_status::State::Done => theme.success,
+                program_status::State::Error => theme.danger,
+            };
+            Some(div().size(px(7.)).rounded_full().bg(color))
+        });
         let editor_tabs = TabBar::new("editor-tabs")
             .underline()
             .small()
@@ -1080,7 +1095,7 @@ impl Render for DirView {
                 }
             }))
             .child(Tab::new().label(code_label).w(EDITOR_TAB_WIDTH))
-            .child(Tab::new().label("Terminal").w(EDITOR_TAB_WIDTH));
+            .child(Tab::new().label("Terminal").w(EDITOR_TAB_WIDTH).when_some(terminal_mark, |tab, mark| tab.suffix(mark)));
 
         // Quick open floats over the top of the window, centred, with a 16 px
         // margin when the window is narrower than the panel.
