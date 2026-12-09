@@ -848,18 +848,13 @@ impl DirView {
         self.open.is_some() && self.message.is_none()
     }
 
-    /// Ctrl+`: the terminal tab, or back to the file.
+    /// ⌘T and Ctrl+`: the terminal tab, or back to the file.
     fn toggle_terminal(&mut self, _: &ToggleTerminal, window: &mut Window, cx: &mut Context<Self>) {
         if self.show_terminal {
             self.focus_code(window, cx);
         } else {
             self.show_terminal(window, cx);
         }
-    }
-
-    /// ⌘T: the terminal tab, from anywhere.
-    fn show_terminal_tab(&mut self, _: &ShowTerminal, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_terminal(window, cx);
     }
 
     /// Shows the terminal tab and gives it the keys, starting its shell the
@@ -1228,7 +1223,6 @@ impl Render for DirView {
             .on_action(cx.listener(Self::toggle_diff))
             .on_action(cx.listener(Self::choose_script))
             .on_action(cx.listener(Self::toggle_terminal))
-            .on_action(cx.listener(Self::show_terminal_tab))
             .on_action(cx.listener(Self::next_file))
             .on_action(cx.listener(Self::previous_file))
             .on_action(cx.listener(|this, _: &ScrollLineDown, w, cx| this.vi(ViScroll::Line { down: true }, w, cx)))

@@ -1222,6 +1222,7 @@ fn terminal_tab_runs_a_shell() {
     assert!(shot("back") == shot("code_end"), "Ctrl+` didn't give the file back the keys, as it was");
     assert!(red_cells(&pane(&shot("back"))) == 0, "the terminal still shows over the file");
     assert!(red_cells(&pane(&shot("again"))) > 1000, "⌘T didn't show the terminal with its screen kept");
+    assert!(shot("back_cmd_t") == shot("back"), "⌘T in the terminal didn't go back to the file, as it was");
     assert!(shot("restarted") != shot("exited"), "Enter didn't start a new shell");
 }
 

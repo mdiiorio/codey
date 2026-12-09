@@ -32,10 +32,17 @@ wait 0.3
 key j
 key k
 shot back
-# ⌘T switches to the terminal too.
+# ⌘T toggles too: to the terminal, back to the file, and to the terminal.
 key cmd-t
 wait 0.3
 shot again
+key cmd-t
+wait 0.3
+key j
+key k
+shot back_cmd_t
+key cmd-t
+wait 0.3
 type exit
 key enter
 wait 1
