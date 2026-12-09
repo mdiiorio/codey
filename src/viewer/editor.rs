@@ -139,7 +139,9 @@ pub(super) fn place_line(editor: &Entity<EditorState>, row: u32, window: &mut Wi
     };
     editor.update(cx, |state, cx| {
         state.set_cursor_position(Position::new(row, 0), window, cx);
-        let top = row.saturating_sub(LINE_CONTEXT_ABOVE) as f64;
+        // Rows, not lines: a soft-wrapped line above takes several.
+        let shown = state.display_map().buffer_line_to_display_row(row as usize);
+        let top = shown.saturating_sub(LINE_CONTEXT_ABOVE as usize) as f64;
         state.set_scroll_y_f64(-top * px_f64(line_height), cx);
     });
 }

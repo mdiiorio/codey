@@ -44,6 +44,10 @@ pub(super) enum FindEvent {
     Dismiss,
 }
 
+/// The last text searched for, shown in the field when the panel opens
+/// again: in any window, until the process ends.
+static LAST_QUERY: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
 /// Sets its flag when dropped, so a replaced search stops.
 struct Cancel(Arc<AtomicBool>);
 
@@ -82,7 +86,13 @@ impl Focusable for FindPanel {
 
 impl FindPanel {
     pub(super) fn new(root: PathBuf, files: &[String], window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Text to find"));
+        // The last search, selected so typing replaces it.
+        let last = LAST_QUERY.lock().map(|q| q.clone()).unwrap_or_default();
+        let input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx).placeholder("Text to find").default_value(last.clone());
+            state.select_all(window, cx);
+            state
+        });
         let matches = Matches { rows: Vec::new(), files: Arc::default(), selected: None, query: String::new(), searching: false };
         let list = cx.new(|cx| ListState::new(matches, window, cx));
         let preview = new_editor(String::new(), None, window, cx);
@@ -100,7 +110,7 @@ impl FindPanel {
                 }
             }),
         ];
-        Self {
+        let mut this = Self {
             input,
             list,
             preview,
@@ -113,7 +123,11 @@ impl FindPanel {
             search_cancel: None,
             preview_task: Task::ready(()),
             _subscriptions: subscriptions,
+        };
+        if !last.is_empty() {
+            this.search(window, cx);
         }
+        this
     }
 
     /// Search for the field's text in the background, after a short pause
@@ -133,6 +147,9 @@ impl FindPanel {
                 matches.searching = false;
             });
             return self.show_rows(window, cx);
+        }
+        if let Ok(mut last) = LAST_QUERY.lock() {
+            last.clone_from(&query);
         }
         self.list.update(cx, |list, _| list.delegate_mut().searching = true);
         let (root, files) = (self.root.clone(), self.files.clone());
@@ -232,14 +249,18 @@ impl FindPanel {
                     let loaded = file::load_path(&full).ok()?;
                     let lang = language::detect(Some(&loaded.path), loaded.first_line(), None);
                     let too_large = language::too_large_to_highlight(loaded.text.len(), loaded.line_count());
-                    Some((loaded.text, if too_large { None } else { lang }))
+                    Some((loaded.text, if too_large { None } else { lang }, !too_large))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                let (text, lang) = loaded.unwrap_or_default();
+                let (text, lang, wrap) = loaded.unwrap_or_default();
                 this.preview.update(cx, |state, cx| {
                     state.set_highlighter(lang.unwrap_or(""), cx);
                     state.set_value(text, window, cx);
+                    // Every language wraps here, so the whole match line shows;
+                    // a file over the highlighting cutoff doesn't, to stay fast.
+                    // After the text, as in the file pane.
+                    state.set_soft_wrap(wrap, window, cx);
                 });
                 this.previewed = Some(path);
                 this.place_preview(line, &query, window, cx);

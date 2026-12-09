@@ -310,6 +310,9 @@ fn find_in_files_lists_previews_and_opens_lines() {
     // The field kept the keys after the preview was shown.
     assert!(shot("none") != shot("second"), "typing after down changed nothing");
     assert!(shot("closed") == shot("start"), "Escape left something drawn");
+    // Reopened, the field holds the last search (selected: typing `origin`
+    // replaces it, or nothing below would match).
+    assert!(shot("reopened") != shot("empty"), "reopening showed an empty field");
     // Enter on the second `origin` line opened alpha.rs.
     let opened = shot("opened");
     assert!(distinct_colours(&pane(&opened)) > distinct_colours(&pane(&shot("start"))) + 20, "Enter didn't open alpha.rs");

@@ -18,7 +18,9 @@ shot none       # nothing matches
 key escape
 shot closed     # the panel gone
 key cmd-shift-f
-type origin
+wait 0.5
+shot reopened   # fixturezzzz back in the field, selected
+type origin     # replaces it
 wait 0.5
 shot origin     # alpha.rs's origin lines
 key down
