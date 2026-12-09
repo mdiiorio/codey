@@ -30,8 +30,6 @@ pub struct Listing {
     pub file_count: usize,
     /// There were more than `MAX_FILES` files.
     pub truncated: bool,
-    /// The files came from git, so ignored files are left out.
-    pub from_git: bool,
 }
 
 #[derive(Debug)]
@@ -63,15 +61,15 @@ pub fn list(dir: &Path) -> Result<Listing, DirError> {
     // Fail here if the directory itself can't be read; deeper errors are skipped.
     check(dir)?;
 
-    let (mut paths, from_git) = match git::list_files(dir) {
-        Ok(paths) => (existing_files(dir, paths), true),
-        Err(_) => (walk(dir), false),
+    let mut paths = match git::list_files(dir) {
+        Ok(paths) => existing_files(dir, paths),
+        Err(_) => walk(dir),
     };
     paths.sort();
     paths.dedup();
     let truncated = paths.len() > MAX_FILES;
     paths.truncate(MAX_FILES);
-    Ok(Listing { file_count: paths.len(), nodes: build(&paths), truncated, from_git })
+    Ok(Listing { file_count: paths.len(), nodes: build(&paths), truncated })
 }
 
 /// The changed files under a directory, as a tree.
@@ -302,7 +300,7 @@ mod tests {
         write(&root, "untracked.rs");
 
         let listing = list(&root).unwrap();
-        assert!(listing.from_git && !listing.truncated);
+        assert!(!listing.truncated);
         assert_eq!(listing.file_count, 3);
         assert_eq!(outline(&listing.nodes), ["src/", "src/main.rs", ".gitignore", "untracked.rs"]);
 

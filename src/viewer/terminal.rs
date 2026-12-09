@@ -118,7 +118,9 @@ struct Tap {
 impl TappedPty {
     fn new(pty: tty::Pty, listener: Listener) -> std::io::Result<Self> {
         let file = pty.file().try_clone()?;
-        Ok(Self { pty, reader: Tap { file, scanner: Default::default(), listener } })
+        let mut scanner = program_status::Scanner::default();
+        scanner.raw = std::env::var_os(STATUS_LOG).is_some();
+        Ok(Self { pty, reader: Tap { file, scanner, listener } })
     }
 }
 
@@ -259,6 +261,12 @@ pub(super) struct TerminalView {
     autoscroll: Option<Task<()>>,
     /// What programs reported with OSC 7501.
     status: Records,
+    /// The window title the program last set (OSC 0/2), shown as the tab's name.
+    title: Option<SharedString>,
+    /// The last message a program reported (OSC 7501's msg), kept after the report that carried it ends.
+    message: Option<SharedString>,
+    /// With `CODEY_STATUS_LOG` set: the file reports are appended to, and when the view started.
+    status_log: Option<(std::fs::File, std::time::Instant)>,
     /// Scrolling not yet a whole line (a trackpad moves a few pixels at a time).
     scroll_px: Pixels,
     /// The button the program was told went down, while it is held (mouse reporting).
@@ -276,7 +284,7 @@ pub(super) struct TerminalView {
     _events: Task<()>,
 }
 
-/// The view's status changed: what [`TerminalView::status`] gives.
+/// The view's status changed: what [`TerminalView::status`], [`TerminalView::message`] or [`TerminalView::title`] gives.
 pub(super) struct StatusChanged;
 
 impl EventEmitter<StatusChanged> for TerminalView {}
@@ -307,6 +315,9 @@ impl TerminalView {
             drag_at: Point::default(),
             autoscroll: None,
             status: Records::default(),
+            title: None,
+            message: None,
+            status_log: open_status_log(),
             scroll_px: px(0.),
             reporting: None,
             reported_at: None,
@@ -363,18 +374,65 @@ impl TerminalView {
         self.status.summary()
     }
 
+    /// The last message a program reported, if any: it stays after the program reports `done`.
+    pub(super) fn message(&self) -> Option<&SharedString> {
+        self.message.as_ref()
+    }
+
+    /// The window title the program in the terminal set, if any.
+    pub(super) fn title(&self) -> Option<&SharedString> {
+        self.title.as_ref()
+    }
+
+    fn set_title(&mut self, title: Option<&str>, cx: &mut Context<Self>) {
+        let title = title.map(|t| t.chars().filter(|c| !c.is_control()).collect::<String>()).filter(|t| !t.trim().is_empty()).map(SharedString::from);
+        if title != self.title {
+            self.title = title;
+            cx.emit(StatusChanged);
+        }
+    }
+
     fn update_status(&mut self, change: impl FnOnce(&mut Records) -> bool, cx: &mut Context<Self>) {
         if change(&mut self.status) {
+            let message = self.status.summary().and_then(|r| r.msg.as_deref()).filter(|m| !m.trim().is_empty());
+            if let Some(message) = message {
+                self.message = Some(message.chars().filter(|c| !c.is_control()).collect::<String>().into());
+            } else if self.exited {
+                self.message = None;
+            }
             cx.emit(StatusChanged);
+        }
+    }
+
+    /// Appends a line to the status log, if there is one.
+    fn log_status(&mut self, line: &str) {
+        use std::io::Write as _;
+        if let Some((file, started)) = &mut self.status_log {
+            let _ = writeln!(file, "{:9.3}s  {line}", started.elapsed().as_secs_f64());
         }
     }
 
     fn on_event(&mut self, event: ShellEvent, cx: &mut Context<Self>) {
         let event = match event {
             ShellEvent::Term(event) => event,
-            ShellEvent::Status(Signal::Query) => return self.shell.write(program_status::QUERY_REPLY),
-            ShellEvent::Status(signal) => return self.update_status(|s| s.apply(signal), cx),
+            ShellEvent::Status(Signal::Raw(body)) => return self.log_status(&format!("7501;{body}")),
+            ShellEvent::Status(Signal::Query) => {
+                self.log_status("  (a query: answered)");
+                return self.shell.write(program_status::QUERY_REPLY);
+            }
+            ShellEvent::Status(signal) => {
+                if let Signal::Report(report) = &signal {
+                    self.log_status(&format!("  parsed: {report:?}"));
+                }
+                return self.update_status(|s| s.apply(signal), cx);
+            }
         };
+        match &event {
+            Event::Title(title) => self.log_status(&format!("title: {title:?}")),
+            Event::ResetTitle => self.log_status("title reset"),
+            Event::Bell => self.log_status("bell"),
+            _ => {}
+        }
         match event {
             Event::PtyWrite(text) => self.shell.write(text.into_bytes()),
             Event::ClipboardStore(_, text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
@@ -383,8 +441,11 @@ impl TerminalView {
                 self.shell.write(format(&text).into_bytes());
             }
             Event::TextAreaSizeRequest(format) => self.shell.write(format(window_size(self.size, self.cell)).into_bytes()),
+            Event::Title(title) => self.set_title(Some(&title), cx),
+            Event::ResetTitle => self.set_title(None, cx),
             Event::ChildExit(_) | Event::Exit => {
                 self.exited = true;
+                self.set_title(None, cx);
                 self.update_status(Records::program_ended, cx);
             }
             Event::Wakeup => self.recheck_link(cx),
@@ -898,6 +959,16 @@ impl Render for TerminalView {
             .child(div().absolute().top_1().bottom_1().right_1().w(SCROLLBAR_WIDTH).cursor_default())
             .children(exited)
     }
+}
+
+/// Set to a file path, the terminal appends every OSC 7501 report a program
+/// sends, as written and as parsed, and the window titles and bells, to it.
+const STATUS_LOG: &str = "CODEY_STATUS_LOG";
+
+fn open_status_log() -> Option<(std::fs::File, std::time::Instant)> {
+    let path = std::env::var_os(STATUS_LOG)?;
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
+    Some((file, std::time::Instant::now()))
 }
 
 /// A link under the mouse while ⌘ is held.

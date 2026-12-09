@@ -1129,6 +1129,8 @@ impl Render for DirView {
             .as_ref()
             .filter(|_| self.message.is_none())
             .map_or_else(|| "Code".into(), |open| open.rsplit('/').next().unwrap_or(open).to_string().into());
+        // The window title a program in the terminal set (OSC 0/2), else "Terminal".
+        let terminal_label: SharedString = self.terminal.as_ref().and_then(|t| t.read(cx).title().cloned()).unwrap_or_else(|| "Terminal".into());
         // A dot after "Terminal" for what a program in it reported (OSC 7501).
         let terminal_mark = self.terminal.as_ref().and_then(|t| t.read(cx).status().map(|r| r.state)).and_then(|state| {
             let theme = cx.theme();
@@ -1155,7 +1157,7 @@ impl Render for DirView {
                 }
             }))
             .child(Tab::new().label(code_label).w(EDITOR_TAB_WIDTH))
-            .child(Tab::new().label("Terminal").w(EDITOR_TAB_WIDTH).when_some(terminal_mark, |tab, mark| tab.suffix(mark)));
+            .child(Tab::new().label(terminal_label).w(EDITOR_TAB_WIDTH).when_some(terminal_mark, |tab, mark| tab.suffix(mark)));
 
         // Quick open floats over the top of the window, centred, with a 16 px
         // margin when the window is narrower than the panel.
@@ -1241,7 +1243,15 @@ impl Render for DirView {
                 ),
             )
             .child({
-                let bar = StatusBar::new().left(div().flex_none().text_xs().child(self.status.clone()));
+                // With the terminal in front, the last thing its program said it was doing (OSC 7501's msg).
+                let left = if self.show_terminal {
+                    let doing = self.terminal.as_ref().and_then(|t| t.read(cx).message().cloned()).unwrap_or_default();
+                    // A long message is cut short rather than pushing the right end out.
+                    div().min_w_0().truncate().text_xs().child(doing)
+                } else {
+                    div().flex_none().text_xs().child(self.status.clone())
+                };
+                let bar = StatusBar::new().left(left);
                 // The editor's cursor isn't the diff pane's, so the breadcrumb
                 // shows with the editor only.
                 let bar = if self.breadcrumb.is_empty() || self.pane.showing_diff() {

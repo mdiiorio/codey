@@ -1190,3 +1190,30 @@ fn cmd_g_lists_scripts_and_runs_the_chosen_one() {
     assert!(panel("second_again") == panel("second_selected"), "⌘J didn't move the selection down");
     assert!(status_text_end(&shot("ran_first")) != status_text_end(&shot("before")), "the status bar didn't say it ran");
 }
+
+#[test]
+fn terminal_tab_shows_the_title_and_message() {
+    let out = out_dir("walkthrough-terminal-status");
+    let run = Command::new(env!("CARGO_BIN_EXE_codey"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("SHELL", "/bin/sh")
+        .args(["tests/walkthrough/tree", "--script", "tests/walkthrough/terminal_status.txt", "--script-out", out.to_str().unwrap()])
+        .output()
+        .expect("run codey");
+    let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
+    assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+    for line in results.lines() {
+        assert!(line.contains("-> ok"), "{results}");
+    }
+    let shot = |name: &str| image::open(out.join(format!("{name}.png"))).unwrap().to_rgba8();
+    // The Terminal tab's label, and the status bar's left end.
+    // The label, left of the status dot (which turns green on done).
+    let tab = |name: &str| image::imageops::crop_imm(&shot(name), 396, 4, 104, 26).to_image();
+    // The left end only: the fixture is in this repository, whose branch fills the right end.
+    let status = |name: &str| status_text_end(&image::imageops::crop_imm(&shot(name), 0, 0, 600, 800).to_image());
+    assert!(tab("reported") != tab("plain"), "the title didn't name the Terminal tab");
+    assert!(status("reported") != status("plain"), "the message didn't show in the status bar");
+    assert!(status("code") != status("reported"), "the message showed with the Code tab");
+    assert!(tab("done") == tab("reported"), "the title went with the report");
+    assert_eq!(status("done"), status("reported"), "the message went with done");
+}

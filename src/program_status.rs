@@ -31,6 +31,9 @@ pub enum Signal {
     Prompt,
     /// A full reset (RIS, `ESC c`).
     Reset,
+    /// The body of an OSC 7501 as the program wrote it (after `7501;`),
+    /// before parsing, sent only by a scanner with `raw` set: for the log.
+    Raw(String),
 }
 
 /// One status report: replaces the record at `id` (`None` is the root).
@@ -85,6 +88,8 @@ enum Mode {
 pub struct Scanner {
     mode: Mode,
     buf: Vec<u8>,
+    /// Also send each OSC 7501 as written ([`Signal::Raw`]), valid or not.
+    pub raw: bool,
 }
 
 impl Scanner {
@@ -167,6 +172,9 @@ impl Scanner {
     fn finish(&mut self, on: &mut impl FnMut(Signal)) {
         let body = std::mem::take(&mut self.buf);
         if let Some(rest) = body.strip_prefix(b"7501;") {
+            if self.raw {
+                on(Signal::Raw(String::from_utf8_lossy(rest).into_owned()));
+            }
             if let Some(signal) = parse(rest) {
                 on(signal);
             }
@@ -287,7 +295,7 @@ impl Records {
     /// Applies `signal`; returns whether anything changed.
     pub fn apply(&mut self, signal: Signal) -> bool {
         match signal {
-            Signal::Query => false,
+            Signal::Query | Signal::Raw(_) => false,
             Signal::Report(report) => self.report(report),
             // The program that reported working or blocked has ended.
             Signal::Prompt => self.drop_where(|r| matches!(r.state, State::Working | State::Blocked | State::Idle)),
@@ -340,6 +348,21 @@ impl Records {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_bodies_for_the_log() {
+        let mut scanner = Scanner { raw: true, ..Default::default() };
+        let mut seen = Vec::new();
+        scanner.feed(b"x\x1b]7501;state=working:title=YQ\x1b\\\x1b]7501;nonsense\x07\x1b]0;t\x07", |s| seen.push(s));
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        assert_eq!(seen[0], Signal::Raw("state=working:title=YQ".into()));
+        assert!(matches!(seen[1], Signal::Report(_)));
+        assert_eq!(seen[2], Signal::Raw("nonsense".into()), "an invalid report is logged too");
+        // Off by default.
+        let mut seen = Vec::new();
+        Scanner::default().feed(b"\x1b]7501;nonsense\x07", |s| seen.push(s));
+        assert!(seen.is_empty());
+    }
 
     fn scan(chunks: &[&[u8]]) -> Vec<Signal> {
         let mut scanner = Scanner::default();

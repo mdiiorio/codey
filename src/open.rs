@@ -267,17 +267,9 @@ fn dir_title(root: &Path) -> String {
     tildify(root)
 }
 
-/// `128 files · ignored files hidden`, plus a note when the listing was cut short.
+/// Nothing, unless the listing was cut short: then a note saying so.
 fn dir_status(listing: &dir::Listing) -> String {
-    let n = listing.file_count;
-    let mut s = format!("{n} {}", if n == 1 { "file" } else { "files" });
-    if listing.truncated {
-        s = format!("first {s} shown");
-    }
-    if listing.from_git {
-        s.push_str(" · ignored files hidden");
-    }
-    s
+    if listing.truncated { format!("first {} files shown", listing.file_count) } else { String::new() }
 }
 
 fn tildify(path: &Path) -> String {
