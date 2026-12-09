@@ -1178,6 +1178,7 @@ dependencies = [
  "gpui-kit",
  "image",
  "lsp-types",
+ "memchr",
  "notify",
  "polling",
  "similar",

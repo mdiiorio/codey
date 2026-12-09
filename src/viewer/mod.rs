@@ -8,6 +8,7 @@
 //! - `file_pane`: one file, or its diff in its place;
 //! - `diff_pane`: old and new side by side;
 //! - `terminal`: the terminal tab beside the file;
+//! - `find_in_files`: the Find in Files panel (⇧⌘F);
 //! - `dir_view`: a window's root view, with `dir_view::jumps` for quick open,
 //!   symbols, definitions and history.
 //!
@@ -54,6 +55,7 @@ mod diff_pane;
 mod dir_view;
 mod editor;
 mod file_pane;
+mod find_in_files;
 mod keys;
 mod terminal;
 
@@ -64,6 +66,7 @@ use diff_pane::*;
 use dir_view::*;
 use editor::*;
 use file_pane::*;
+use find_in_files::{FindEvent, FindPanel};
 use keys::*;
 use terminal::{Shell, StatusChanged, TerminalEvent, TerminalView};
 

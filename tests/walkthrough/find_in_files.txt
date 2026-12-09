@@ -1,0 +1,28 @@
+# Find in Files (cmd-shift-f) on the tree fixture. Run by tests/walkthrough.rs,
+# which checks each shot.
+wait 1
+shot start
+key cmd-shift-f
+shot empty      # the panel over the window, its field empty
+type fixture
+wait 0.5
+shot typed      # two lines listed, the first (alpha.rs) previewed
+key down
+wait 0.5
+shot second     # guide.md's line selected and previewed
+key down
+shot second_again  # down on the last row stays there
+type zzzz
+wait 0.5
+shot none       # nothing matches
+key escape
+shot closed     # the panel gone
+key cmd-shift-f
+type origin
+wait 0.5
+shot origin     # alpha.rs's origin lines
+key down
+key enter
+wait 0.5
+shot opened     # alpha.rs shown at the second match
+quit

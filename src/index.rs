@@ -145,7 +145,7 @@ fn read_symbols(path: &Path, lang: &str) -> Option<Vec<Symbol>> {
 
 /// `work` run over `items` on up to `MAX_THREADS` threads, keeping the
 /// results that aren't `None`, in no particular order.
-fn parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> Option<R> + Sync) -> Vec<R> {
+pub(crate) fn parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> Option<R> + Sync) -> Vec<R> {
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(MAX_THREADS).min(items.len());
     if threads <= 1 {
         return items.iter().filter_map(&work).collect();

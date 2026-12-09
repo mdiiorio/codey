@@ -34,6 +34,7 @@ similar = "2"
 notify = "9"
 futures = "0.3"
 lsp-types = "0.97"
+memchr = "2.8"
 # Symbols (src/symbols.rs). The same crates and versions gpui-kit's
 # highlighter compiles; listed to use their grammars and tags queries.
 tree-sitter = "0.26"

@@ -363,7 +363,8 @@ impl DirView {
     }
 
     pub(super) fn show_panel(&mut self, view: Entity<QuickOpen>, kind: PanelKind, window: &mut Window, cx: &mut Context<Self>) {
-        let return_focus = window.focused(cx);
+        let return_focus = self.find.as_ref().map_or_else(|| window.focused(cx), |p| p.return_focus.clone());
+        self.close_find(false, window, cx);
         let events = cx.subscribe_in(&view, window, |this, _, event: &quick_open::Event, window, cx| match event {
             quick_open::Event::Open(path) => this.go_to_path(path.clone(), None, window, cx),
             quick_open::Event::GoTo(line) => {
@@ -396,6 +397,46 @@ impl DirView {
     pub(super) fn close_quick_open(&mut self, restore: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.definition_wanted = None;
         let Some(panel) = self.quick_open.take() else { return };
+        if restore {
+            match panel.return_focus {
+                Some(focus) => focus.focus(window, cx),
+                None => self.trees[self.mode].update(cx, |tree, cx| tree.focus(window, cx)),
+            }
+        }
+        cx.notify();
+    }
+}
+
+impl DirView {
+    /// ⇧⌘F: show Find in Files over the All list's files, or give its field
+    /// the keys again if it is shown.
+    pub(super) fn find_in_files(&mut self, _: &FindInFiles, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(panel) = &self.find {
+            panel.view.focus_handle(cx).focus(window, cx);
+            return;
+        }
+        // Keep where the keys were before quick open, if it is shown.
+        let return_focus = self.quick_open.as_ref().map_or_else(|| window.focused(cx), |p| p.return_focus.clone());
+        self.close_quick_open(false, window, cx);
+        let view = cx.new(|cx| FindPanel::new(self.root.clone(), &self.files, window, cx));
+        let events = cx.subscribe_in(&view, window, |this, _, event: &FindEvent, window, cx| match event {
+            FindEvent::OpenAt(path, line) => {
+                this.close_find(true, window, cx);
+                this.open_at(path.clone(), *line, window, cx);
+            }
+            FindEvent::Dismiss => this.close_find(true, window, cx),
+        });
+        // A click elsewhere, or a key that moves the keyboard, closes it.
+        let focus = cx.focus_handle();
+        let focus_out = cx.on_focus_out(&focus, window, |this, _, window, cx| this.close_find(false, window, cx));
+        view.focus_handle(cx).focus(window, cx);
+        self.find = Some(FindShown { view, focus, return_focus, _subscriptions: [events, focus_out] });
+        cx.notify();
+    }
+
+    /// Hide Find in Files, giving the keys back to where they were with `restore`.
+    pub(super) fn close_find(&mut self, restore: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.find.take() else { return };
         if restore {
             match panel.return_focus {
                 Some(focus) => focus.focus(window, cx),

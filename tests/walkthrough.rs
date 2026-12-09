@@ -284,6 +284,38 @@ fn quick_open_finds_and_opens_files() {
 }
 
 #[test]
+fn find_in_files_lists_previews_and_opens_lines() {
+    let out = out_dir("walkthrough-find-in-files");
+    let run = codey(&[
+        "tests/walkthrough/tree",
+        "--script",
+        "tests/walkthrough/find_in_files.txt",
+        "--script-out",
+        out.to_str().unwrap(),
+    ]);
+    let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
+    assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+    for line in results.lines() {
+        assert!(line.contains("-> ok"), "{results}");
+    }
+    assert!(!results.contains("not handled"), "{results}");
+
+    let shot = |name: &str| image::open(out.join(format!("{name}.png"))).unwrap().to_rgba8();
+    assert!(shot("empty") != shot("start"), "cmd-shift-f drew nothing");
+    // The matches and a highlighted preview of the first.
+    let typed = shot("typed");
+    assert!(distinct_colours(&typed) > distinct_colours(&shot("empty")) + 20, "typing listed and previewed nothing");
+    assert!(shot("second") != typed, "down didn't move the selection");
+    assert!(shot("second_again") == shot("second"), "down on the last row moved the selection");
+    // The field kept the keys after the preview was shown.
+    assert!(shot("none") != shot("second"), "typing after down changed nothing");
+    assert!(shot("closed") == shot("start"), "Escape left something drawn");
+    // Enter on the second `origin` line opened alpha.rs.
+    let opened = shot("opened");
+    assert!(distinct_colours(&pane(&opened)) > distinct_colours(&pane(&shot("start"))) + 20, "Enter didn't open alpha.rs");
+}
+
+#[test]
 fn go_to_symbol_lists_and_jumps_to_symbols() {
     let out = out_dir("walkthrough-symbols");
     let run = codey(&[

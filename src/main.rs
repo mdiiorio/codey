@@ -2,6 +2,7 @@ mod config;
 mod diff;
 mod dir;
 mod file;
+mod find;
 mod fuzzy;
 mod git;
 mod handoff;

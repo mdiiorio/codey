@@ -41,6 +41,7 @@ actions!(
         GoToFile,
         GoToSymbol,
         GoToRepositorySymbol,
+        FindInFiles,
         JumpToDefinition,
         NavigateBack,
         NavigateForward,
@@ -74,6 +75,7 @@ pub(super) fn set_menus(cx: &mut App) {
             MenuItem::action("Go to Symbol…", GoToSymbol),
             MenuItem::action("Go to Symbol in Repository…", GoToRepositorySymbol),
             MenuItem::action("Go to Definition", JumpToDefinition),
+            MenuItem::action("Find in Files…", FindInFiles),
             MenuItem::action("Back", NavigateBack),
             MenuItem::action("Forward", NavigateForward),
             MenuItem::action("Last File", LastFile),
@@ -147,6 +149,7 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", FocusFile, Some(TREE_CONTEXT)),
     ]);
     quick_open::bind_keys(cx);
+    find_in_files::bind_keys(cx);
     terminal::bind_keys(cx);
     // As in VS Code, on every platform: the terminal tab and back.
     cx.bind_keys([KeyBinding::new("ctrl-`", ToggleTerminal, None)]);
@@ -161,6 +164,9 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-o", GoToFile, None),
         KeyBinding::new("cmd-r", GoToSymbol, None),
         KeyBinding::new("cmd-shift-r", GoToRepositorySymbol, None),
+        KeyBinding::new("cmd-shift-f", FindInFiles, None),
+        // Over the editor's own ⇧⌘F (replace), which a read-only view has no use for.
+        KeyBinding::new("cmd-shift-f", FindInFiles, Some("Input")),
         KeyBinding::new("cmd-b", JumpToDefinition, None),
         KeyBinding::new("cmd-[", NavigateBack, None),
         KeyBinding::new("cmd-]", NavigateForward, None),
@@ -185,6 +191,7 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-o", GoToFile, None),
         KeyBinding::new("ctrl-r", GoToSymbol, None),
         KeyBinding::new("ctrl-shift-r", GoToRepositorySymbol, None),
+        KeyBinding::new("ctrl-shift-f", FindInFiles, None),
         KeyBinding::new("ctrl-b", JumpToDefinition, None),
         // Alt+←/→ move by word in the editor.
         KeyBinding::new("ctrl-alt-left", NavigateBack, None),

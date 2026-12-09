@@ -114,6 +114,8 @@ pub struct DirView {
     /// Where ⌘] goes forward to, after ⌘[: the last one last.
     forward: Vec<Place>,
     quick_open: Option<QuickOpenPanel>,
+    /// Find in Files while it is shown.
+    find: Option<FindShown>,
     /// Reading the shown file's symbols, for the file `generation` given.
     symbols_reading: Option<(u64, Task<()>)>,
     /// The symbol the cursor is in, for the status bar (`impl Viewer › open`).
@@ -189,6 +191,16 @@ struct Lookup {
 struct QuickOpenPanel {
     view: Entity<QuickOpen>,
     kind: PanelKind,
+    /// Holds the panel, so focus leaving it can close it.
+    focus: FocusHandle,
+    /// Where the keyboard was before, to return it on Escape.
+    return_focus: Option<FocusHandle>,
+    _subscriptions: [Subscription; 2],
+}
+
+/// Find in Files while it is shown.
+struct FindShown {
+    view: Entity<FindPanel>,
     /// Holds the panel, so focus leaving it can close it.
     focus: FocusHandle,
     /// Where the keyboard was before, to return it on Escape.
@@ -277,6 +289,7 @@ impl DirView {
             back: Vec::new(),
             forward: Vec::new(),
             quick_open: None,
+            find: None,
             symbols_reading: None,
             breadcrumb: SharedString::default(),
             branch: SharedString::default(),
@@ -1172,10 +1185,25 @@ impl Render for DirView {
             )
         });
 
+        // Find in Files floats the same way, larger, leaving a margin of the
+        // window around it.
+        let find = self.find.as_ref().map(|panel| {
+            div().absolute().top(px(40.)).bottom(px(40.)).left_0().right_0().flex().justify_center().px_4().child(
+                div()
+                    .w_full()
+                    .h_full()
+                    .max_w(find_in_files::PANEL_WIDTH)
+                    .track_focus(&panel.focus)
+                    .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close_find(false, window, cx)))
+                    .child(panel.view.clone()),
+            )
+        });
+
         v_flex()
             .size_full()
             .relative()
             .on_action(cx.listener(Self::close_window))
+            .on_action(cx.listener(Self::find_in_files))
             .on_action(cx.listener(Self::minimize))
             .on_action(cx.listener(Self::zoom))
             .on_action(cx.listener(Self::go_to_file))
@@ -1268,5 +1296,6 @@ impl Render for DirView {
                 }
             })
             .children(quick_open)
+            .children(find)
     }
 }
