@@ -51,11 +51,21 @@ actions!(
         ToggleTerminal,
         ShowTerminal,
         RunScript,
+        SearchWordForward,
+        SearchWordBackward,
+        SearchNext,
+        SearchPrevious,
+        SlashFind,
+        Find,
+        FindEnter,
     ]
 );
 
 /// The file tree of directory mode (`gpui_base`'s tree key context).
 const TREE_CONTEXT: &str = gpui_kit::base::tree_key_context();
+
+/// The field of an editor's find.
+const FIND_FIELD_CONTEXT: &str = "SearchPanel > Input";
 
 /// The code editor itself, not the find box or other inputs inside it.
 const EDITOR_CONTEXT: &str = "Input && mode == editor";
@@ -121,8 +131,15 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("0", LineStart, Some(EDITOR_CONTEXT)),
         // Shift+4 on a US keyboard: GPUI matches the character typed.
         KeyBinding::new("$", LineEnd, Some(EDITOR_CONTEXT)),
-        // The editor's own find, as ⌘F.
-        KeyBinding::new("/", Search, Some(EDITOR_CONTEXT)),
+        // The editor's own find, as ⌘F, but Enter in it then returns to
+        // the editor at the match (`FilePane::find_enter`).
+        KeyBinding::new("/", SlashFind, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("enter", FindEnter, Some(FIND_FIELD_CONTEXT)),
+        // Matched by the character typed, like `$`.
+        KeyBinding::new("*", SearchWordForward, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("#", SearchWordBackward, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("n", SearchNext, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("shift-n", SearchPrevious, Some(EDITOR_CONTEXT)),
     ]);
     cx.bind_keys([
         KeyBinding::new("f7", NextChange, None),
@@ -178,6 +195,8 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-shift-o", Open, None),
         KeyBinding::new("cmd-h", Hide, None),
+        // The editor's find, through codey so that Enter knows it wasn't `/`.
+        KeyBinding::new("cmd-f", Find, Some(EDITOR_CONTEXT)),
         KeyBinding::new("cmd-m", Minimize, None),
     ]);
     #[cfg(not(target_os = "macos"))]
@@ -201,5 +220,6 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-q", Quit, None),
         KeyBinding::new("ctrl-shift-o", Open, None),
         KeyBinding::new("alt-f4", CloseWindow, None),
+        KeyBinding::new("ctrl-f", Find, Some(EDITOR_CONTEXT)),
     ]);
 }

@@ -153,6 +153,8 @@ pub(super) struct DiffPane {
     /// The changed words within those lines, darker.
     inline: [RangeDecorationCollection; 2],
     blocks: [BlockCursor; 2],
+    /// Each side's matches of n and N's pattern.
+    search: [SearchMatches; 2],
     labels: [SharedString; 2],
     pub(super) status: SharedString,
     /// Each side's changed lines and padding, to map lines to display rows.
@@ -187,6 +189,7 @@ impl DiffPane {
         let inline = [&old, &new]
             .map(|editor| editor.update(cx, |state, cx| state.create_range_decorations_collection(Vec::new(), cx)));
         let blocks = [BlockCursor::new(&old, cx), BlockCursor::new(&new, cx)];
+        let search = [SearchMatches::new(&old, cx), SearchMatches::new(&new, cx)];
         let mut subscriptions = Vec::new();
         subscriptions.extend(BlockCursor::subscribe(&old, window, cx, |this: &mut Self| &mut this.blocks[0]));
         subscriptions.extend(BlockCursor::subscribe(&new, window, cx, |this: &mut Self| &mut this.blocks[1]));
@@ -202,6 +205,7 @@ impl DiffPane {
             decorations,
             inline,
             blocks,
+            search,
             labels: Default::default(),
             status: SharedString::default(),
             sides: Default::default(),
@@ -249,6 +253,7 @@ impl DiffPane {
                 state.set_spacer_provider(Some(padding), cx);
             });
             self.blocks[i].text_replaced(cx);
+            self.search[i].clear(cx);
             self.decorations[i].set_provider(provider, cx);
             // After `set_value`, so the ranges are offsets into the new text.
             self.inline[i].set(words, cx);
@@ -458,6 +463,24 @@ impl DiffPane {
         if let Some(i) = self.focused(window, cx) {
             self.blocks[i].vertical(down, cx);
         }
+    }
+
+    /// Run `f` on the focused side's editor (or the side whose find field has
+    /// the keys) and its search matches.
+    pub(super) fn with_search<R>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&Entity<EditorState>, &mut SearchMatches, &mut Window, &mut App) -> R,
+    ) -> Option<R> {
+        // The keys may be in the side's find field.
+        let i = self.editors.iter().position(|e| e.focus_handle(cx).contains_focused(window, cx))?;
+        let editor = self.editors[i].clone();
+        Some(f(&editor, &mut self.search[i], window, cx))
+    }
+
+    pub(super) fn clear_search(&mut self, cx: &mut App) {
+        self.search.iter_mut().for_each(|s| s.clear(cx));
     }
 
     pub(super) fn line_edge(&mut self, end: bool, window: &mut Window, cx: &mut Context<Self>) {

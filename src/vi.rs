@@ -108,6 +108,78 @@ pub fn vertical_column(goal: usize, len: usize) -> usize {
     goal.min(len.saturating_sub(1))
 }
 
+/// Whether `c` is part of a keyword, as vi's `*` takes it: a letter, a digit or `_`.
+fn is_keyword(c: char) -> bool {
+    class(c, false) == Class::Word
+}
+
+/// vi `*` and `#`: the keyword under the cursor or, when the cursor isn't on
+/// one, the first one after it on the line, as a byte range in `line`. `at`
+/// is the cursor's byte offset in `line`. `None` when the rest of the line
+/// has no keyword.
+pub fn keyword_at(line: &str, at: usize) -> Option<std::ops::Range<usize>> {
+    let at = at.min(line.len());
+    let start = if line[at..].chars().next().is_some_and(is_keyword) {
+        // Back to the start of the keyword the cursor is on.
+        line[..at].char_indices().rev().take_while(|&(_, c)| is_keyword(c)).last().map_or(at, |(i, _)| i)
+    } else {
+        at + line[at..].find(is_keyword)?
+    };
+    let end = line[start..].find(|c| !is_keyword(c)).map_or(line.len(), |i| start + i);
+    (end > start).then_some(start..end)
+}
+
+/// What n and N look for: the keyword `*` or `#` took, or the text typed
+/// into find.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pattern {
+    pub text: String,
+    /// Only where no letter, digit or `_` touches it on either side (`*`).
+    pub whole_word: bool,
+    /// ASCII letters match either case (find's default).
+    pub ignore_case: bool,
+}
+
+/// Every place `pattern` occurs in `text`, as byte ranges in order, not
+/// overlapping. An empty pattern matches nowhere.
+pub fn find_all(text: &str, pattern: &Pattern) -> Vec<std::ops::Range<usize>> {
+    if pattern.text.is_empty() {
+        return Vec::new();
+    }
+    // ASCII case folding keeps every byte offset where it was.
+    let (hay, needle) = if pattern.ignore_case {
+        (std::borrow::Cow::Owned(text.to_ascii_lowercase()), pattern.text.to_ascii_lowercase())
+    } else {
+        (std::borrow::Cow::Borrowed(text), pattern.text.clone())
+    };
+    hay.match_indices(needle.as_str())
+        .map(|(i, m)| i..i + m.len())
+        .filter(|r| {
+            !pattern.whole_word
+                || (!text[..r.start].chars().next_back().is_some_and(is_keyword)
+                    && !text[r.end..].chars().next().is_some_and(is_keyword))
+        })
+        .collect()
+}
+
+/// vi `n` (`forward`) or `N`: the index in `matches` (sorted, as `find_all`
+/// gives them) of the first match starting after `at`, or the last starting
+/// before it, wrapping around the end of the text. `None` without matches.
+pub fn step_match(matches: &[std::ops::Range<usize>], at: usize, forward: bool) -> Option<usize> {
+    if matches.is_empty() {
+        return None;
+    }
+    let after = matches.partition_point(|m| m.start <= at);
+    let before = matches.partition_point(|m| m.start < at);
+    Some(if forward {
+        if after == matches.len() { 0 } else { after }
+    } else if before == 0 {
+        matches.len() - 1
+    } else {
+        before - 1
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,5 +342,50 @@ mod tests {
         assert_eq!(vertical_column(5, 3), 2);
         assert_eq!(vertical_column(5, 0), 0);
         assert_eq!(vertical_column(0, 0), 0);
+    }
+    #[test]
+    fn keyword_under_or_after_the_cursor() {
+        let line = "    foo.bar_2(x) ;";
+        assert_eq!(keyword_at(line, 5), Some(4..7)); // inside `foo`
+        assert_eq!(keyword_at(line, 4), Some(4..7)); // at its start
+        assert_eq!(keyword_at(line, 0), Some(4..7)); // before it
+        assert_eq!(keyword_at(line, 7), Some(8..13)); // on `.`: the next one
+        assert_eq!(keyword_at(line, 12), Some(8..13)); // on its last character
+        assert_eq!(keyword_at(line, 16), None); // nothing after `)`
+        assert_eq!(keyword_at("", 0), None);
+        assert_eq!(keyword_at("héllo wörld", 8), Some(7..13));
+    }
+
+    fn pattern(text: &str, whole_word: bool, ignore_case: bool) -> Pattern {
+        Pattern { text: text.into(), whole_word, ignore_case }
+    }
+
+    #[test]
+    fn whole_words_only_for_star() {
+        let text = "foo foobar _foo foo.x Foo\nfoo";
+        assert_eq!(find_all(text, &pattern("foo", true, false)), vec![0..3, 16..19, 26..29]);
+        assert_eq!(find_all(text, &pattern("foo", false, false)), vec![0..3, 4..7, 12..15, 16..19, 26..29]);
+        assert_eq!(find_all(text, &pattern("foo", false, true)).len(), 6);
+        assert!(find_all(text, &pattern("", false, false)).is_empty());
+        // Next to multibyte characters.
+        assert_eq!(find_all("é x é", &pattern("x", true, false)), vec![3..4]);
+        assert!(find_all("éxé", &pattern("x", true, false)).is_empty());
+    }
+
+    #[test]
+    fn n_and_shift_n_wrap_around() {
+        let m = [2..5, 10..13, 20..23];
+        assert_eq!(step_match(&m, 2, true), Some(1));
+        assert_eq!(step_match(&m, 0, true), Some(0));
+        assert_eq!(step_match(&m, 11, true), Some(2));
+        assert_eq!(step_match(&m, 20, true), Some(0));
+        assert_eq!(step_match(&m, 10, false), Some(0));
+        assert_eq!(step_match(&m, 11, false), Some(1));
+        assert_eq!(step_match(&m, 2, false), Some(2));
+        assert_eq!(step_match(&[], 2, false), None);
+        // A single match is found again from itself.
+        let one = std::slice::from_ref(&(4..6));
+        assert_eq!(step_match(one, 4, true), Some(0));
+        assert_eq!(step_match(one, 4, false), Some(0));
     }
 }

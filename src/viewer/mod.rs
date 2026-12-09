@@ -27,7 +27,7 @@ use gpui_kit::component::{
     input::{
         GutterStyle,
         Editor, EditorState, GutterColumn, GutterDecoration, GutterDecorationCollection, LineDecoration, LineDecorationCollection, LineDecorationProvider, MoveLeft,
-        MoveRight, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, OverviewRulerDecoration, OverviewRulerDecorationCollection, OverviewRulerLane, Position, RopeExt as _, Search, Spacer, SpacerProvider, TabSize, TextDecoration,
+        MoveRight, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, OverviewRulerDecoration, OverviewRulerDecorationCollection, OverviewRulerLane, Position, RopeExt as _, Escape, Spacer, SpacerProvider, TabSize, TextDecoration,
         TextDecorationCollection,
     },
     list::ListItem,

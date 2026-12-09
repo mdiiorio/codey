@@ -19,6 +19,15 @@ pub(super) struct FilePane {
     pub(super) editor: Entity<EditorState>,
     marks: ChangeMarks,
     block: BlockCursor,
+    search: SearchMatches,
+    /// What n and N look for, and whether n goes forward (`*`, find) or
+    /// back (`#`). Kept across files, as in vi.
+    vi_search: Option<(vi::Pattern, bool)>,
+    /// Find's query when `*` or `#` last set `vi_search`: a different one
+    /// since means find was used after them, and n and N follow it instead.
+    find_seen: String,
+    /// Find was opened with `/`: Enter in its field searches as vi does.
+    slash_find: bool,
     /// Made the first time it is shown.
     diff: Option<Entity<DiffPane>>,
     /// ⌘D's toggle. It stays on as other files are opened.
@@ -43,11 +52,16 @@ impl FilePane {
     ) -> (Self, Vec<Subscription>) {
         let editor = new_editor(String::new(), None, window, cx);
         let block = BlockCursor::new(&editor, cx);
+        let search = SearchMatches::new(&editor, cx);
         let subscriptions = BlockCursor::subscribe(&editor, window, cx, move |view: &mut V| &mut this(view).block);
         let pane = Self {
             editor,
             marks: ChangeMarks::default(),
             block,
+            search,
+            vi_search: None,
+            find_seen: String::new(),
+            slash_find: false,
             diff: None,
             diff_on: false,
             file: None,
@@ -82,6 +96,7 @@ impl FilePane {
             state.set_soft_wrap(language::soft_wraps(config.language), window, cx);
         });
         self.block.text_replaced(cx);
+        self.search.clear(cx);
         // After `set_value`, so the ranges are offsets into the new text.
         self.marks.show(&self.editor, config.marks.as_deref(), cx);
         self.file = Some(config);
@@ -136,6 +151,7 @@ impl FilePane {
                 state.set_scroll_offset(scroll, cx);
             });
             self.block.text_replaced(cx);
+            self.search.clear(cx);
         }
         config.text = String::new();
         self.marks.show(&self.editor, config.marks.as_deref(), cx);
@@ -296,6 +312,108 @@ impl FilePane {
         match &self.diff {
             Some(diff) if self.showing_diff() => diff.update(cx, |d, cx| d.line_edge(end, window, cx)),
             _ => self.block.line_edge(end, cx),
+        }
+    }
+
+    /// Run `f` on the editor that has the keys and its search matches: the
+    /// editor, or the focused side of the diff pane.
+    fn with_search<R>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut App,
+        f: impl FnOnce(&Entity<EditorState>, &mut SearchMatches, &mut Window, &mut App) -> R,
+    ) -> Option<R> {
+        match &self.diff {
+            Some(diff) if self.showing_diff() => diff.update(cx, |d, cx| d.with_search(window, cx, f)),
+            _ => Some(f(&self.editor.clone(), &mut self.search, window, cx)),
+        }
+    }
+
+    /// vi `*` (`forward`) or `#`: search for the keyword under the cursor.
+    pub(super) fn search_keyword(&mut self, forward: bool, window: &mut Window, cx: &mut App) {
+        let found = self.with_search(window, cx, |editor, matches, window, cx| {
+            let (pattern, at) = keyword_pattern(editor, cx)?;
+            search_step(editor, matches, &pattern, at, forward, window, cx);
+            Some((pattern, editor.read(cx).search_session().query.clone()))
+        });
+        if let Some(Some((pattern, find))) = found {
+            self.vi_search = Some((pattern, forward));
+            self.find_seen = find;
+        }
+    }
+
+    /// vi `n`, or `N` (`reverse`): go to the next match of the last search,
+    /// in its direction or, with `reverse`, the other way.
+    pub(super) fn search_again(&mut self, reverse: bool, window: &mut Window, cx: &mut App) {
+        let last = self.vi_search.clone();
+        let seen = self.find_seen.clone();
+        let found = self.with_search(window, cx, |editor, matches, window, cx| {
+            let session = editor.read(cx).search_session();
+            let (pattern, forward, find) = if !session.query.is_empty() && session.query != seen {
+                let pattern = vi::Pattern { text: session.query.clone(), whole_word: false, ignore_case: session.case_insensitive };
+                (pattern, true, Some(session.query.clone()))
+            } else {
+                let (pattern, forward) = last?;
+                (pattern, forward, None)
+            };
+            let at = editor.read(cx).cursor();
+            search_step(editor, matches, &pattern, at, forward != reverse, window, cx);
+            Some((pattern, forward, find))
+        });
+        if let Some(Some((pattern, forward, find))) = found {
+            self.vi_search = Some((pattern, forward));
+            if let Some(find) = find {
+                self.find_seen = find;
+            }
+        }
+    }
+
+    /// `/` (`slash`) or ⌘F: open the editor's find.
+    pub(super) fn open_find(&mut self, slash: bool, window: &mut Window, cx: &mut App) {
+        if self.with_search(window, cx, |editor, _, _, cx| editor.update(cx, |state, cx| state.open_search(false, cx))).is_some() {
+            self.slash_find = slash;
+        }
+    }
+
+    /// Enter in find's field. After ⌘F it goes to the next match, as the
+    /// field always did. After `/` it closes find, gives the editor back the
+    /// keys and puts the cursor on the next match after it, as vi's
+    /// `/text<Enter>` does, so n and N go on from there. An empty field
+    /// repeats the last search forward.
+    pub(super) fn find_enter(&mut self, window: &mut Window, cx: &mut App) {
+        let slash = std::mem::take(&mut self.slash_find);
+        let last = self.vi_search.clone();
+        let found = self.with_search(window, cx, |editor, matches, window, cx| {
+            if !slash {
+                editor.update(cx, |state, cx| _ = state.next_search_match(cx));
+                return None;
+            }
+            let session = editor.read(cx).search_session();
+            let query = session.query.clone();
+            let pattern = if query.is_empty() {
+                last?.0
+            } else {
+                vi::Pattern { text: query.clone(), whole_word: false, ignore_case: session.case_insensitive }
+            };
+            editor.update(cx, |state, cx| {
+                state.close_search(cx);
+                state.focus(window, cx);
+            });
+            let at = editor.read(cx).cursor();
+            search_step(editor, matches, &pattern, at, true, window, cx);
+            Some((pattern, query))
+        });
+        if let Some(Some((pattern, query))) = found {
+            self.vi_search = Some((pattern, true));
+            self.find_seen = query;
+        }
+    }
+
+    /// Escape in the editor: hide the matches. n and N show them again.
+    pub(super) fn clear_search(&mut self, cx: &mut App) {
+        self.search.clear(cx);
+        if let Some(diff) = &self.diff {
+            diff.update(cx, |d, cx| d.clear_search(cx));
         }
     }
 

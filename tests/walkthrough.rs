@@ -1023,6 +1023,87 @@ fn back_a_word() {
 }
 
 #[test]
+fn star_and_n_step_through_a_word() {
+    let dir = out_dir("walkthrough-star-dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("words.txt");
+    // `foo` as a whole word on lines 2, 5 and 7; lines 3 and 6 hold it inside
+    // other words, which `*` passes over. `bar` is only on line 3.
+    std::fs::write(&file, "// search\nfoo start\nfoobar\nx\nfoo again\n_foo\nend foo\n").unwrap();
+    let out = out_dir("walkthrough-star");
+    let script = out_dir("walkthrough-star-script").with_extension("txt");
+    std::fs::write(
+        &script,
+        "wait 1\nshot open\nkey *\nshot star\nkey n\nshot n1\nkey n\nshot wrap\nkey shift-n\nshot back\n\
+         key escape\nshot cleared\nkey n\nshot shown\nkey /\nwait 0.3\ntype bar\nkey escape\nwait 0.3\nkey n\nshot find\n\
+         key k\nkey k\nkey /\nwait 0.3\ntype again\nkey enter\nwait 0.3\nshot slash\nkey n\nshot slash_n\nquit\n",
+    )
+    .unwrap();
+    let target = format!("{}:2", file.display());
+    let run = codey(&[&target, "--script", script.to_str().unwrap(), "--script-out", out.to_str().unwrap()]);
+    let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
+    assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+    assert!(!results.contains("not handled"), "{results}");
+
+    let shot = |name: &str| image::open(out.join(format!("{name}.png"))).unwrap().to_rgba8();
+    let row = |name: &str| {
+        let (top, line_height) = current_line(&shot(name), name);
+        row_of(top, line_height)
+    };
+    assert_eq!(row("open"), 1, "not opened on line 2");
+    assert_eq!(row("star"), 4, "* didn't go to the next whole `foo`, on line 5");
+    assert_eq!(row("n1"), 6, "n didn't go on to line 7");
+    assert_eq!(row("wrap"), 1, "n didn't wrap around to line 2");
+    assert_eq!(row("back"), 6, "N didn't wrap back to line 7");
+    // Escape hides the matches and n shows them again.
+    assert!(shot("cleared") != shot("back"), "Escape didn't hide the matches");
+    // n keeps *'s direction: from line 7 it wraps to line 2, matches shown.
+    assert_eq!(row("shown"), 1, "n after Escape didn't wrap to line 2");
+    assert!(shot("shown") != shot("cleared"), "n after Escape didn't show the matches");
+    // After find, n looks for what was typed there.
+    assert_eq!(row("find"), 2, "n after find didn't go to `bar` on line 3");
+    // `/again` and Enter closes find and puts the cursor on line 5, where n
+    // works (and wraps to the same line).
+    assert_eq!(row("slash"), 4, "/again Enter didn't go to line 5");
+    assert_eq!(row("slash_n"), 4, "n after /again Enter didn't stay on line 5");
+}
+
+/// Whether the editor row at `top` (one line high) has gold in it: a search
+/// match's fill, in a plain text file where nothing else is coloured.
+fn has_gold(image: &RgbaImage, top: u32, height: u32) -> bool {
+    (top..top + height).any(|y| {
+        (270..image.width()).any(|x| {
+            let [r, _, b, _] = image.get_pixel(x, y).0;
+            i32::from(r) - i32::from(b) > 30
+        })
+    })
+}
+
+#[test]
+fn star_scrolls_sideways_to_a_match_off_screen() {
+    let dir = out_dir("walkthrough-star-wide-dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("wide.txt");
+    // The second `foo` is far down and far right.
+    let text = format!("top\nfoo\n{}{} foo\n", "filler\n".repeat(80), "x".repeat(300));
+    std::fs::write(&file, text).unwrap();
+    let out = out_dir("walkthrough-star-wide");
+    let script = out_dir("walkthrough-star-wide-script").with_extension("txt");
+    std::fs::write(&script, "wait 1\nkey *\nwait 0.3\nshot far\nkey n\nwait 0.3\nshot near\nquit\n").unwrap();
+    let target = format!("{}:2", file.display());
+    let run = codey(&[&target, "--script", script.to_str().unwrap(), "--script-out", out.to_str().unwrap()]);
+    let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
+    assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+
+    let shot = |name: &str| image::open(out.join(format!("{name}.png"))).unwrap().to_rgba8();
+    let (far, near) = (shot("far"), shot("near"));
+    let (top, h) = current_line(&far, "far");
+    assert!(has_gold(&far, top, h), "the match at column 301 isn't in view");
+    let (top, h) = current_line(&near, "near");
+    assert!(has_gold(&near, top, h), "n back to line 2 didn't scroll back to show it");
+}
+
+#[test]
 fn diff_sides_stay_level_when_markdown_wraps() {
     let repo = out_dir("walkthrough-wrap-repo");
     std::fs::create_dir_all(&repo).unwrap();

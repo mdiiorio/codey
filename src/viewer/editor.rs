@@ -232,6 +232,107 @@ pub(super) fn word_motion(editor: &Entity<EditorState>, back: bool, big: bool, w
     });
 }
 
+/// The matches of n and N's pattern in one editor, filled in gold.
+/// Found the first time a search needs them, and forgotten when the text is
+/// replaced, so opening a file never scans it.
+pub(super) struct SearchMatches {
+    shown: RangeDecorationCollection,
+    found: Option<(vi::Pattern, Rc<Vec<Range<usize>>>)>,
+}
+
+impl SearchMatches {
+    pub(super) fn new(editor: &Entity<EditorState>, cx: &mut App) -> Self {
+        let shown = editor.update(cx, |state, cx| state.create_range_decorations_collection(Vec::new(), cx));
+        Self { shown, found: None }
+    }
+
+    /// Hide the matches (Escape, or new text). The next search finds them again.
+    pub(super) fn clear(&mut self, cx: &mut App) {
+        if self.found.take().is_some() {
+            self.shown.clear(cx);
+        }
+    }
+
+    /// The matches of `pattern` in `editor`'s text, shown.
+    fn of(&mut self, editor: &Entity<EditorState>, pattern: &vi::Pattern, cx: &mut App) -> Rc<Vec<Range<usize>>> {
+        if let Some((p, matches)) = &self.found
+            && p == pattern
+        {
+            return matches.clone();
+        }
+        let matches = Rc::new(vi::find_all(&editor.read(cx).text().to_string(), pattern));
+        // Gold, as ⇧⌘F marks its matches.
+        let color = cx.theme().warning.opacity(0.35);
+        let fills = matches.iter().map(|r| RangeDecoration::new(r.clone()).with_style(RangeDecorationStyle::Fill).with_color(color));
+        self.shown.set(fills.collect(), cx);
+        self.found = Some((pattern.clone(), matches.clone()));
+        matches
+    }
+}
+
+/// vi `n` (`forward`) or `N`: put the cursor on the start of the next or
+/// previous match of `pattern` after or before the byte offset `at`, wrapping
+/// around the ends of the text. False, doing nothing, without matches.
+pub(super) fn search_step(
+    editor: &Entity<EditorState>,
+    matches: &mut SearchMatches,
+    pattern: &vi::Pattern,
+    at: usize,
+    forward: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let all = matches.of(editor, pattern, cx);
+    let Some(ix) = vi::step_match(&all, at, forward) else { return false };
+    let matched = all[ix].clone();
+    let pos = editor.read(cx).text().offset_to_position(matched.start);
+    editor.update(cx, |state, cx| state.set_cursor_position(pos, window, cx));
+    reveal_sideways(editor.clone(), matched, window, 0);
+    true
+}
+
+/// The editor scrolls sideways to the cursor only on a line it has laid out,
+/// so a jump to a line off screen scrolls it into view but can leave the
+/// match off to the left or right. Once the line is drawn, put the cursor on
+/// the match's end and then back on its start, each scrolling sideways (and
+/// nowhere else, the line being in view) just enough to show it, so the whole
+/// match is in view. Stops if something else moves the cursor meanwhile.
+fn reveal_sideways(editor: Entity<EditorState>, matched: Range<usize>, window: &mut Window, frame: u32) {
+    window.on_next_frame(move |window, cx| {
+        let at = editor.read(cx).cursor();
+        match frame {
+            // The first frame applies the scroll; the next lays out the line.
+            0 if at == matched.start => reveal_sideways(editor, matched, window, 1),
+            1 if at == matched.start => {
+                let end = matched.end;
+                editor.update(cx, |state, cx| state.set_selected_range(end..end, cx));
+                reveal_sideways(editor, matched, window, 2);
+            }
+            // The block cursor may have stepped back off a line end.
+            2 if at <= matched.end => {
+                let start = matched.start;
+                editor.update(cx, |state, cx| state.set_selected_range(start..start, cx));
+            }
+            _ => {}
+        }
+    });
+}
+
+/// vi `*` / `#`: the keyword under the cursor (or the first after it on the
+/// line) as a whole-word, case-sensitive pattern, and the byte offset of its
+/// start to search from.
+pub(super) fn keyword_pattern(editor: &Entity<EditorState>, cx: &App) -> Option<(vi::Pattern, usize)> {
+    let state = editor.read(cx);
+    let text = state.text();
+    let at = state.cursor();
+    let line = text.offset_to_position(at).line as usize;
+    let start = text.line_start_offset(line);
+    let line_text = text.slice_line(line).to_string();
+    let keyword = vi::keyword_at(&line_text, at - start)?;
+    let pattern = vi::Pattern { text: line_text[keyword.clone()].to_string(), whole_word: true, ignore_case: false };
+    Some((pattern, start + keyword.start))
+}
+
 /// Preferred code font, used when installed: JetBrains Mono without ligatures.
 const PREFERRED_FONT: &str = "JetBrains Mono NL";
 
