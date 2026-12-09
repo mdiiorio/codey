@@ -1334,3 +1334,60 @@ fn terminal_tab_shows_the_title_and_message() {
     assert!(tab("done") == tab("reported"), "the title went with the report");
     assert_eq!(status("done"), status("reported"), "the message went with done");
 }
+
+#[test]
+fn images_are_shown_in_place_of_the_editor() {
+    // a.png (small, magenta), b.rs, c.png (wider than the pane, cyan).
+    // Opening an image leaves the keys in the tree (there is no editor to
+    // give them to); opening b.rs gives them to it, so ⌘1 takes them back.
+    let dir = std::env::temp_dir().join(format!("codey-images-walkthrough-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let magenta = image::Rgba([255, 0, 255, 255]);
+    let cyan = image::Rgba([0, 255, 255, 255]);
+    RgbaImage::from_pixel(200, 100, magenta).save(dir.join("a.png")).unwrap();
+    std::fs::write(dir.join("b.rs"), "fn main() {}\n").unwrap();
+    RgbaImage::from_pixel(3000, 100, cyan).save(dir.join("c.png")).unwrap();
+    let out = out_dir("walkthrough-images");
+    let commands = out_dir("walkthrough-images-script").with_extension("txt");
+    std::fs::write(
+        &commands,
+        "wait 1\nkey o\nwait 1\nshot small\n\
+         key j\nkey o\nwait 1\nshot code\n\
+         key cmd-1\nkey j\nkey o\nwait 1\nshot wide\n\
+         key k\nkey k\nkey o\nwait 1\nshot small_again\nquit\n",
+    )
+    .unwrap();
+    let run = codey(&[dir.to_str().unwrap(), "--script", commands.to_str().unwrap(), "--script-out", out.to_str().unwrap()]);
+    let _ = std::fs::remove_dir_all(&dir);
+    let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
+    assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+    for line in results.lines() {
+        assert!(line.contains("-> ok"), "{results}");
+    }
+    assert!(!results.contains("not handled"), "{results}");
+
+    let shot = |name: &str| pane(&image::open(out.join(format!("{name}.png"))).unwrap().to_rgba8());
+    // The columns and rows of the pane that hold `colour`.
+    let extent = |image: &RgbaImage, colour: image::Rgba<u8>| {
+        let (mut xs, mut ys) = (Vec::new(), Vec::new());
+        for (x, y, p) in image.enumerate_pixels() {
+            if *p == colour {
+                xs.push(x);
+                ys.push(y);
+            }
+        }
+        let span = |v: &[u32]| v.iter().max().map_or(0, |max| max - v.iter().min().unwrap() + 1);
+        (span(&xs), span(&ys))
+    };
+    // Drawn at its own size, at a scale of 1.
+    assert_eq!(extent(&shot("small"), magenta), (200, 100), "a.png wasn't drawn at its size");
+    assert_eq!(extent(&shot("code"), magenta), (0, 0), "the image stayed over b.rs");
+    assert!(distinct_colours(&shot("code")) > 3, "b.rs wasn't shown after the image");
+    // Scaled down to the pane's width, keeping its shape (30:1).
+    let (width, height) = extent(&shot("wide"), cyan);
+    let pane_width = shot("wide").width();
+    assert!(width < pane_width && width > pane_width - 100, "c.png is {width} wide in a {pane_width} pane");
+    assert!(height.abs_diff(width / 30) <= 1, "c.png lost its shape: {width}×{height}");
+    assert!(shot("small_again") == shot("small"), "a.png looked different the second time");
+}

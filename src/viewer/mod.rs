@@ -9,6 +9,7 @@
 //! - `diff_pane`: old and new side by side;
 //! - `terminal`: the terminal tab beside the file;
 //! - `find_in_files`: the Find in Files panel (⇧⌘F);
+//! - `image_view`: an image file, shown in place of the editor;
 //! - `dir_view`: a window's root view, with `dir_view::jumps` for quick open,
 //!   symbols, definitions and history.
 //!
@@ -56,6 +57,7 @@ mod dir_view;
 mod editor;
 mod file_pane;
 mod find_in_files;
+mod image_view;
 mod keys;
 mod terminal;
 
@@ -67,6 +69,7 @@ use dir_view::*;
 use editor::*;
 use file_pane::*;
 use find_in_files::{FindEvent, FindPanel};
+use image_view::ShownImage;
 use keys::*;
 use terminal::{Shell, StatusChanged, TerminalEvent, TerminalView};
 

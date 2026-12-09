@@ -176,7 +176,7 @@ fn load_rel(root: &Path, rel: &str, lang: Option<Option<&'static str>>, line: Op
         return Err(err);
     }
     let Some((text, lossy)) = git::deleted_text(&path) else { return Err(err) };
-    let loaded = LoadedFile { path, text, lossy };
+    let loaded = LoadedFile { path, text, lossy, image: None };
     Ok(config_with_base(loaded, lang, line, Gone::Deleted))
 }
 
@@ -194,6 +194,23 @@ pub fn viewer_config(loaded: LoadedFile, lang: Option<Option<&'static str>>, ini
 }
 
 fn config_with_base(loaded: LoadedFile, lang: Option<Option<&'static str>>, initial_line: Option<u32>, gone: Gone) -> ViewerConfig {
+    if let Some(image) = loaded.image {
+        // No text: nothing to highlight or compare with `HEAD`.
+        return ViewerConfig {
+            text: String::new(),
+            language: None,
+            language_display: image.format,
+            line_count: 1,
+            lossy: false,
+            highlighting_off: false,
+            initial_line: None,
+            marks: None,
+            line_diff: None,
+            base: None,
+            deleted: false,
+            image: Some(image),
+        };
+    }
     let detected = language::detect(Some(&loaded.path), loaded.first_line(), lang);
     let line_count = loaded.line_count();
     let too_large = language::too_large_to_highlight(loaded.text.len(), line_count);
@@ -218,6 +235,7 @@ fn config_with_base(loaded: LoadedFile, lang: Option<Option<&'static str>>, init
         marks,
         line_diff,
         text: loaded.text,
+        image: None,
     }
 }
 

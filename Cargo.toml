@@ -48,14 +48,16 @@ tree-sitter-python = "0.23"
 tree-sitter-rust = "0.24"
 tree-sitter-swift = "0.7"
 tree-sitter-typescript = "0.23"
-image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+# Image files: their headers in `file.rs`, decoding in the viewer. GPUI builds
+# the same crate with these formats already.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico"] }
 alacritty_terminal = "0.26"
 # The pty trait `alacritty_terminal` registers with; the version it uses.
 polling = "3.11"
 
 [features]
 # Dev-only script runner with screenshots (src/walkthrough.rs). Not for release builds.
-walkthrough = ["gpui-kit/test-support", "dep:image"]
+walkthrough = ["gpui-kit/test-support"]
 
 [profile.release]
 lto = "thin"

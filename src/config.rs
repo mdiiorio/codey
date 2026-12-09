@@ -34,11 +34,17 @@ pub struct ViewerConfig {
     /// (the same as `base`), marked as removed, and the diff pane compares it
     /// with nothing.
     pub deleted: bool,
+    /// The file is an image, shown as a picture instead of the editor;
+    /// `text` is empty.
+    pub image: Option<crate::file::ImageFile>,
 }
 
 impl ViewerConfig {
     /// `Rust · 184 lines · UTF-8`, plus notes.
     pub fn status(&self) -> String {
+        if let Some(image) = &self.image {
+            return image.status();
+        }
         let mut status = format!(
             "{} · {} {}",
             self.language_display,

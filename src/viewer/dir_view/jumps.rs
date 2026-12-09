@@ -49,7 +49,7 @@ impl DirView {
     /// Put the cursor at `place` in the shown file and give it the keys, or
     /// give them to the tree if the file couldn't be shown.
     fn arrive(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
-        if self.message.is_some() {
+        if self.no_editor() {
             self.trees[self.mode].update(cx, |tree, cx| tree.focus(window, cx));
             return;
         }
@@ -73,7 +73,7 @@ impl DirView {
         self.close_quick_open(true, window, cx);
         self.show_file(path.clone(), window, cx, move |view, window, cx| {
             view.select_in_tree(&path, cx);
-            if view.message.is_some() {
+            if view.no_editor() {
                 view.trees[view.mode].update(cx, |tree, cx| tree.focus(window, cx));
                 return;
             }

@@ -93,6 +93,9 @@ pub struct DirView {
     /// Shown in place of the editor: a hint before a file is picked, or why
     /// the selected one can't be shown.
     message: Option<SharedString>,
+    /// Shown in place of the editor when the open file is an image. The
+    /// editor then holds an empty file, so its keys (F7, ⌘D) find nothing.
+    image: Option<ShownImage>,
     dir_status: SharedString,
     status: SharedString,
     load: LoadFile,
@@ -276,6 +279,7 @@ impl DirView {
             pane,
             open: None,
             message: Some(message.into()),
+            image: None,
             status: dir_status.clone(),
             dir_status,
             load,
@@ -345,7 +349,7 @@ impl DirView {
             // In the diff pane too, if it's shown (a window brought back at launch).
             self.pane.place(line as usize - 1, 0, LINE_CONTEXT_ABOVE as f64, window, cx);
         }
-        if self.message.is_some() { self.trees[self.mode].focus_handle(cx) } else { self.pane.focus_handle(cx) }
+        if self.no_editor() { self.trees[self.mode].focus_handle(cx) } else { self.pane.focus_handle(cx) }
     }
 
     /// What the list of open windows keeps of this one: the open file, the
@@ -470,7 +474,7 @@ impl DirView {
         if let Some(id) = self.selected_file(cx) {
             self.show_file(id, window, cx, move |view, window, cx| {
                 // A file that can't be shown has no editor to go to.
-                if go_to_file && view.message.is_none() {
+                if go_to_file && !view.no_editor() {
                     view.focus_code(window, cx);
                 }
             });
@@ -735,6 +739,14 @@ impl DirView {
             return;
         }
         match loaded {
+            // An image is shown again whatever changed: the watcher saw
+            // its bytes change.
+            Ok(config) if config.image.is_some() || self.image.is_some() => {
+                let image = config.image.clone();
+                self.message = None;
+                self.pane.load(config, false, window, cx);
+                self.set_image(image, window, cx);
+            }
             Ok(config) if self.message.is_none() => {
                 if !self.pane.reload(config, window, cx) {
                     return;
@@ -751,6 +763,7 @@ impl DirView {
                 self.pane.deleted = true;
             }
             Err(err) => {
+                self.set_image(None, window, cx);
                 self.status = self.dir_status.clone();
                 self.message = Some(format!("{id}: {err}").into());
                 return cx.notify();
@@ -815,11 +828,14 @@ impl DirView {
         self.show_code(window, cx);
         match loaded {
             Ok(config) => {
+                let image = config.image.clone();
                 self.message = None;
                 self.pane.load(config, at_last_change, window, cx);
+                self.set_image(image, window, cx);
                 self.show_file_status(cx);
             }
             Err(err) => {
+                self.set_image(None, window, cx);
                 self.status = self.dir_status.clone();
                 self.message = Some(format!("{id}: {err}").into());
             }
@@ -845,7 +861,21 @@ impl DirView {
     }
 
     fn showing_file(&self) -> bool {
-        self.open.is_some() && self.message.is_none()
+        self.open.is_some() && !self.no_editor()
+    }
+
+    /// The editor isn't shown: a message or an image stands in for it.
+    pub(super) fn no_editor(&self) -> bool {
+        self.message.is_some() || self.image.is_some()
+    }
+
+    /// Show `image` in place of the editor, or the editor again with `None`,
+    /// freeing the picture shown before.
+    fn set_image(&mut self, image: Option<crate::file::ImageFile>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(old) = self.image.take() {
+            old.release(window, cx);
+        }
+        self.image = image.map(|file| ShownImage::new(file, window, cx, |view: &mut Self| &mut view.image));
     }
 
     /// ⌘T and Ctrl+`: the terminal tab, or back to the file.
@@ -921,7 +951,7 @@ impl DirView {
         self.show_terminal = false;
         let terminal_focused = self.terminal.as_ref().is_some_and(|t| t.read(cx).focus_handle().contains_focused(window, cx));
         if terminal_focused {
-            if self.message.is_none() && self.open.is_some() {
+            if !self.no_editor() && self.open.is_some() {
                 self.pane.focus(window, cx);
             } else {
                 self.trees[self.mode].update(cx, |tree, cx| tree.focus(window, cx));
@@ -934,7 +964,7 @@ impl DirView {
     /// code goes through here.
     fn focus_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_code(window, cx);
-        if self.message.is_none() && self.open.is_some() {
+        if !self.no_editor() && self.open.is_some() {
             self.pane.focus(window, cx);
         }
     }
@@ -1023,7 +1053,7 @@ impl DirView {
                 let focus = terminal.read(cx).focus_handle().clone();
                 focus.focus(window, cx);
             }
-            _ if self.message.is_none() => self.pane.focus(window, cx),
+            _ if !self.no_editor() => self.pane.focus(window, cx),
             _ => {}
         }
     }
@@ -1125,7 +1155,10 @@ impl Render for DirView {
                 .text_color(theme.muted_foreground)
                 .child(message.clone())
                 .into_any_element(),
-            None => self.pane.element(cx),
+            None => match &self.image {
+                Some(image) => image.element(theme),
+                None => self.pane.element(cx),
+            },
         };
         let file = match (&self.terminal, self.show_terminal) {
             (Some(terminal), true) => terminal.clone().into_any_element(),
