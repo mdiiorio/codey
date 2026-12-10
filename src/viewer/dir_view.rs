@@ -4,6 +4,7 @@
 use super::*;
 use crate::program_status;
 use crate::run;
+use gpui_kit::base::ElementExt as _;
 
 mod jumps;
 
@@ -27,9 +28,8 @@ const TREE_FONT_SIZE: Pixels = px(13.);
 const TREE_INDENT: Pixels = px(19.);
 const TREE_PADDING_LEFT: Pixels = px(12.);
 
-/// Code and Terminal share one width, about twice the narrower's label, so
-/// they don't jump as the file changes. A longer file name ends in `…`.
-const EDITOR_TAB_WIDTH: Pixels = px(120.);
+/// The space TabBar leaves between two small underlined tabs.
+const EDITOR_TAB_GAP: Pixels = px(12.);
 
 /// The tree's two lists, in tab order.
 const ALL_FILES: usize = 0;
@@ -105,6 +105,9 @@ pub struct DirView {
     pub(super) split: Entity<ResizableState>,
     /// The tree's width at launch.
     tree_width: Pixels,
+    /// The Code and Terminal tab bar's width when last drawn, to cap each tab at
+    /// half of it. TabBar won't shrink a tab below its label otherwise.
+    editor_tabs_width: Rc<std::cell::Cell<Pixels>>,
     /// The All list's files, in its order, for quick open.
     files: Rc<Vec<String>>,
     /// Files opened in this window, most recent first.
@@ -287,6 +290,7 @@ impl DirView {
             load_changed: changed,
             split,
             tree_width,
+            editor_tabs_width: Rc::default(),
             files,
             recent: Vec::new(),
             left_at: Default::default(),
@@ -1088,7 +1092,7 @@ impl DirView {
 }
 
 impl Render for DirView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let marks = self.marks.clone();
         let view = cx.entity().downgrade();
@@ -1184,11 +1188,16 @@ impl Render for DirView {
             };
             Some(div().size(px(7.)).rounded_full().bg(color))
         });
+        // Two equal halves across the file's width, the shown one underlined. The
+        // cap keeps a long file name to its half, ending it in an ellipsis; before
+        // the bar's first frame it is the whole window.
+        let tabs_width = self.editor_tabs_width.get();
+        let tab_max = if tabs_width > px(0.) { (tabs_width - EDITOR_TAB_GAP) / 2. } else { window.viewport_size().width };
         let editor_tabs = TabBar::new("editor-tabs")
             .underline()
+            .w_full()
             .small()
-            // Caps each tab, which ends a longer file name with an ellipsis.
-            .max_width(EDITOR_TAB_WIDTH)
+            .max_width(tab_max)
             .selected_index(self.show_terminal as usize)
             .on_click(cx.listener(|this, ix: &usize, window, cx| {
                 if *ix == 1 {
@@ -1197,8 +1206,8 @@ impl Render for DirView {
                     this.focus_code(window, cx);
                 }
             }))
-            .child(Tab::new().label(code_label).w(EDITOR_TAB_WIDTH))
-            .child(Tab::new().label(terminal_label).w(EDITOR_TAB_WIDTH).when_some(terminal_mark, |tab, mark| tab.suffix(mark)));
+            .child(Tab::new().label(code_label).flex_1().min_w_0())
+            .child(Tab::new().label(terminal_label).flex_1().min_w_0().when_some(terminal_mark, |tab, mark| tab.suffix(mark)));
 
         // Quick open floats over the top of the window, centred, with a 16 px
         // margin when the window is narrower than the panel.
@@ -1301,7 +1310,17 @@ impl Render for DirView {
                         .child(resizable_panel().child(
                             v_flex()
                                 .size_full()
-                                .child(div().flex_none().p_1().child(editor_tabs))
+                                .child(div().flex_none().p_1().child({
+                                    let (measured, view) = (self.editor_tabs_width.clone(), cx.entity().downgrade());
+                                    div().w_full().child(editor_tabs).on_prepaint(move |bounds, window, _| {
+                                        // A new width (a resized window or tree) caps the tabs on the next frame.
+                                        if measured.replace(bounds.size.width) != bounds.size.width {
+                                            window.on_next_frame(move |_, cx| {
+                                                let _ = view.update(cx, |_, cx| cx.notify());
+                                            });
+                                        }
+                                    })
+                                }))
                                 .child(div().flex_1().min_h_0().child(file)),
                         )),
                 ),

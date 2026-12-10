@@ -1325,7 +1325,7 @@ fn terminal_tab_shows_the_title_and_message() {
     let shot = |name: &str| image::open(out.join(format!("{name}.png"))).unwrap().to_rgba8();
     // The Terminal tab's label, and the status bar's left end.
     // The label, left of the status dot (which turns green on done).
-    let tab = |name: &str| image::imageops::crop_imm(&shot(name), 396, 4, 104, 26).to_image();
+    let tab = |name: &str| image::imageops::crop_imm(&shot(name), 780, 4, 470, 26).to_image();
     // The left end only: the fixture is in this repository, whose branch fills the right end.
     let status = |name: &str| status_text_end(&image::imageops::crop_imm(&shot(name), 0, 0, 600, 800).to_image());
     assert!(tab("reported") != tab("plain"), "the title didn't name the Terminal tab");
