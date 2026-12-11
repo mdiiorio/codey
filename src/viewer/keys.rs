@@ -139,6 +139,11 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("n", SearchNext, Some(EDITOR_CONTEXT)),
         KeyBinding::new("shift-n", SearchPrevious, Some(EDITOR_CONTEXT)),
     ]);
+    // gpui_kit's Root moves the focus with Tab and Shift+Tab, and the only stops
+    // it finds are the tab bars, which then hold the keys. codey moves the keys
+    // with its own shortcuts, so both are switched off. Inputs and the terminal
+    // bind Tab themselves, deeper in, and still get it.
+    cx.bind_keys([KeyBinding::new("tab", NoAction, Some("Root")), KeyBinding::new("shift-tab", NoAction, Some("Root"))]);
     cx.bind_keys([
         KeyBinding::new("f7", NextChange, None),
         KeyBinding::new("shift-f7", PreviousChange, None),

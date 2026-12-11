@@ -1,0 +1,15 @@
+# Tab and Shift+Tab never move the keys onto the tab bars.
+wait 1
+shot tree
+key tab
+shot tree_tab
+key shift-tab
+shot tree_shift_tab
+key j
+key o
+wait 0.5
+shot file
+key tab
+shot file_tab
+key shift-tab
+shot file_shift_tab

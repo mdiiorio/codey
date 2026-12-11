@@ -1391,3 +1391,22 @@ fn images_are_shown_in_place_of_the_editor() {
     assert!(height.abs_diff(width / 30) <= 1, "c.png lost its shape: {width}×{height}");
     assert!(shot("small_again") == shot("small"), "a.png looked different the second time");
 }
+
+#[test]
+fn tab_key_leaves_the_keys_where_they_are() {
+    let out = out_dir("walkthrough-tab-key");
+    let run = Command::new(env!("CARGO_BIN_EXE_codey"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["tests/walkthrough/tree", "--script", "tests/walkthrough/tab_key.txt", "--script-out", out.to_str().unwrap()])
+        .output()
+        .expect("run codey");
+    let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
+    assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+    let shot = |name: &str| image::open(out.join(format!("{name}.png"))).unwrap().to_rgba8();
+    // A focused tab draws a ring, so any change to the picture means a tab took the keys.
+    assert!(shot("tree_tab") == shot("tree"), "Tab in the tree changed the picture");
+    assert!(shot("tree_shift_tab") == shot("tree"), "Shift+Tab in the tree changed the picture");
+    assert!(shot("file") != shot("tree"), "o didn't open a file");
+    assert!(shot("file_tab") == shot("file"), "Tab in the editor changed the picture");
+    assert!(shot("file_shift_tab") == shot("file"), "Shift+Tab in the editor changed the picture");
+}
