@@ -456,6 +456,42 @@ impl DirView {
         });
     }
 
+    /// ⌃D / ⌃U: scroll the list by half the rows it shows and move the selection
+    /// as many rows, as vi (and NERDTree) do. At either end, where the list can't
+    /// scroll any further, the selection still moves, stopping at the first and
+    /// last rows.
+    fn tree_half_page(&mut self, down: bool, cx: &mut Context<Self>) {
+        self.trees[self.mode].update(cx, |tree, cx| {
+            let Some(last) = row_count(tree).checked_sub(1) else { return };
+            let handle = tree.scroll_handle().0.borrow().base_handle.clone();
+            // The list's own size as last laid out (not one row's, despite the name).
+            let height = tree.scroll_handle().0.borrow().last_item_size.map_or(px(0.), |size| size.item.height);
+            let row = TREE_ROW_HEIGHT;
+            let step = ((height / row).floor() as usize / 2).max(1);
+            let ix = match tree.selected_index() {
+                Some(ix) if down => (ix + step).min(last),
+                Some(ix) => ix.saturating_sub(step),
+                None => 0,
+            };
+            // The offset is negative going down the list.
+            let offset = handle.offset();
+            let bottom = handle.max_offset().y.abs();
+            let top = if down { -offset.y + row * step as f32 } else { -offset.y - row * step as f32 };
+            handle.set_offset(point(offset.x, -top.clamp(px(0.), bottom)));
+            tree.set_selected_index(Some(ix), cx);
+            // Only moves the view if the row is still off screen (a selection that was).
+            tree.scroll_to_item(ix, ScrollStrategy::Nearest);
+        });
+    }
+
+    fn tree_half_page_down(&mut self, _: &TreeHalfPageDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.tree_half_page(true, cx);
+    }
+
+    fn tree_half_page_up(&mut self, _: &TreeHalfPageUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.tree_half_page(false, cx);
+    }
+
     fn tree_down(&mut self, _: &TreeDown, _: &mut Window, cx: &mut Context<Self>) {
         self.move_selection(true, cx);
     }
@@ -1254,6 +1290,8 @@ impl Render for DirView {
             .on_action(cx.listener(Self::show_changed_files))
             .on_action(cx.listener(Self::focus_file))
             .on_action(cx.listener(Self::tree_down))
+            .on_action(cx.listener(Self::tree_half_page_down))
+            .on_action(cx.listener(Self::tree_half_page_up))
             .on_action(cx.listener(Self::tree_up))
             .on_action(cx.listener(Self::tree_open))
             .on_action(cx.listener(Self::tree_preview))

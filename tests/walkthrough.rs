@@ -1410,3 +1410,38 @@ fn tab_key_leaves_the_keys_where_they_are() {
     assert!(shot("file_tab") == shot("file"), "Tab in the editor changed the picture");
     assert!(shot("file_shift_tab") == shot("file"), "Shift+Tab in the editor changed the picture");
 }
+
+#[test]
+fn tree_half_page_keys_scroll_the_list() {
+    // 100 files, more than the tree shows. ⌃D and ⌃U scroll it by half the
+    // rows it shows and move the selection with it, stopping at either end.
+    let dir = std::env::temp_dir().join(format!("codey-half-page-walkthrough-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 1..=100 {
+        std::fs::write(dir.join(format!("f{i:03}.rs")), format!("// {i}\n")).unwrap();
+    }
+    let out = out_dir("walkthrough-half-page");
+    let commands = out_dir("walkthrough-half-page-script").with_extension("txt");
+    std::fs::write(
+        &commands,
+        "wait 1\nshot start\nkey ctrl-d\nshot down\nkey ctrl-d\nshot down2\nkey ctrl-u\nshot up\n\
+         key shift-g\nshot last\nkey ctrl-d\nshot last_down\nkey g\nkey g\nkey ctrl-u\nshot first_up\nquit\n",
+    )
+    .unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_codey"))
+        .arg(&dir)
+        .args(["--script", commands.to_str().unwrap(), "--script-out", out.to_str().unwrap()])
+        .output()
+        .expect("run codey");
+    let _ = std::fs::remove_dir_all(&dir);
+    let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
+    assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+    assert!(!results.contains("not handled"), "{results}");
+    let shot = |name: &str| image::open(out.join(format!("{name}.png"))).unwrap().to_rgba8();
+    assert!(shot("down") != shot("start"), "⌃D didn't scroll the tree");
+    assert!(shot("down2") != shot("down"), "⌃D again didn't scroll further");
+    assert!(shot("up") == shot("down"), "⌃U didn't come back to where ⌃D left");
+    assert!(shot("last_down") == shot("last"), "⌃D at the last row moved something");
+    assert!(shot("first_up") == shot("start"), "⌃U at the first row moved something");
+}
