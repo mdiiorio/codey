@@ -1412,6 +1412,24 @@ fn tab_key_leaves_the_keys_where_they_are() {
 }
 
 #[test]
+fn cmd_j_reveals_the_open_file_in_the_tree() {
+    let out = out_dir("walkthrough-reveal");
+    let run = Command::new(env!("CARGO_BIN_EXE_codey"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["tests/walkthrough/tree", "--script", "tests/walkthrough/reveal.txt", "--script-out", out.to_str().unwrap()])
+        .output()
+        .expect("run codey");
+    let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
+    assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+    assert!(!results.contains("not handled"), "{results}");
+    let shot = |name: &str| image::open(out.join(format!("{name}.png"))).unwrap().to_rgba8();
+    assert!(shot("moved") != shot("opened"), "p then h didn't close docs");
+    // docs opens again and guide.md is selected, with the tree focused as after ⌘1.
+    assert!(shot("revealed") == shot("opened"), "⌘J didn't select the open file");
+    assert!(shot("after_k") != shot("revealed"), "⌘J didn't give the tree the keys");
+}
+
+#[test]
 fn tree_half_page_keys_scroll_the_list() {
     // 100 files, more than the tree shows. ⌃D and ⌃U scroll it by half the
     // rows it shows and move the selection with it, stopping at either end.

@@ -32,6 +32,10 @@ const TREE_PADDING_LEFT: Pixels = px(12.);
 const EDITOR_TAB_GAP: Pixels = px(12.);
 
 /// The tree's two lists, in tab order.
+/// The whole directory window. A key bound here gives way to the same key
+/// bound inside it (the pickers' ⌘J), which one bound to no context wouldn't.
+pub(super) const KEY_CONTEXT: &str = "DirView";
+
 const ALL_FILES: usize = 0;
 const CHANGED_FILES: usize = 1;
 
@@ -819,6 +823,15 @@ impl DirView {
         self.set_mode(ALL_FILES, window, cx);
     }
 
+    /// ⌘J: select the shown file in the shown list, expanding the directories
+    /// above it, and give the list the keyboard. A file the list doesn't hold
+    /// (an unchanged one in Changed) leaves the selection where it was.
+    fn reveal_file(&mut self, _: &RevealFile, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_open(self.mode, cx);
+        self.trees[self.mode].update(cx, |tree, cx| tree.focus(window, cx));
+        cx.notify();
+    }
+
     /// Pressed again while the changed list is up, this refreshes it.
     fn show_changed_files(&mut self, _: &ShowChangedFiles, window: &mut Window, cx: &mut Context<Self>) {
         self.set_mode(CHANGED_FILES, window, cx);
@@ -1273,6 +1286,7 @@ impl Render for DirView {
         });
 
         v_flex()
+            .key_context(KEY_CONTEXT)
             .size_full()
             .relative()
             .on_action(cx.listener(Self::close_window))
@@ -1287,6 +1301,7 @@ impl Render for DirView {
             .on_action(cx.listener(Self::navigate_forward))
             .on_action(cx.listener(Self::last_file))
             .on_action(cx.listener(Self::show_all_files))
+            .on_action(cx.listener(Self::reveal_file))
             .on_action(cx.listener(Self::show_changed_files))
             .on_action(cx.listener(Self::focus_file))
             .on_action(cx.listener(Self::tree_down))

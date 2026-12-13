@@ -28,6 +28,7 @@ actions!(
         ShowAllFiles,
         ShowChangedFiles,
         FocusFile,
+        RevealFile,
         TreeDown,
         TreeUp,
         TreeHalfPageDown,
@@ -96,6 +97,7 @@ pub(super) fn set_menus(cx: &mut App) {
         Menu::new("View").items([
             MenuItem::action("All Files", ShowAllFiles),
             MenuItem::action("Changed Files", ShowChangedFiles),
+            MenuItem::action("Reveal File in List", RevealFile),
             MenuItem::separator(),
             MenuItem::action("Toggle Diff", ToggleDiff),
             MenuItem::action("Toggle Terminal", ToggleTerminal),
@@ -198,6 +200,7 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-[", NavigateBack, Some(EDITOR_CONTEXT)),
         KeyBinding::new("cmd-]", NavigateForward, Some(EDITOR_CONTEXT)),
         KeyBinding::new("cmd-1", ShowAllFiles, None),
+        KeyBinding::new("cmd-j", RevealFile, Some(dir_view::KEY_CONTEXT)),
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-shift-o", Open, None),
@@ -223,6 +226,8 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-alt-left", NavigateBack, None),
         KeyBinding::new("ctrl-alt-right", NavigateForward, None),
         KeyBinding::new("ctrl-1", ShowAllFiles, None),
+        // Ctrl+J is a newline in the terminal.
+        KeyBinding::new("ctrl-shift-j", RevealFile, Some(dir_view::KEY_CONTEXT)),
         KeyBinding::new("ctrl-w", CloseWindow, None),
         KeyBinding::new("ctrl-q", Quit, None),
         KeyBinding::new("ctrl-shift-o", Open, None),

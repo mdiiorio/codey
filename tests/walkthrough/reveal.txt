@@ -1,0 +1,19 @@
+# ⌘J selects the open file in the shown list and gives the list the keys.
+wait 1
+key cmd-o
+type guide
+key enter
+wait 0.5
+key cmd-1
+shot opened
+# Select docs and close it, then give the file the keys.
+key p
+key h
+shot moved
+key escape
+shot file
+key cmd-j
+shot revealed
+# The tree has the keys: k moves the selection.
+key k
+shot after_k
