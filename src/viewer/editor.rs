@@ -23,6 +23,8 @@ pub(super) fn new_editor<V>(
             .gutter_order([GutterColumn::FoldIcons, GutterColumn::Decorations, GutterColumn::LineNumbers])
             .gutter_decorations_width(px(CHANGE_MARK_WIDTH))
             .tab_size(TabSize { tab_size: 4, hard_tabs: false });
+        // Before the editor element installs gpui-component's own.
+        state.set_highlighter_factory(highlight::highlighter_factory(), cx);
         if let Some(lang) = language {
             state = state.language(lang);
         }

@@ -10,6 +10,7 @@
 //! - `terminal`: the terminal tab beside the file;
 //! - `find_in_files`: the Find in Files panel (⇧⌘F);
 //! - `image_view`: an image file, shown in place of the editor;
+//! - `highlight`: the editors' syntax highlighter, which never drops an injected language;
 //! - `dir_view`: a window's root view, with `dir_view::jumps` for quick open,
 //!   symbols, definitions and history.
 //!
@@ -57,6 +58,7 @@ mod dir_view;
 mod editor;
 mod file_pane;
 mod find_in_files;
+mod highlight;
 mod image_view;
 mod keys;
 mod terminal;

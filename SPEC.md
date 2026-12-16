@@ -139,6 +139,10 @@ Make, CMake and Ruby were added beyond the original list so that the listed file
 
 Keep the mapping, including the `--lang` names, in the one `LANGUAGES` table in `language.rs`. Adding a language is a one-line change there plus the matching `tree-sitter-<lang>` feature in Cargo.toml.
 
+### Highlighting in the background
+
+A file is highlighted on the main thread only if that takes under 2 ms; otherwise its old highlighting stays until a parse off the main thread finishes, which then replaces it whole. That parse has no time limit, including for injected languages: gpui-component's own adapter gives each injected layer 20 ms and drops one that runs over, and Markdown's inline layer (bold, italics, code spans, links) is one layer over the whole document, so from about 30 KB of Markdown it lost all of them. `viewer/highlight.rs` installs codey's adapter in every editor; the editors are read-only, so each change of text is parsed in full rather than incrementally. gpui-component still caps the inline layer at 512 KB of text, so in a larger Markdown file the rest has no inline styles. In a release build the background parse of 213K lines of Rust takes about 760 ms (the same as before: Rust has no inline layer), of 1 MB of Markdown about 410 ms (150 ms before, when the inline layer was dropped) and of 10 MB about 1.6 s (1.3 s); styling one screen of either stays under about 1 ms.
+
 ### Large-file cutoff
 
 Above **10 MB or 500K lines**, show the file as plain text even if a language was detected. This keeps launch time and memory within the targets. Note it in the status bar (`highlighting off (large file)`). Keep both thresholds as constants in `language.rs` or `file.rs`.
@@ -365,6 +369,7 @@ codey/
     │   ├── diff_pane.rs  # DiffPane: two linked editors, padded level
     │   ├── find_in_files.rs  # FindPanel: Find in Files' field, matching lines and the selected one's file
     │   ├── image_view.rs     # ShownImage: an image file decoded off the main thread, drawn in place of the editor
+    │   ├── highlight.rs  # the editors' syntax highlighter: a full parse off the main thread, injected languages never dropped
     │   ├── terminal.rs   # TerminalView: the shell on a pty (alacritty_terminal), its rows painted, keys to bytes
     │   ├── dir_view.rs   # DirView: the tree beside a FilePane or the terminal, its lists, opening files, the watcher
     │   └── dir_view/jumps.rs  # quick open, Go to Symbol, definitions, back/forward, Ctrl+Tab
