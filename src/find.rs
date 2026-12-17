@@ -213,7 +213,13 @@ mod tests {
         for query in ["boutmustbemapped", "tick", "zzzqqq"] {
             let start = std::time::Instant::now();
             let found = search(dir, &files, query, &AtomicBool::new(false));
-            eprintln!("{query}: {} files, {} matches (truncated {}) in {:?}", files.len(), found.matches.len(), found.truncated, start.elapsed());
+            eprintln!(
+                "{query}: {} files, {} matches (truncated {}) in {:?}",
+                files.len(),
+                found.matches.len(),
+                found.truncated,
+                start.elapsed()
+            );
         }
     }
 

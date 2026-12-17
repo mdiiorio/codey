@@ -10,7 +10,11 @@ pub(super) enum DiffPlace {
     /// The working-tree side's cursor on `line` (0-based) at `column`, with
     /// that line `from_top` rows below the top of the view, as it was in the
     /// editor.
-    Line { line: usize, column: u32, from_top: f64 },
+    Line {
+        line: usize,
+        column: u32,
+        from_top: f64,
+    },
 }
 
 /// The right side of the window: the file's editor or, while ⌘D has it on
@@ -201,11 +205,8 @@ impl FilePane {
             // A deleted file's editor shows the `HEAD` side, whose lines the
             // (empty) working-tree side doesn't have: start at the change.
             let deleted = self.file.as_ref().is_some_and(|f| f.deleted);
-            let at = if deleted {
-                DiffPlace::FirstChange
-            } else {
-                DiffPlace::Line { line: pos.line as usize, column: pos.character, from_top }
-            };
+            let at =
+                if deleted { DiffPlace::FirstChange } else { DiffPlace::Line { line: pos.line as usize, column: pos.character, from_top } };
             self.refresh_diff(at, window, cx);
         }
         // The hidden side can't keep the keys.

@@ -333,9 +333,7 @@ async fn open_incoming(incoming: handoff::Incoming, frame: Option<state::Frame>,
             }
         },
     };
-    let existing = cx.update(|cx| {
-        cx.global::<Windows>().open.iter().find(|w| w.root == request.dir).map(|w| (w.handle, w.view.clone()))
-    });
+    let existing = cx.update(|cx| cx.global::<Windows>().open.iter().find(|w| w.root == request.dir).map(|w| (w.handle, w.view.clone())));
     if let Some((handle, view)) = existing {
         let _ = cx.update(|cx| {
             cx.activate(true);
@@ -387,12 +385,7 @@ const CASCADE: f32 = 22.;
 /// Open a directory window at `frame`, or where its kind's saved frame says
 /// (moved a little when other windows are open). Either is used only if it
 /// still fits on a connected display.
-fn open_dir_window(
-    config: DirConfig,
-    frame: Option<state::Frame>,
-    hidden: bool,
-    cx: &mut App,
-) -> anyhow::Result<AnyWindowHandle> {
+fn open_dir_window(config: DirConfig, frame: Option<state::Frame>, hidden: bool, cx: &mut App) -> anyhow::Result<AnyWindowHandle> {
     let title = config.title.clone();
     let (kind, window_size) = match &config.start {
         Some(Start { diff: true, .. }) => ("diff", DIFF_WINDOW),
@@ -408,7 +401,8 @@ fn open_dir_window(
     };
     let (mut bounds, display_id) = window_bounds(&frames, kind, window_size, cx);
     let others = cx.global::<Windows>().open.len();
-    if others > 0 && !own
+    if others > 0
+        && !own
         && let WindowBounds::Windowed(b) = &mut bounds
     {
         let step = px(CASCADE * (others % 8) as f32);
@@ -419,10 +413,7 @@ fn open_dir_window(
         window_bounds: Some(bounds),
         display_id,
         window_min_size: Some(size(px(400.), px(300.))),
-        titlebar: Some(TitlebarOptions {
-            title: Some(title.into()),
-            ..Default::default()
-        }),
+        titlebar: Some(TitlebarOptions { title: Some(title.into()), ..Default::default() }),
         show: !hidden,
         focus: !hidden,
         ..Default::default()
@@ -446,15 +437,7 @@ fn open_dir_window(
     })?;
     let frame = handle.update(cx, |_, window, cx| current_frame(window, cx)).ok();
     let tree = view.read(cx).split.clone();
-    cx.global_mut::<Windows>().open.push(OpenWindow {
-        id: handle.window_id(),
-        handle,
-        root,
-        kind,
-        frame,
-        tree,
-        view: view.downgrade(),
-    });
+    cx.global_mut::<Windows>().open.push(OpenWindow { id: handle.window_id(), handle, root, kind, frame, tree, view: view.downgrade() });
     save_session(cx);
     Ok(handle)
 }

@@ -186,8 +186,7 @@ impl DiffPane {
             editor.update(cx, |state, cx| state.create_line_decorations_collection(empty, cx))
         });
 
-        let inline = [&old, &new]
-            .map(|editor| editor.update(cx, |state, cx| state.create_range_decorations_collection(Vec::new(), cx)));
+        let inline = [&old, &new].map(|editor| editor.update(cx, |state, cx| state.create_range_decorations_collection(Vec::new(), cx)));
         let blocks = [BlockCursor::new(&old, cx), BlockCursor::new(&new, cx)];
         let search = [SearchMatches::new(&old, cx), SearchMatches::new(&new, cx)];
         let mut subscriptions = Vec::new();
@@ -225,10 +224,8 @@ impl DiffPane {
         let DiffPage { status, old_label, new_label, language, old_text, new_text, mut alignment } = page;
         self.labels = [old_label.into(), new_label.into()];
         self.status = status.into();
-        let sides = [
-            (old_text, std::mem::take(&mut alignment.old), Kind::Removed),
-            (new_text, std::mem::take(&mut alignment.new), Kind::Added),
-        ];
+        let sides =
+            [(old_text, std::mem::take(&mut alignment.old), Kind::Removed), (new_text, std::mem::take(&mut alignment.new), Kind::Added)];
         self.alignment = Rc::new(alignment);
         let wrap = language::soft_wraps(language);
         self.wrap = wrap;
@@ -425,11 +422,8 @@ impl DiffPane {
             (-top * line_height).clamp(lowest, 0.0)
         };
         let offsets = hunk_rows.iter().map(offset_for).enumerate();
-        let target = if forward {
-            offsets.clone().find(|&(_, y)| y < current - 0.5)
-        } else {
-            offsets.rev().find(|&(_, y)| y > current + 0.5)
-        };
+        let target =
+            if forward { offsets.clone().find(|&(_, y)| y < current - 0.5) } else { offsets.rev().find(|&(_, y)| y > current + 0.5) };
         let Some((hunk, y)) = target else { return false };
         for (i, editor) in self.editors.iter().enumerate() {
             // Immediately, and recorded, so the scroll sync sees nothing to copy.

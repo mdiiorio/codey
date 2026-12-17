@@ -17,9 +17,9 @@ mod state;
 mod symbols;
 mod vi;
 mod viewer;
-mod watch;
 #[cfg(feature = "walkthrough")]
 mod walkthrough;
+mod watch;
 
 use std::ffi::OsString;
 use std::io::IsTerminal as _;
@@ -154,9 +154,7 @@ fn log_panics() {
         use std::io::Write as _;
         let _ = std::fs::create_dir_all(&dir);
         if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("panic.log")) {
-            let secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
+            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
             let thread = std::thread::current();
             let _ = writeln!(
                 log,
@@ -212,9 +210,12 @@ fn resolve_target(arg: &Path, exists: impl Fn(&Path) -> bool) -> Target {
     if !exists(arg)
         && let Some(s) = arg.to_str()
         && let Some((head, tail)) = s.rsplit_once(':')
-        && !head.is_empty() && !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit())
+        && !head.is_empty()
+        && !tail.is_empty()
+        && tail.bytes().all(|b| b.is_ascii_digit())
         && let Ok(n) = tail.parse::<u32>()
-        && n > 0 && exists(Path::new(head))
+        && n > 0
+        && exists(Path::new(head))
     {
         return Target { path: PathBuf::from(head), line: Some(n) };
     }
@@ -236,36 +237,24 @@ mod tests {
     #[test]
     fn path_line_when_only_prefix_exists() {
         let exists = |p: &Path| p == Path::new("src/main.rs");
-        assert_eq!(
-            resolve_target(Path::new("src/main.rs:40"), exists),
-            Target { path: "src/main.rs".into(), line: Some(40) }
-        );
+        assert_eq!(resolve_target(Path::new("src/main.rs:40"), exists), Target { path: "src/main.rs".into(), line: Some(40) });
     }
 
     #[test]
     fn path_line_not_applied_when_prefix_missing() {
-        assert_eq!(
-            resolve_target(Path::new("nope.rs:40"), |_| false),
-            Target { path: "nope.rs:40".into(), line: None }
-        );
+        assert_eq!(resolve_target(Path::new("nope.rs:40"), |_| false), Target { path: "nope.rs:40".into(), line: None });
     }
 
     #[test]
     fn real_filename_with_colon_wins() {
         let exists = |p: &Path| p == Path::new("weird:12") || p == Path::new("weird");
-        assert_eq!(
-            resolve_target(Path::new("weird:12"), exists),
-            Target { path: "weird:12".into(), line: None }
-        );
+        assert_eq!(resolve_target(Path::new("weird:12"), exists), Target { path: "weird:12".into(), line: None });
     }
 
     #[test]
     fn non_numeric_suffix_is_a_path() {
         let exists = |p: &Path| p == Path::new("C");
-        assert_eq!(
-            resolve_target(Path::new("C:foo"), exists),
-            Target { path: "C:foo".into(), line: None }
-        );
+        assert_eq!(resolve_target(Path::new("C:foo"), exists), Target { path: "C:foo".into(), line: None });
     }
 
     #[test]

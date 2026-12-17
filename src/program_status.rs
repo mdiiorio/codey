@@ -420,7 +420,10 @@ mod tests {
     #[test]
     fn parses_fields_and_ignores_bad_ones() {
         let Some(Signal::Report(r)) = parse(b"state=working:progress=40:app=claude:id=a/b:title=Q2xhdWRl:bogus=1:x") else { panic!() };
-        assert_eq!((r.state, r.progress, r.app.as_deref(), r.id.as_deref(), r.title.as_deref()), (Some(State::Working), Some(40), Some("claude"), Some("a/b"), Some("Claude")));
+        assert_eq!(
+            (r.state, r.progress, r.app.as_deref(), r.id.as_deref(), r.title.as_deref()),
+            (Some(State::Working), Some(40), Some("claude"), Some("a/b"), Some("Claude"))
+        );
         assert_eq!(parse(b"progress=10"), None);
         assert_eq!(parse(b"state=sleeping"), None);
         let Some(Signal::Report(r)) = parse(b"state=done:progress=101:kind=question:id=a//b") else { panic!() };

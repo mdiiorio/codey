@@ -7,6 +7,7 @@ codey is a read-only native source viewer built on GPUI. `SPEC.md` is the source
 - Rust comes from rustup (`~/.cargo/bin`). A non-login shell may not have it on PATH: run `. "$HOME/.cargo/env"` first.
 - `cargo test`: unit tests for the GPUI-free modules and the CLI parsing in `main.rs`, plus `tests/cli.rs`, which runs the binary for errors reported before a window opens.
 - `cargo test --features walkthrough`: also runs `tests/walkthrough.rs`, which drives the real binary and takes screenshots (macOS, needs a logged-in desktop session; about 5 seconds).
+- `cargo fmt` before committing; `rustfmt.toml` sets the house style (140 columns, short bodies kept on one line).
 - `cargo build --release`. The first build compiles all of GPUI and takes several minutes. Run it in the background.
 - `scripts/bundle.sh` builds `target/release/Codey.app`; `--install` puts it in `/Applications` and links `codey` to it (ask before installing). Inside the bundle `codey` hands requests to the running app; a cargo-built binary and `--script` runs open their own window, so tests and `cargo run` never touch the installed app.
 

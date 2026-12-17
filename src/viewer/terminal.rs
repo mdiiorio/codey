@@ -385,7 +385,10 @@ impl TerminalView {
     }
 
     fn set_title(&mut self, title: Option<&str>, cx: &mut Context<Self>) {
-        let title = title.map(|t| t.chars().filter(|c| !c.is_control()).collect::<String>()).filter(|t| !t.trim().is_empty()).map(SharedString::from);
+        let title = title
+            .map(|t| t.chars().filter(|c| !c.is_control()).collect::<String>())
+            .filter(|t| !t.trim().is_empty())
+            .map(SharedString::from);
         if title != self.title {
             self.title = title;
             cx.emit(StatusChanged);
@@ -779,11 +782,8 @@ impl TerminalView {
             return;
         }
         let text = text.replace("\r\n", "\r").replace('\n', "\r");
-        let bytes = if self.mode().contains(TermMode::BRACKETED_PASTE) {
-            format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', ""))
-        } else {
-            text
-        };
+        let bytes =
+            if self.mode().contains(TermMode::BRACKETED_PASTE) { format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', "")) } else { text };
         self.write(bytes.into_bytes());
     }
 
@@ -1240,10 +1240,7 @@ fn paint_bar(term: &Term<Listener>, bar: Bounds<Pixels>, dragging: bool, window:
     let white: Hsla = rgb(0xffffff).into();
     window.paint_quad(fill(bar, white.opacity(0.04)));
     let inset = px(3.);
-    let thumb = Bounds::new(
-        point(bar.origin.x + inset, bar.origin.y + top),
-        size((bar.size.width - inset * 2.).max(px(2.)), height),
-    );
+    let thumb = Bounds::new(point(bar.origin.x + inset, bar.origin.y + top), size((bar.size.width - inset * 2.).max(px(2.)), height));
     window.paint_quad(fill(thumb, white.opacity(if dragging { 0.5 } else { 0.3 })).corner_radii(px(3.)));
 }
 
@@ -1341,9 +1338,8 @@ fn key_bytes(keystroke: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
             format!("\x1b[{c}").into_bytes()
         }
     };
-    let tilde = |n: u8| -> Vec<u8> {
-        if param > 1 { format!("\x1b[{n};{param}~").into_bytes() } else { format!("\x1b[{n}~").into_bytes() }
-    };
+    let tilde =
+        |n: u8| -> Vec<u8> { if param > 1 { format!("\x1b[{n};{param}~").into_bytes() } else { format!("\x1b[{n}~").into_bytes() } };
     let bytes = match keystroke.key.as_str() {
         "enter" => {
             if m.shift || m.alt {
@@ -1362,7 +1358,13 @@ fn key_bytes(keystroke: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
             }
         }
         "escape" => b"\x1b".to_vec(),
-        "tab" => if m.shift { b"\x1b[Z".to_vec() } else { b"\t".to_vec() },
+        "tab" => {
+            if m.shift {
+                b"\x1b[Z".to_vec()
+            } else {
+                b"\t".to_vec()
+            }
+        }
         "up" => cursor('A'),
         "down" => cursor('B'),
         "right" => cursor('C'),

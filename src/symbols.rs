@@ -73,10 +73,7 @@ impl Kind {
 
     /// A function directly inside one of these is a method.
     fn holds_methods(self) -> bool {
-        matches!(
-            self,
-            Kind::Class | Kind::Struct | Kind::Enum | Kind::Union | Kind::Interface | Kind::Trait | Kind::Impl | Kind::Extension
-        )
+        matches!(self, Kind::Class | Kind::Struct | Kind::Enum | Kind::Union | Kind::Interface | Kind::Trait | Kind::Impl | Kind::Extension)
     }
 }
 
@@ -435,7 +432,8 @@ fn extent(def: Node, name: Node, kind: Kind) -> RangeInclusive<u32> {
 /// capitals and an underscore. A real function named that way (`IO()`) is
 /// left out too.
 fn macro_like(name: &str) -> bool {
-    let caps = |s: &str| s.chars().any(|c| c.is_ascii_uppercase()) && s.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+    let caps =
+        |s: &str| s.chars().any(|c| c.is_ascii_uppercase()) && s.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
     caps(name) || name.split_once('_').is_some_and(|(first, _)| first.len() >= 2 && caps(first))
 }
 
@@ -470,7 +468,13 @@ fn kind(what: &str, node: Node, name: Node, text: &str) -> Kind {
             },
             _ => Kind::Class,
         },
-        "interface" => if node.kind() == "trait_item" { Kind::Trait } else { Kind::Interface },
+        "interface" => {
+            if node.kind() == "trait_item" {
+                Kind::Trait
+            } else {
+                Kind::Interface
+            }
+        }
         "module" => Kind::Module,
         "macro" => Kind::Macro,
         "type" => match node.kind() {
@@ -623,15 +627,9 @@ function main() {}
 const go = () => {};
 ";
         let found = outline("typescript", src);
-        for want in [
-            "interface Shape @0",
-            "enum Color @1",
-            "type Id @2",
-            "class Square @3",
-            "method area @4 [Square]",
-            "fn main @6",
-            "fn go @7",
-        ] {
+        for want in
+            ["interface Shape @0", "enum Color @1", "type Id @2", "class Square @3", "method area @4 [Square]", "fn main @6", "fn go @7"]
+        {
             assert!(found.iter().any(|f| f == want), "{want} not in {found:#?}");
         }
         assert_eq!(outline("tsx", "function App() { return <div/> }"), ["fn App @0"]);
@@ -652,10 +650,7 @@ type Shape interface { Area() int }
 func (p Point) Area() int { return 0 }
 func main() {}
 ";
-        assert_eq!(
-            outline("go", src),
-            ["struct Point @1", "interface Shape @2", "method Area @3", "fn main @4"]
-        );
+        assert_eq!(outline("go", src), ["struct Point @1", "interface Shape @2", "method Area @3", "fn main @4"]);
     }
 
     #[test]
@@ -731,7 +726,16 @@ public:
         assert!(found.iter().any(|f| f == "method Fire @8 [AUnit]"), "{found:#?}");
         assert!(found.iter().any(|f| f == "method GetHP @12 [AUnit]"), "{found:#?}");
         assert!(found.iter().any(|f| f == "field Health @11 [AUnit]"), "{found:#?}");
-        for gone in ["AOther", "FOther", "GENERATED_BODY", "UFUNCTION", "UPROPERTY", "DECLARE_MULTICAST_DELEGATE_OneParam", "Transient", "BlueprintCallable"] {
+        for gone in [
+            "AOther",
+            "FOther",
+            "GENERATED_BODY",
+            "UFUNCTION",
+            "UPROPERTY",
+            "DECLARE_MULTICAST_DELEGATE_OneParam",
+            "Transient",
+            "BlueprintCallable",
+        ] {
             assert!(!found.iter().any(|f| f.contains(&format!(" {gone} "))), "{gone} listed: {found:#?}");
         }
         assert!(macro_like("UPROPERTY") && macro_like("DECLARE_DELEGATE_OneParam") && macro_like("IO"));
@@ -769,7 +773,10 @@ class Panel {
                 "method Apply @9 [Panel]",
             ]
         );
-        assert_eq!(outline("c", "struct point { int x; int *next; };\n"), ["struct point @0", "field x @0 [point]", "field next @0 [point]"]);
+        assert_eq!(
+            outline("c", "struct point { int x; int *next; };\n"),
+            ["struct point @0", "field x @0 [point]", "field next @0 [point]"]
+        );
     }
 
     /// The breadcrumb for each 0-based line of `text`.
@@ -789,7 +796,10 @@ impl Viewer {
 }
 fn main() {}
 ";
-        assert_eq!(crumbs("rust", rust), ["", "impl Viewer", "impl Viewer › open", "impl Viewer › open", "impl Viewer › open", "impl Viewer", "main"]);
+        assert_eq!(
+            crumbs("rust", rust),
+            ["", "impl Viewer", "impl Viewer › open", "impl Viewer › open", "impl Viewer › open", "impl Viewer", "main"]
+        );
 
         // C++ captures the declarator; the body counts too. An out-of-line
         // method is scoped by its qualifier.
@@ -803,7 +813,10 @@ void Unit::Tick()
   Hp--;
 }
 ";
-        assert_eq!(crumbs("cpp", cpp), ["Unit", "Unit › Hp", "Unit › Tick", "Unit", "Unit › Tick", "Unit › Tick", "Unit › Tick", "Unit › Tick"]);
+        assert_eq!(
+            crumbs("cpp", cpp),
+            ["Unit", "Unit › Hp", "Unit › Tick", "Unit", "Unit › Tick", "Unit › Tick", "Unit › Tick", "Unit › Tick"]
+        );
 
         // Swift's class pattern spans the class; each method covers its own lines.
         let swift = "\
@@ -829,13 +842,7 @@ class Box {
         let src = "# Title\n\nText.\n\n## Part one\n\n### Detail\n\n## Part two\n\nSetext\n------\n";
         assert_eq!(
             outline("markdown", src),
-            [
-                "h1 Title @0",
-                "h2 Part one @4 [Title]",
-                "h3 Detail @6 [Title › Part one]",
-                "h2 Part two @8 [Title]",
-                "h2 Setext @10 [Title]",
-            ]
+            ["h1 Title @0", "h2 Part one @4 [Title]", "h3 Detail @6 [Title › Part one]", "h2 Part two @8 [Title]", "h2 Setext @10 [Title]",]
         );
     }
 

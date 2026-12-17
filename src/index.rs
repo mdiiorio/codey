@@ -90,13 +90,9 @@ impl Index {
             slots[i] = Some((files[i].clone(), Arc::new(found)));
         }
 
-        let files: Vec<(String, Arc<FileSymbols>)> =
-            slots.into_iter().flatten().filter(|(_, f)| !f.symbols.is_empty()).collect();
-        let all = files
-            .iter()
-            .enumerate()
-            .flat_map(|(f, (_, found))| (0..found.symbols.len()).map(move |s| (f as u32, s as u32)))
-            .collect();
+        let files: Vec<(String, Arc<FileSymbols>)> = slots.into_iter().flatten().filter(|(_, f)| !f.symbols.is_empty()).collect();
+        let all =
+            files.iter().enumerate().flat_map(|(f, (_, found))| (0..found.symbols.len()).map(move |s| (f as u32, s as u32))).collect();
         Index { files, all }
     }
 
@@ -214,8 +210,7 @@ mod tests {
         write(&dir, "notes.txt", "fn not_code() {}\n");
         write(&dir, "data.json", "{}\n");
         write(&dir, "empty.rs", "// nothing\n");
-        let files: Vec<String> =
-            ["include/c.h", "src/a.rs", "notes.txt", "data.json", "empty.rs", "gone.rs"].map(String::from).to_vec();
+        let files: Vec<String> = ["include/c.h", "src/a.rs", "notes.txt", "data.json", "empty.rs", "gone.rs"].map(String::from).to_vec();
         let index = Index::default().refresh(&dir, &files);
         assert_eq!(names(&index), ["include/c.h:Gamma", "include/c.h:delta", "src/a.rs:alpha", "src/a.rs:Beta"]);
         assert_eq!(index.file_count(), 2);

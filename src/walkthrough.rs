@@ -28,8 +28,8 @@ use std::time::{Duration, Instant};
 
 // Not a glob: with test-support on, GPUI exports a `test` macro that would shadow `#[test]`.
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, AsyncApp, Keystroke, Modifiers, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PlatformInput, point, px,
+    AnyWindowHandle, App, AppContext as _, AsyncApp, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PlatformInput, point, px,
 };
 
 /// Most frames `shot` draws while waiting for the window to settle.
@@ -191,18 +191,15 @@ async fn run(command: &Command, out_dir: &Path, window: AnyWindowHandle, cx: &mu
         }
         Command::Key(keystroke) => {
             let keystroke = keystroke.clone();
-            let handled = cx
-                .update_window(window, |_, window, cx| window.dispatch_keystroke(keystroke, cx))
-                .map_err(|e| e.to_string())?;
+            let handled = cx.update_window(window, |_, window, cx| window.dispatch_keystroke(keystroke, cx)).map_err(|e| e.to_string())?;
             Ok(if handled { String::new() } else { "(not handled)".to_string() })
         }
         Command::Type(keystrokes) => {
             let mut unhandled = 0;
             for keystroke in keystrokes {
                 let keystroke = keystroke.clone();
-                let handled = cx
-                    .update_window(window, |_, window, cx| window.dispatch_keystroke(keystroke, cx))
-                    .map_err(|e| e.to_string())?;
+                let handled =
+                    cx.update_window(window, |_, window, cx| window.dispatch_keystroke(keystroke, cx)).map_err(|e| e.to_string())?;
                 unhandled += usize::from(!handled);
             }
             Ok(if unhandled == 0 { String::new() } else { format!("({unhandled} not handled)") })
@@ -223,13 +220,7 @@ async fn run(command: &Command, out_dir: &Path, window: AnyWindowHandle, cx: &mu
             cx.update_window(window, |_, window, cx| {
                 let events = [
                     PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers }),
-                    PlatformInput::MouseDown(MouseDownEvent {
-                        button,
-                        position,
-                        modifiers,
-                        click_count: 1,
-                        first_mouse: false,
-                    }),
+                    PlatformInput::MouseDown(MouseDownEvent { button, position, modifiers, click_count: 1, first_mouse: false }),
                     PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count: 1 }),
                 ];
                 for event in events {
@@ -265,17 +256,15 @@ async fn run(command: &Command, out_dir: &Path, window: AnyWindowHandle, cx: &mu
         }
         Command::Shot(name) => {
             draw_frames(window, cx).await?;
-            let (image, viewport) = cx
-                .update_window(window, |_, window, _| (window.render_to_image(), window.viewport_size()))
-                .map_err(|e| e.to_string())?;
+            let (image, viewport) =
+                cx.update_window(window, |_, window, _| (window.render_to_image(), window.viewport_size())).map_err(|e| e.to_string())?;
             let mut image = image.map_err(|e| e.to_string())?;
             // The scene is drawn at 1x (see `draw_frames`), but the image is the
             // size of the window's drawable, which is 2x on a Retina display.
             // The frame fills its top left corner.
             let (width, height) = (f32::from(viewport.width).round() as u32, f32::from(viewport.height).round() as u32);
             if image.width() > width || image.height() > height {
-                image = image::imageops::crop_imm(&image, 0, 0, width.min(image.width()), height.min(image.height()))
-                    .to_image();
+                image = image::imageops::crop_imm(&image, 0, 0, width.min(image.width()), height.min(image.height())).to_image();
             }
             let path = out_dir.join(format!("{name}.png"));
             image.save(&path).map_err(|e| e.to_string())?;
@@ -320,7 +309,11 @@ async fn draw_frames(window: AnyWindowHandle, cx: &mut AsyncApp) -> Result<(), S
 
 /// ⌘ on macOS, Ctrl elsewhere, as GPUI's `Modifiers::secondary` reads it.
 fn secondary() -> Modifiers {
-    if cfg!(target_os = "macos") { Modifiers { platform: true, ..Modifiers::default() } } else { Modifiers { control: true, ..Modifiers::default() } }
+    if cfg!(target_os = "macos") {
+        Modifiers { platform: true, ..Modifiers::default() }
+    } else {
+        Modifiers { control: true, ..Modifiers::default() }
+    }
 }
 
 #[cfg(test)]

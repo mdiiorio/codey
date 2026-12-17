@@ -156,8 +156,7 @@ pub fn find_all(text: &str, pattern: &Pattern) -> Vec<std::ops::Range<usize>> {
         .map(|(i, m)| i..i + m.len())
         .filter(|r| {
             !pattern.whole_word
-                || (!text[..r.start].chars().next_back().is_some_and(is_keyword)
-                    && !text[r.end..].chars().next().is_some_and(is_keyword))
+                || (!text[..r.start].chars().next_back().is_some_and(is_keyword) && !text[r.end..].chars().next().is_some_and(is_keyword))
         })
         .collect()
 }

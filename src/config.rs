@@ -4,8 +4,8 @@
 
 use std::sync::Arc;
 
-use crate::dir::{self, DirError};
 use crate::diff;
+use crate::dir::{self, DirError};
 use crate::file::LoadError;
 use crate::git::GitError;
 
@@ -45,12 +45,7 @@ impl ViewerConfig {
         if let Some(image) = &self.image {
             return image.status();
         }
-        let mut status = format!(
-            "{} · {} {}",
-            self.language_display,
-            self.line_count,
-            if self.line_count == 1 { "line" } else { "lines" }
-        );
+        let mut status = format!("{} · {} {}", self.language_display, self.line_count, if self.line_count == 1 { "line" } else { "lines" });
         status.push_str(if self.lossy { " · UTF-8 (lossy)" } else { " · UTF-8" });
         if self.highlighting_off {
             status.push_str(" · highlighting off (large file)");

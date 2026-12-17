@@ -7,12 +7,7 @@ use super::*;
 pub(super) const LINE_CONTEXT_ABOVE: u32 = 3;
 
 /// A read-only editor state with codey's settings.
-pub(super) fn new_editor<V>(
-    text: String,
-    language: Option<&'static str>,
-    window: &mut Window,
-    cx: &mut Context<V>,
-) -> Entity<EditorState> {
+pub(super) fn new_editor<V>(text: String, language: Option<&'static str>, window: &mut Window, cx: &mut Context<V>) -> Entity<EditorState> {
     cx.new(|cx| {
         let mut state = EditorState::new(window, cx)
             .line_number(true)
@@ -79,10 +74,7 @@ impl ChangeMarks {
             }
             None => {
                 self.shown = Some(editor.update(cx, |state, cx| {
-                    (
-                        state.create_gutter_decorations_collection(gutter, cx),
-                        state.create_overview_ruler_decorations_collection(ruler, cx),
-                    )
+                    (state.create_gutter_decorations_collection(gutter, cx), state.create_overview_ruler_decorations_collection(ruler, cx))
                 }));
             }
         }

@@ -7,9 +7,9 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::config::{self, DirConfig, ViewerConfig};
 use crate::file::{self, LoadError, LoadedFile};
 use crate::handoff::Request;
-use crate::config::{self, DirConfig, ViewerConfig};
 use crate::{diff, dir, git, language};
 
 /// A message for stderr, and the exit code to go with it.
@@ -294,11 +294,7 @@ fn tildify(path: &Path) -> String {
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
         && let Ok(rest) = path.strip_prefix(&home)
     {
-        return if rest.as_os_str().is_empty() {
-            "~".into()
-        } else {
-            format!("~/{}", rest.display())
-        };
+        return if rest.as_os_str().is_empty() { "~".into() } else { format!("~/{}", rest.display()) };
     }
     path.display().to_string()
 }
@@ -314,7 +310,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         std::fs::write(tmp.join("b.bin"), b"\0\x01").unwrap();
-        let request = |dir: &Path, file: Option<&str>| Request { dir: dir.to_path_buf(), file: file.map(String::from), line: None, diff: false, lang: None };
+        let request = |dir: &Path, file: Option<&str>| Request {
+            dir: dir.to_path_buf(),
+            file: file.map(String::from),
+            line: None,
+            diff: false,
+            lang: None,
+        };
 
         let missing = tmp.join("missing");
         let err = dir_config(request(&missing, None), None).err().unwrap();

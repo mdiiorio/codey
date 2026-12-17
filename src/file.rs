@@ -81,11 +81,7 @@ fn image_format_name(format: image::ImageFormat) -> Option<&'static str> {
 
 impl LoadedFile {
     pub fn line_count(&self) -> usize {
-        if self.text.is_empty() {
-            1
-        } else {
-            self.text.lines().count() + usize::from(self.text.ends_with('\n'))
-        }
+        if self.text.is_empty() { 1 } else { self.text.lines().count() + usize::from(self.text.ends_with('\n')) }
     }
 
     pub fn first_line(&self) -> &str {
@@ -206,10 +202,7 @@ fn image_file(path: &Path, head: &[u8], bytes: u64) -> Result<Option<ImageFile>,
 /// Read everything, failing once past `MAX_BYTES`.
 fn read_limited(reader: impl Read) -> Result<Vec<u8>, LoadError> {
     let mut bytes = Vec::new();
-    reader
-        .take(MAX_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(LoadError::File)?;
+    reader.take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(LoadError::File)?;
     if bytes.len() as u64 > MAX_BYTES {
         return Err(LoadError::TooLarge);
     }

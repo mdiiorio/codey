@@ -320,11 +320,21 @@ impl Render for QuickOpen {
 
 /// What the panel lists.
 enum Source {
-    Files { files: Rc<Vec<String>>, recent: Vec<SharedString> },
-    Symbols { symbols: Symbols, cursor_line: u32 },
+    Files {
+        files: Rc<Vec<String>>,
+        recent: Vec<SharedString>,
+    },
+    Symbols {
+        symbols: Symbols,
+        cursor_line: u32,
+    },
     /// The repository's symbols, `None` while first read. With `candidates`,
     /// only those: the definitions of `name`.
-    Repository { index: Option<Arc<Index>>, candidates: Option<Vec<usize>>, name: SharedString },
+    Repository {
+        index: Option<Arc<Index>>,
+        candidates: Option<Vec<usize>>,
+        name: SharedString,
+    },
     /// Scripts to run, listed as they are, with no field.
     Scripts(Vec<SharedString>),
 }
@@ -409,10 +419,7 @@ impl Rows {
                 // The names are all the same: match the paths, so typing part
                 // of one picks it.
                 let paths: Vec<String> = candidates.iter().map(|&i| index.hit(i).path.to_string()).collect();
-                fuzzy::search(&paths, query)
-                    .into_iter()
-                    .map(|m| located_row(index.hit(candidates[m.index]), Vec::new()))
-                    .collect()
+                fuzzy::search(&paths, query).into_iter().map(|m| located_row(index.hit(candidates[m.index]), Vec::new())).collect()
             }
             Source::Repository { index: Some(index), candidates: Some(candidates), .. } => {
                 candidates.iter().map(|&i| located_row(index.hit(i), Vec::new())).collect()
@@ -423,9 +430,7 @@ impl Rows {
                 .take(MAX_ROWS)
                 .map(|m| Row::File { path: files[m.index].clone().into(), name_ranges: m.name_ranges })
                 .collect(),
-            Source::Files { recent, .. } => {
-                recent.iter().map(|path| Row::File { path: path.clone(), name_ranges: Vec::new() }).collect()
-            }
+            Source::Files { recent, .. } => recent.iter().map(|path| Row::File { path: path.clone(), name_ranges: Vec::new() }).collect(),
             Source::Symbols { symbols: Symbols::Ready(symbols), .. } if self.searching => {
                 let names: Vec<&str> = symbols.iter().map(|s| s.name.as_str()).collect();
                 fuzzy::search_names(&names, query)
@@ -456,12 +461,14 @@ impl ListDelegate for Rows {
     fn render_item(&mut self, ix: IndexPath, _: &mut Window, cx: &mut Context<ListState<Self>>) -> Option<ListItem> {
         let row = self.rows.get(ix.row)?;
         let theme = cx.theme();
-        let matched = HighlightStyle { color: Some(theme.list_highlight_foreground), font_weight: Some(FontWeight::BOLD), ..Default::default() };
+        let matched =
+            HighlightStyle { color: Some(theme.list_highlight_foreground), font_weight: Some(FontWeight::BOLD), ..Default::default() };
         let muted = theme.muted_foreground;
         let content = match row {
             Row::File { path, name_ranges } => {
                 let (dir, name) = fuzzy::split(path);
-                let name = StyledText::new(SharedString::from(name.to_string())).with_highlights(name_ranges.iter().map(|r| (r.clone(), matched)));
+                let name =
+                    StyledText::new(SharedString::from(name.to_string())).with_highlights(name_ranges.iter().map(|r| (r.clone(), matched)));
                 let dir = (!dir.is_empty()).then(|| div().min_w_0().truncate().text_color(theme.muted_foreground).child(dir.to_string()));
                 h_flex().gap_2().text_size(FONT_SIZE).child(div().flex_none().child(name)).children(dir)
             }

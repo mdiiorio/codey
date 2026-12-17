@@ -189,10 +189,7 @@ impl LineDiff {
 /// Diff `old` against `new` by lines. Bounded by `DIFF_TIMEOUT`, past which
 /// the rest is one change.
 pub fn line_diff(old: &str, new: &str) -> LineDiff {
-    let diff = TextDiff::configure()
-        .algorithm(Algorithm::Myers)
-        .timeout(DIFF_TIMEOUT)
-        .diff_lines(old, new);
+    let diff = TextDiff::configure().algorithm(Algorithm::Myers).timeout(DIFF_TIMEOUT).diff_lines(old, new);
     let mut runs: Vec<Run> = Vec::new();
     for op in diff.ops() {
         let (old_range, new_range) = (op.old_range(), op.new_range());
@@ -395,9 +392,7 @@ fn inline_changes(
     deadline: Instant,
 ) -> Option<(Vec<Range<usize>>, Vec<Range<usize>>)> {
     let (old_text, new_text) = (&old[old_bytes.clone()], &new[new_bytes.clone()]);
-    let solid_tokens = |text| -> Vec<(usize, &str)> {
-        tokens(text).into_iter().filter(|t| !t.1.starts_with([' ', '\t'])).collect()
-    };
+    let solid_tokens = |text| -> Vec<(usize, &str)> { tokens(text).into_iter().filter(|t| !t.1.starts_with([' ', '\t'])).collect() };
     let (ot, nt) = (solid_tokens(old_text), solid_tokens(new_text));
     let (ow, nw): (Vec<&str>, Vec<&str>) = (ot.iter().map(|t| t.1).collect(), nt.iter().map(|t| t.1).collect());
     let ops = capture_diff_slices_deadline(Algorithm::Myers, &ow, &nw, Some(deadline));
@@ -568,7 +563,8 @@ mod tests {
         let mut ni = 0;
         for (o, n) in lo.iter().zip(&ln) {
             if let (Some(o), Some(n)) = (o, n)
-                && !a.old.is_changed(oi) && !a.new.is_changed(ni)
+                && !a.old.is_changed(oi)
+                && !a.new.is_changed(ni)
             {
                 assert_eq!(o, n, "unchanged lines out of step");
             }

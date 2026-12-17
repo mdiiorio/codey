@@ -279,7 +279,9 @@ impl FindPanel {
             let color = cx.theme().warning.opacity(0.35);
             shown
                 .match_indices(&needle)
-                .map(|(at, _)| RangeDecoration::new(start + at..start + at + needle.len()).with_style(RangeDecorationStyle::Fill).with_color(color))
+                .map(|(at, _)| {
+                    RangeDecoration::new(start + at..start + at + needle.len()).with_style(RangeDecorationStyle::Fill).with_color(color)
+                })
                 .collect::<Vec<_>>()
         };
         self.preview_marks.set(ranges, cx);

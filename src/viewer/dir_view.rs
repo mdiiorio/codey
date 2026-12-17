@@ -751,7 +751,9 @@ impl DirView {
             }
         }
         // Switching branches, or a rebase starting or ending, writes `HEAD`.
-        if effect.changed && let Some(git_dir) = this.update(cx, |view, _| view.classifier.git_dir().map(std::path::Path::to_path_buf))? {
+        if effect.changed
+            && let Some(git_dir) = this.update(cx, |view, _| view.classifier.git_dir().map(std::path::Path::to_path_buf))?
+        {
             let branch = cx.background_spawn(async move { git::head_label(&git_dir) }).await;
             this.update(cx, |view, cx| view.set_branch(branch, cx))?;
         }
@@ -1152,9 +1154,8 @@ impl Render for DirView {
                 d.child(Icon::new(icon).small().text_color(cx.theme().muted_foreground))
             });
             let letter = marks.get(entry.item().id.as_ref()).copied();
-            let mark = letter.map(|mark| {
-                div().flex_none().pr_2().text_xs().text_color(cx.theme().muted_foreground).child(mark.to_string())
-            });
+            let mark =
+                letter.map(|mark| div().flex_none().pr_2().text_xs().text_color(cx.theme().muted_foreground).child(mark.to_string()));
             // A deleted file is listed only to be looked at: dimmed and struck through.
             let gone = letter == Some('D');
             let name = div()
@@ -1163,14 +1164,11 @@ impl Render for DirView {
                 .truncate()
                 .when(gone, |d| d.line_through().text_color(cx.theme().muted_foreground))
                 .child(entry.item().label.clone());
-            let row = ListItem::new(ix).h(TREE_ROW_HEIGHT).py_0().pl(TREE_PADDING_LEFT + TREE_INDENT * entry.depth() as f32).child(
-                h_flex()
-                    .gap_1p5()
-                    .text_size(TREE_FONT_SIZE)
-                    .child(marker)
-                    .child(name)
-                    .children(mark),
-            );
+            let row = ListItem::new(ix)
+                .h(TREE_ROW_HEIGHT)
+                .py_0()
+                .pl(TREE_PADDING_LEFT + TREE_INDENT * entry.depth() as f32)
+                .child(h_flex().gap_1p5().text_size(TREE_FONT_SIZE).child(marker).child(name).children(mark));
             if entry.is_folder() {
                 return row;
             }
@@ -1193,9 +1191,11 @@ impl Render for DirView {
             .child(Tab::new().label("Changed").flex_1());
         // The tree is drawn even when a note stands in for an empty list: it holds
         // the keyboard focus, and keys reach this view only through a drawn element.
-        let note = self.changed_note.clone().filter(|_| self.mode == CHANGED_FILES).map(|note| {
-            div().flex_none().p_3().text_sm().text_color(theme.muted_foreground).child(note)
-        });
+        let note = self
+            .changed_note
+            .clone()
+            .filter(|_| self.mode == CHANGED_FILES)
+            .map(|note| div().flex_none().p_3().text_sm().text_color(theme.muted_foreground).child(note));
         let list = v_flex().size_full().children(note).child(div().flex_1().min_h_0().child(rows));
 
         let file = match &self.message {
@@ -1224,7 +1224,8 @@ impl Render for DirView {
             .filter(|_| self.message.is_none())
             .map_or_else(|| "Code".into(), |open| open.rsplit('/').next().unwrap_or(open).to_string().into());
         // The window title a program in the terminal set (OSC 0/2), else "Terminal".
-        let terminal_label: SharedString = self.terminal.as_ref().and_then(|t| t.read(cx).title().cloned()).unwrap_or_else(|| "Terminal".into());
+        let terminal_label: SharedString =
+            self.terminal.as_ref().and_then(|t| t.read(cx).title().cloned()).unwrap_or_else(|| "Terminal".into());
         // A dot after "Terminal" for what a program in it reported (OSC 7501).
         let terminal_mark = self.terminal.as_ref().and_then(|t| t.read(cx).status().map(|r| r.state)).and_then(|state| {
             let theme = cx.theme();
@@ -1348,34 +1349,32 @@ impl Render for DirView {
                     h_resizable("dir-split")
                         .with_state(&self.split)
                         .child(
-                            resizable_panel()
-                                .size(self.tree_width)
-                                .size_range(px(state::TREE_MIN)..px(state::TREE_MAX))
-                                .fixed()
-                                .child(
-                                    v_flex()
-                                        .size_full()
-                                        .bg(theme.sidebar)
-                                        .child(div().flex_none().p_1().child(tabs))
-                                        .child(div().flex_1().min_h_0().child(list)),
-                                ),
+                            resizable_panel().size(self.tree_width).size_range(px(state::TREE_MIN)..px(state::TREE_MAX)).fixed().child(
+                                v_flex()
+                                    .size_full()
+                                    .bg(theme.sidebar)
+                                    .child(div().flex_none().p_1().child(tabs))
+                                    .child(div().flex_1().min_h_0().child(list)),
+                            ),
                         )
-                        .child(resizable_panel().child(
-                            v_flex()
-                                .size_full()
-                                .child(div().flex_none().p_1().child({
-                                    let (measured, view) = (self.editor_tabs_width.clone(), cx.entity().downgrade());
-                                    div().w_full().child(editor_tabs).on_prepaint(move |bounds, window, _| {
-                                        // A new width (a resized window or tree) caps the tabs on the next frame.
-                                        if measured.replace(bounds.size.width) != bounds.size.width {
-                                            window.on_next_frame(move |_, cx| {
-                                                let _ = view.update(cx, |_, cx| cx.notify());
-                                            });
-                                        }
-                                    })
-                                }))
-                                .child(div().flex_1().min_h_0().child(file)),
-                        )),
+                        .child(
+                            resizable_panel().child(
+                                v_flex()
+                                    .size_full()
+                                    .child(div().flex_none().p_1().child({
+                                        let (measured, view) = (self.editor_tabs_width.clone(), cx.entity().downgrade());
+                                        div().w_full().child(editor_tabs).on_prepaint(move |bounds, window, _| {
+                                            // A new width (a resized window or tree) caps the tabs on the next frame.
+                                            if measured.replace(bounds.size.width) != bounds.size.width {
+                                                window.on_next_frame(move |_, cx| {
+                                                    let _ = view.update(cx, |_, cx| cx.notify());
+                                                });
+                                            }
+                                        })
+                                    }))
+                                    .child(div().flex_1().min_h_0().child(file)),
+                            ),
+                        ),
                 ),
             )
             .child({

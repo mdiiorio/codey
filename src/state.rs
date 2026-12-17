@@ -230,11 +230,7 @@ pub fn save_session(path: &Path, windows: &[OpenWindow]) -> io::Result<()> {
 /// display to grab the title bar.
 pub fn fits(frame: &Frame, width: f32, height: f32) -> bool {
     let shown = (frame.x + frame.width).min(width) - frame.x.max(0.);
-    frame.width >= MIN_WIDTH
-        && frame.height >= MIN_HEIGHT
-        && frame.y >= 0.
-        && frame.y + VISIBLE_HEIGHT <= height
-        && shown >= VISIBLE_WIDTH
+    frame.width >= MIN_WIDTH && frame.height >= MIN_HEIGHT && frame.y >= 0. && frame.y + VISIBLE_HEIGHT <= height && shown >= VISIBLE_WIDTH
 }
 
 #[cfg(test)]
@@ -296,7 +292,9 @@ mod tests {
 
     #[test]
     fn bad_lines_are_skipped() {
-        let state = parse("garbage\nwindow dir 1 2 three 4\nwindow file 1 2 3 4 huge\nwindow x 1 2 3 4 display=\nwindow diff 1 2 3 4\ntree NaN\ntree wide\n");
+        let state = parse(
+            "garbage\nwindow dir 1 2 three 4\nwindow file 1 2 3 4 huge\nwindow x 1 2 3 4 display=\nwindow diff 1 2 3 4\ntree NaN\ntree wide\n",
+        );
         assert_eq!(state.windows.len(), 1);
         assert_eq!(state.windows["diff"], frame(1., 2., 3., 4.));
         assert_eq!(state.tree_width, None);

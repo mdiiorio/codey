@@ -84,20 +84,14 @@ pub fn parse_lang(value: &str) -> Result<Option<&'static str>, String> {
     if v == PLAIN {
         return Ok(None);
     }
-    by_id(&v)
-        .map(|l| Some(l.id))
-        .ok_or_else(|| format!("unknown language '{value}'; valid values: {}", lang_names().join(", ")))
+    by_id(&v).map(|l| Some(l.id)).ok_or_else(|| format!("unknown language '{value}'; valid values: {}", lang_names().join(", ")))
 }
 
 /// Detect the language. Order: override, exact filename, extension, shebang.
 ///
 /// `override_lang` is `Some(None)` for `--lang plain`, `None` when not given.
 /// `path` is `None` for stdin.
-pub fn detect(
-    path: Option<&Path>,
-    first_line: &str,
-    override_lang: Option<Option<&'static str>>,
-) -> Option<&'static str> {
+pub fn detect(path: Option<&Path>, first_line: &str, override_lang: Option<Option<&'static str>>) -> Option<&'static str> {
     if let Some(forced) = override_lang {
         return forced;
     }
@@ -115,10 +109,7 @@ pub fn detect(
         }
     }
     let interp = shebang_interpreter(first_line)?;
-    LANGUAGES
-        .iter()
-        .find(|l| l.interpreters.contains(&interp.as_str()))
-        .map(|l| l.id)
+    LANGUAGES.iter().find(|l| l.interpreters.contains(&interp.as_str())).map(|l| l.id)
 }
 
 /// Extract the interpreter from a shebang line: basename, with a trailing
@@ -129,16 +120,10 @@ pub fn shebang_interpreter(first_line: &str) -> Option<String> {
     let mut words = rest.split_whitespace();
     let mut prog = basename(words.next()?);
     if prog == "env" {
-        prog = words
-            .find(|w| !w.starts_with('-') && !w.contains('='))
-            .map(basename)?;
+        prog = words.find(|w| !w.starts_with('-') && !w.contains('=')).map(basename)?;
     }
     let trimmed = prog.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
+    if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
 }
 
 fn basename(s: &str) -> &str {

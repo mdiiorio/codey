@@ -8,11 +8,7 @@ use std::process::{Command, Output};
 use image::RgbaImage;
 
 fn codey(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_codey"))
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .args(args)
-        .output()
-        .expect("run codey")
+    Command::new(env!("CARGO_BIN_EXE_codey")).current_dir(env!("CARGO_MANIFEST_DIR")).args(args).output().expect("run codey")
 }
 
 fn out_dir(name: &str) -> PathBuf {
@@ -37,13 +33,7 @@ fn distinct_colours(image: &RgbaImage) -> usize {
 #[test]
 fn smoke_script_takes_screenshots() {
     let out = out_dir("walkthrough-smoke");
-    let run = codey(&[
-        "tests/walkthrough/sample.rs",
-        "--script",
-        "tests/walkthrough/smoke.txt",
-        "--script-out",
-        out.to_str().unwrap(),
-    ]);
+    let run = codey(&["tests/walkthrough/sample.rs", "--script", "tests/walkthrough/smoke.txt", "--script-out", out.to_str().unwrap()]);
     let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
     assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
 
@@ -68,13 +58,7 @@ fn smoke_script_takes_screenshots() {
 #[test]
 fn directory_shows_a_tree_and_opens_files() {
     let out = out_dir("walkthrough-tree");
-    let run = codey(&[
-        "tests/walkthrough/tree",
-        "--script",
-        "tests/walkthrough/tree.txt",
-        "--script-out",
-        out.to_str().unwrap(),
-    ]);
+    let run = codey(&["tests/walkthrough/tree", "--script", "tests/walkthrough/tree.txt", "--script-out", out.to_str().unwrap()]);
     let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
     assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
     for line in results.lines() {
@@ -189,10 +173,7 @@ fn row_of(top: u32, line_height: u32) -> u32 {
 /// The current-line highlight: the band that doesn't touch the top or bottom
 /// edge (status bar, find bar). Returns its top and height.
 fn current_line(image: &RgbaImage, name: &str) -> (u32, u32) {
-    let inner: Vec<_> = bands(image)
-        .into_iter()
-        .filter(|&(top, h)| top > EDITOR_TOP && top + h < image.height())
-        .collect();
+    let inner: Vec<_> = bands(image).into_iter().filter(|&(top, h)| top > EDITOR_TOP && top + h < image.height()).collect();
     assert_eq!(inner.len(), 1, "{name}: expected one current-line band, found {inner:?}");
     inner[0]
 }
@@ -200,13 +181,7 @@ fn current_line(image: &RgbaImage, name: &str) -> (u32, u32) {
 #[test]
 fn vi_keys_move_the_cursor_and_view() {
     let out = out_dir("walkthrough-vi");
-    let run = codey(&[
-        "tests/walkthrough/sample.rs",
-        "--script",
-        "tests/walkthrough/vi.txt",
-        "--script-out",
-        out.to_str().unwrap(),
-    ]);
+    let run = codey(&["tests/walkthrough/sample.rs", "--script", "tests/walkthrough/vi.txt", "--script-out", out.to_str().unwrap()]);
     let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
     assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
     for line in results.lines() {
@@ -247,13 +222,7 @@ fn vi_keys_move_the_cursor_and_view() {
 #[test]
 fn quick_open_finds_and_opens_files() {
     let out = out_dir("walkthrough-quick-open");
-    let run = codey(&[
-        "tests/walkthrough/tree",
-        "--script",
-        "tests/walkthrough/quick_open.txt",
-        "--script-out",
-        out.to_str().unwrap(),
-    ]);
+    let run = codey(&["tests/walkthrough/tree", "--script", "tests/walkthrough/quick_open.txt", "--script-out", out.to_str().unwrap()]);
     let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
     assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
     for line in results.lines() {
@@ -286,13 +255,7 @@ fn quick_open_finds_and_opens_files() {
 #[test]
 fn find_in_files_lists_previews_and_opens_lines() {
     let out = out_dir("walkthrough-find-in-files");
-    let run = codey(&[
-        "tests/walkthrough/tree",
-        "--script",
-        "tests/walkthrough/find_in_files.txt",
-        "--script-out",
-        out.to_str().unwrap(),
-    ]);
+    let run = codey(&["tests/walkthrough/tree", "--script", "tests/walkthrough/find_in_files.txt", "--script-out", out.to_str().unwrap()]);
     let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
     assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
     for line in results.lines() {
@@ -321,13 +284,7 @@ fn find_in_files_lists_previews_and_opens_lines() {
 #[test]
 fn go_to_symbol_lists_and_jumps_to_symbols() {
     let out = out_dir("walkthrough-symbols");
-    let run = codey(&[
-        "tests/walkthrough/sample.rs",
-        "--script",
-        "tests/walkthrough/symbols.txt",
-        "--script-out",
-        out.to_str().unwrap(),
-    ]);
+    let run = codey(&["tests/walkthrough/sample.rs", "--script", "tests/walkthrough/symbols.txt", "--script-out", out.to_str().unwrap()]);
     let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
     assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
     for line in results.lines() {
@@ -372,13 +329,7 @@ fn breadcrumb_follows_the_cursor() {
     std::fs::create_dir_all(&dir).unwrap();
     let sample = dir.join("sample.rs");
     std::fs::copy("tests/walkthrough/sample.rs", &sample).unwrap();
-    let run = codey(&[
-        sample.to_str().unwrap(),
-        "--script",
-        "tests/walkthrough/breadcrumb.txt",
-        "--script-out",
-        out.to_str().unwrap(),
-    ]);
+    let run = codey(&[sample.to_str().unwrap(), "--script", "tests/walkthrough/breadcrumb.txt", "--script-out", out.to_str().unwrap()]);
     let _ = std::fs::remove_dir_all(&dir);
     let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
     assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
@@ -516,8 +467,11 @@ fn stepping_into_a_wrapped_file_then_toggling_the_diff() {
     let out = out_dir("walkthrough-wrap-step");
     let script = out_dir("walkthrough-wrap-step-script").with_extension("txt");
     // ⇧F7 at b.rs's first change steps back to a.md, at its last change.
-    std::fs::write(&script, "wait 1.2\nkey shift-f7\nwait 0.3\nkey b\nwait 0.3\nkey cmd-d\nwait 0.3\nclick 500 300\nwait 0.3\nshot editor\nquit\n")
-        .unwrap();
+    std::fs::write(
+        &script,
+        "wait 1.2\nkey shift-f7\nwait 0.3\nkey b\nwait 0.3\nkey cmd-d\nwait 0.3\nclick 500 300\nwait 0.3\nshot editor\nquit\n",
+    )
+    .unwrap();
     let run = Command::new(env!("CARGO_BIN_EXE_codey"))
         .current_dir(&repo)
         .args(["b.rs", "--diff", "--script", script.to_str().unwrap(), "--script-out", out.to_str().unwrap()])
@@ -561,10 +515,7 @@ fn diff_sides_stay_level_when_the_cursor_moves() {
         let right = inner_bands_at(&image, w * 95 / 100);
         assert_eq!(left.len(), 1, "{name}: expected one removed-line band on the left, found {left:?}");
         let (top, _) = left[0];
-        assert!(
-            right.iter().any(|&(t, _)| t == top),
-            "{name}: sides out of step; left band at y={top}, right bands {right:?}"
-        );
+        assert!(right.iter().any(|&(t, _)| t == top), "{name}: sides out of step; left band at y={top}, right bands {right:?}");
         left_tops.push(top);
         let image_green = |y: u32| {
             let [r, g, _, _] = image.get_pixel(w * 95 / 100, y).0;
@@ -880,13 +831,7 @@ fn go_to_definition_and_repository_symbols() {
     let out = out_dir("walkthrough-definition");
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/walkthrough/definition.txt");
     let main = repo.join("main.rs");
-    let run = codey(&[
-        &format!("{}:2", main.display()),
-        "--script",
-        script.to_str().unwrap(),
-        "--script-out",
-        out.to_str().unwrap(),
-    ]);
+    let run = codey(&[&format!("{}:2", main.display()), "--script", script.to_str().unwrap(), "--script-out", out.to_str().unwrap()]);
     let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
     assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
     assert!(!results.contains("not handled"), "{results}");
@@ -923,13 +868,7 @@ fn back_and_forward() {
     let out = out_dir("walkthrough-navigate");
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/walkthrough/navigate.txt");
     let main = repo.join("main.rs");
-    let run = codey(&[
-        &format!("{}:2", main.display()),
-        "--script",
-        script.to_str().unwrap(),
-        "--script-out",
-        out.to_str().unwrap(),
-    ]);
+    let run = codey(&[&format!("{}:2", main.display()), "--script", script.to_str().unwrap(), "--script-out", out.to_str().unwrap()]);
     let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
     assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
     assert!(!results.contains("not handled"), "{results}");

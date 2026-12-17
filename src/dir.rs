@@ -231,10 +231,7 @@ mod tests {
     #[test]
     fn directories_first_then_names_ignoring_case() {
         let tree = build(&paths(&["b.rs", "Zed.md", "a.rs", "src/main.rs", "Docs/x.md", "src/a/deep.rs"]));
-        assert_eq!(
-            outline(&tree),
-            ["Docs/", "Docs/x.md", "src/", "src/a/", "src/a/deep.rs", "src/main.rs", "a.rs", "b.rs", "Zed.md"]
-        );
+        assert_eq!(outline(&tree), ["Docs/", "Docs/x.md", "src/", "src/a/", "src/a/deep.rs", "src/main.rs", "a.rs", "b.rs", "Zed.md"]);
         assert_eq!(tree[1].children[1].name, "main.rs");
     }
 

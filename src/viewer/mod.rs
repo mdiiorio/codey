@@ -24,25 +24,25 @@ use std::time::Duration;
 
 use futures::StreamExt as _;
 
+use gpui_kit::base::actions::{SelectLeft, SelectRight};
+use gpui_kit::base::input::{DiagnosticColors, InputEditorStyle, InputHit, InputHitArea};
 use gpui_kit::component::{
-    ActiveTheme, Theme,
+    ActiveTheme, Icon, IconName, Sizable as _, Theme, h_flex,
     input::{
-        GutterStyle,
-        Editor, EditorState, GutterColumn, GutterDecoration, GutterDecorationCollection, LineDecoration, LineDecorationCollection, LineDecorationProvider, MoveLeft,
-        MoveRight, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, OverviewRulerDecoration, OverviewRulerDecorationCollection, OverviewRulerLane, Position, RopeExt as _, Escape, Spacer, SpacerProvider, TabSize, TextDecoration,
-        TextDecorationCollection,
+        Editor, EditorState, Escape, GutterColumn, GutterDecoration, GutterDecorationCollection, GutterStyle, LineDecoration,
+        LineDecorationCollection, LineDecorationProvider, MoveLeft, MoveRight, OverviewRulerDecoration, OverviewRulerDecorationCollection,
+        OverviewRulerLane, Position, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, RopeExt as _, Spacer,
+        SpacerProvider, TabSize, TextDecoration, TextDecorationCollection,
     },
     list::ListItem,
     resizable::{ResizableState, h_resizable, resizable_panel},
     status_bar::StatusBar,
     tab::{Tab, TabBar},
     tree::{TreeItem, TreeState, tree},
-    h_flex, v_flex, Icon, IconName, Sizable as _,
+    v_flex,
 };
-use gpui_kit::base::actions::{SelectLeft, SelectRight};
-use gpui_kit::base::input::{DiagnosticColors, InputEditorStyle, InputHit, InputHitArea};
-use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
 
 use crate::file::LoadError;
 use crate::git::GitError;
@@ -63,8 +63,8 @@ mod image_view;
 mod keys;
 mod terminal;
 
-use app::*;
 use crate::config::*;
+use app::*;
 use cursor::*;
 use diff_pane::*;
 use dir_view::*;
@@ -75,6 +75,6 @@ use image_view::ShownImage;
 use keys::*;
 use terminal::{Shell, StatusChanged, TerminalEvent, TerminalView};
 
-pub use app::{Memory, Mode, Script, run};
 #[cfg(feature = "walkthrough")]
 pub use app::save_memory;
+pub use app::{Memory, Mode, Script, run};

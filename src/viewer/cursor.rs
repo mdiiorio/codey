@@ -70,11 +70,8 @@ impl BlockCursor {
             Some((range, _)) => {
                 self.line_end.clear(cx);
                 let theme = cx.theme();
-                let style = HighlightStyle {
-                    color: Some(editor_background(theme)),
-                    background_color: Some(theme.caret),
-                    ..Default::default()
-                };
+                let style =
+                    HighlightStyle { color: Some(editor_background(theme)), background_color: Some(theme.caret), ..Default::default() };
                 self.decorations.set(vec![TextDecoration::new(range, style)], cx);
             }
             None => {

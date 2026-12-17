@@ -108,17 +108,9 @@ fn bundle_of(exe: &Path) -> Option<PathBuf> {
 /// Give `url` to the app at `app`, starting it if needed. Returns once macOS
 /// has passed it on; the window opens in the app.
 pub fn send(app: &Path, url: &str) -> Result<(), String> {
-    let status = std::process::Command::new("/usr/bin/open")
-        .arg("-a")
-        .arg(app)
-        .arg(url)
-        .status()
-        .map_err(|e| format!("can't run open: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("open failed for {}", app.display()))
-    }
+    let status =
+        std::process::Command::new("/usr/bin/open").arg("-a").arg(app).arg(url).status().map_err(|e| format!("can't run open: {e}"))?;
+    if status.success() { Ok(()) } else { Err(format!("open failed for {}", app.display())) }
 }
 
 fn os_bytes(s: &std::ffi::OsStr) -> Vec<u8> {
