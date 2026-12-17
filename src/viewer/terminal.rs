@@ -103,8 +103,92 @@ impl EventListener for Listener {
 /// before and parses exactly the bytes the scanner saw.
 #[cfg(unix)]
 struct TappedPty {
-    pty: tty::Pty,
+    pty: AnyPty,
     reader: Tap,
+}
+
+/// A shell's pty: one this process started, or one handed over by the
+/// binary it replaced (see `restart.rs`).
+#[cfg(unix)]
+enum AnyPty {
+    Started(tty::Pty),
+    Adopted(Adopted),
+}
+
+/// A pty and shell handed over across a restart. It does what `tty::Pty`
+/// does without the `Child` handle that only the process that spawned the
+/// shell had: it watches SIGCHLD and asks for the shell's id with `waitpid`.
+#[cfg(unix)]
+struct Adopted {
+    file: std::fs::File,
+    pid: i32,
+    signals: std::os::unix::net::UnixStream,
+    sig_id: signal_hook::SigId,
+    /// The program hasn't been told to redraw yet.
+    redraw: bool,
+}
+
+#[cfg(unix)]
+impl Adopted {
+    fn new(fd: std::os::fd::RawFd, pid: i32) -> std::io::Result<Self> {
+        use std::os::fd::FromRawFd as _;
+        if !crate::restart::is_open(fd) {
+            return Err(std::io::Error::other(format!("descriptor {fd} isn't open")));
+        }
+        // SAFETY: the descriptor was handed over open, for this pty only, and nothing else owns it.
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        // SAFETY: plain `fcntl` calls on a descriptor this owns.
+        unsafe {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            libc::fcntl(fd, libc::F_SETFL, libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK);
+        }
+        let (sender, signals) = std::os::unix::net::UnixStream::pair()?;
+        // The shell may have exited while the binaries changed, before
+        // SIGCHLD was watched: a byte waiting makes the loop look once.
+        use std::io::Write as _;
+        (&sender).write_all(&[0])?;
+        let sig_id = signal_hook::low_level::pipe::register(signal_hook::consts::SIGCHLD, sender)?;
+        signals.set_nonblocking(true)?;
+        Ok(Self { file, pid, signals, sig_id, redraw: true })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Adopted {
+    fn drop(&mut self) {
+        // As `tty::Pty` does: hang up the shell and reap it.
+        // SAFETY: signalling and waiting on this process's own child.
+        unsafe {
+            libc::kill(self.pid, libc::SIGHUP);
+        }
+        signal_hook::low_level::unregister(self.sig_id);
+        let mut status = 0;
+        // SAFETY: as above.
+        unsafe { libc::waitpid(self.pid, &mut status, 0) };
+    }
+}
+
+/// `alacritty_terminal`'s keys for the pty and its child signal (`tty/unix.rs`).
+#[cfg(unix)]
+const PTY_READ_WRITE_TOKEN: usize = 0;
+#[cfg(unix)]
+const PTY_CHILD_EVENT_TOKEN: usize = 1;
+
+#[cfg(unix)]
+impl AnyPty {
+    fn file(&self) -> &std::fs::File {
+        match self {
+            AnyPty::Started(pty) => pty.file(),
+            AnyPty::Adopted(a) => &a.file,
+        }
+    }
+
+    fn pid(&self) -> i32 {
+        match self {
+            AnyPty::Started(pty) => pty.child().id() as i32,
+            AnyPty::Adopted(a) => a.pid,
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -116,7 +200,7 @@ struct Tap {
 
 #[cfg(unix)]
 impl TappedPty {
-    fn new(pty: tty::Pty, listener: Listener) -> std::io::Result<Self> {
+    fn new(pty: AnyPty, listener: Listener) -> std::io::Result<Self> {
         let file = pty.file().try_clone()?;
         let mut scanner = program_status::Scanner::default();
         scanner.raw = std::env::var_os(STATUS_LOG).is_some();
@@ -141,17 +225,45 @@ impl tty::EventedReadWrite for TappedPty {
     type Reader = Tap;
     type Writer = std::fs::File;
 
-    unsafe fn register(&mut self, poll: &Arc<polling::Poller>, interest: polling::Event, mode: polling::PollMode) -> std::io::Result<()> {
-        // SAFETY: the pty is owned by `self`, so it outlives its registration as the caller requires.
-        unsafe { self.pty.register(poll, interest, mode) }
+    unsafe fn register(
+        &mut self,
+        poll: &Arc<polling::Poller>,
+        mut interest: polling::Event,
+        mode: polling::PollMode,
+    ) -> std::io::Result<()> {
+        match &mut self.pty {
+            // SAFETY: the pty is owned by `self`, so it outlives its registration as the caller requires.
+            AnyPty::Started(pty) => unsafe { pty.register(poll, interest, mode) },
+            AnyPty::Adopted(a) => {
+                interest.key = PTY_READ_WRITE_TOKEN;
+                // SAFETY: as above, for the file and the signal pipe.
+                unsafe {
+                    poll.add_with_mode(&a.file, interest, mode)?;
+                    poll.add_with_mode(&a.signals, polling::Event::readable(PTY_CHILD_EVENT_TOKEN), polling::PollMode::Level)
+                }
+            }
+        }
     }
 
-    fn reregister(&mut self, poll: &Arc<polling::Poller>, interest: polling::Event, mode: polling::PollMode) -> std::io::Result<()> {
-        self.pty.reregister(poll, interest, mode)
+    fn reregister(&mut self, poll: &Arc<polling::Poller>, mut interest: polling::Event, mode: polling::PollMode) -> std::io::Result<()> {
+        match &mut self.pty {
+            AnyPty::Started(pty) => pty.reregister(poll, interest, mode),
+            AnyPty::Adopted(a) => {
+                interest.key = PTY_READ_WRITE_TOKEN;
+                poll.modify_with_mode(&a.file, interest, mode)?;
+                poll.modify_with_mode(&a.signals, polling::Event::readable(PTY_CHILD_EVENT_TOKEN), polling::PollMode::Level)
+            }
+        }
     }
 
     fn deregister(&mut self, poll: &Arc<polling::Poller>) -> std::io::Result<()> {
-        self.pty.deregister(poll)
+        match &mut self.pty {
+            AnyPty::Started(pty) => pty.deregister(poll),
+            AnyPty::Adopted(a) => {
+                poll.delete(&a.file)?;
+                poll.delete(&a.signals)
+            }
+        }
     }
 
     fn reader(&mut self) -> &mut Tap {
@@ -159,21 +271,62 @@ impl tty::EventedReadWrite for TappedPty {
     }
 
     fn writer(&mut self) -> &mut std::fs::File {
-        self.pty.writer()
+        match &mut self.pty {
+            AnyPty::Started(pty) => pty.writer(),
+            AnyPty::Adopted(a) => &mut a.file,
+        }
     }
 }
 
 #[cfg(unix)]
 impl tty::EventedPty for TappedPty {
     fn next_child_event(&mut self) -> Option<tty::ChildEvent> {
-        self.pty.next_child_event()
+        match &mut self.pty {
+            AnyPty::Started(pty) => pty.next_child_event(),
+            AnyPty::Adopted(a) => {
+                use std::io::Read as _;
+                let mut buf = [0u8; 1];
+                (&a.signals).read(&mut buf).ok()?;
+                let mut status = 0;
+                // SAFETY: asking about this process's own child, without waiting.
+                let done = unsafe { libc::waitpid(a.pid, &mut status, libc::WNOHANG) };
+                use std::os::unix::process::ExitStatusExt as _;
+                (done == a.pid).then(|| tty::ChildEvent::Exited(Some(std::process::ExitStatus::from_raw(status))))
+            }
+        }
     }
 }
 
 #[cfg(unix)]
 impl alacritty_terminal::event::OnResize for TappedPty {
     fn on_resize(&mut self, size: WindowSize) {
-        self.pty.on_resize(size)
+        match &mut self.pty {
+            AnyPty::Started(pty) => pty.on_resize(size),
+            AnyPty::Adopted(a) => {
+                use std::os::fd::AsRawFd as _;
+                let fd = a.file.as_raw_fd();
+                let win = libc::winsize {
+                    ws_row: size.num_lines,
+                    ws_col: size.num_cols,
+                    ws_xpixel: size.num_cols * size.cell_width,
+                    ws_ypixel: size.num_lines * size.cell_height,
+                };
+                // SAFETY: `ioctl` with the struct it expects, on the pty this owns.
+                unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &win) };
+                // The screen started empty here: the first fit asks the
+                // program to draw it again, even at the size it had, when
+                // the kernel sends nothing.
+                if std::mem::take(&mut a.redraw) {
+                    // SAFETY: as above, then signalling the pty's foreground process group.
+                    unsafe {
+                        let group = libc::tcgetpgrp(fd);
+                        if group > 0 {
+                            libc::killpg(group, libc::SIGWINCH);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -183,15 +336,15 @@ pub(super) struct Shell {
     term: Arc<FairMutex<Term<Listener>>>,
     sender: EventLoopSender,
     events: Option<UnboundedReceiver<ShellEvent>>,
+    /// The pty's master side and the shell's process id, to hand them over
+    /// across a restart. The pty thread owns the descriptor.
+    #[cfg(unix)]
+    handle: (std::os::fd::RawFd, i32),
 }
 
 impl Shell {
     /// Starts the user's login shell in `cwd`, `size` columns by lines.
     pub(super) fn start(cwd: PathBuf, size: (usize, usize), cell: Size<Pixels>) -> anyhow::Result<Self> {
-        let (tx, events) = unbounded();
-        let listener = Listener(tx);
-        let config = Config { scrolling_history: SCROLLBACK, ..Config::default() };
-        let term = Arc::new(FairMutex::new(Term::new(config, &TermSize::new(size.0, size.1), listener.clone())));
         let options = tty::Options {
             shell: None,
             working_directory: Some(cwd),
@@ -205,7 +358,38 @@ impl Shell {
         };
         let pty = tty::new(&options, window_size(size, cell), 0)?;
         #[cfg(unix)]
+        let pty = AnyPty::Started(pty);
+        Self::run(pty, size)
+    }
+
+    /// Takes over a shell handed over across a restart (see `restart.rs`):
+    /// its pty's master side `fd`, its process `pid`, last `size`.
+    #[cfg(unix)]
+    pub(super) fn adopt(fd: std::os::fd::RawFd, pid: i32, size: (usize, usize)) -> anyhow::Result<Self> {
+        Self::run(AnyPty::Adopted(Adopted::new(fd, pid)?), size)
+    }
+
+    #[cfg(unix)]
+    fn run(pty: AnyPty, size: (usize, usize)) -> anyhow::Result<Self> {
+        let (tx, events) = unbounded();
+        let listener = Listener(tx);
+        let config = Config { scrolling_history: SCROLLBACK, ..Config::default() };
+        let term = Arc::new(FairMutex::new(Term::new(config, &TermSize::new(size.0, size.1), listener.clone())));
+        use std::os::fd::AsRawFd as _;
+        let handle = (pty.file().as_raw_fd(), pty.pid());
         let pty = TappedPty::new(pty, listener.clone())?;
+        let event_loop = EventLoop::new(term.clone(), listener, pty, false, false)?;
+        let sender = event_loop.channel();
+        event_loop.spawn();
+        Ok(Self { term, sender, events: Some(events), handle })
+    }
+
+    #[cfg(not(unix))]
+    fn run(pty: tty::Pty, size: (usize, usize)) -> anyhow::Result<Self> {
+        let (tx, events) = unbounded();
+        let listener = Listener(tx);
+        let config = Config { scrolling_history: SCROLLBACK, ..Config::default() };
+        let term = Arc::new(FairMutex::new(Term::new(config, &TermSize::new(size.0, size.1), listener.clone())));
         let event_loop = EventLoop::new(term.clone(), listener, pty, false, false)?;
         let sender = event_loop.channel();
         event_loop.spawn();
@@ -237,8 +421,8 @@ fn window_size(size: (usize, usize), cell: Size<Pixels>) -> WindowSize {
 }
 
 /// Size the first shell starts at, before the tab is laid out.
-const START_SIZE: (usize, usize) = (80, 24);
-const START_CELL: Size<Pixels> = Size { width: px(8.), height: px(16.) };
+pub(super) const START_SIZE: (usize, usize) = (80, 24);
+pub(super) const START_CELL: Size<Pixels> = Size { width: px(8.), height: px(16.) };
 
 pub(super) struct TerminalView {
     cwd: PathBuf,
@@ -302,11 +486,15 @@ impl TerminalView {
     /// started first so that a failure can be shown instead of the tab.
     pub(super) fn new(cwd: PathBuf, mut shell: Shell, cx: &mut Context<Self>) -> Self {
         let events = Self::listen(shell.events.take(), cx);
+        let size = {
+            let term = shell.term.lock();
+            (term.columns(), term.screen_lines())
+        };
         Self {
             cwd,
             shell,
             focus: cx.focus_handle(),
-            size: START_SIZE,
+            size,
             cell: START_CELL,
             exited: false,
             restart_error: None,
@@ -353,6 +541,13 @@ impl TerminalView {
 
     pub(super) fn focus_handle(&self) -> &FocusHandle {
         &self.focus
+    }
+
+    /// The shell's pty and process id and the size it was last told, to hand
+    /// over across a restart; `None` once the shell has exited.
+    #[cfg(unix)]
+    pub(super) fn handoff(&self) -> Option<(std::os::fd::RawFd, i32, (usize, usize))> {
+        (!self.exited).then_some((self.shell.handle.0, self.shell.handle.1, self.size))
     }
 
     /// A new shell in place of one that exited, at the current size.
@@ -1448,7 +1643,7 @@ mod tests {
             env: Default::default(),
         };
         let pty = tty::new(&options, window_size((40, 5), START_CELL), 0).unwrap();
-        let pty = TappedPty::new(pty, listener.clone()).unwrap();
+        let pty = TappedPty::new(AnyPty::Started(pty), listener.clone()).unwrap();
         let event_loop = EventLoop::new(term.clone(), listener, pty, true, false).unwrap();
         let sender = event_loop.channel();
         event_loop.spawn();
@@ -1477,6 +1672,55 @@ mod tests {
         }
         assert_eq!(screen, "beforeafte");
         let _ = sender.send(Msg::Shutdown);
+    }
+
+    /// A shell started by `tty::new` and then let go of, as a restart lets
+    /// go of it, is taken over by `Shell::adopt`: what is typed reaches it,
+    /// what it writes is drawn, and its exit is noticed.
+    #[cfg(unix)]
+    #[::core::prelude::v1::test]
+    fn adopted_shell_keeps_working() {
+        use std::os::fd::AsRawFd as _;
+        let script = r#"IFS= read -r line; printf 'got:%s' "$line"; sleep 0.3"#;
+        let options = tty::Options {
+            shell: Some(tty::Shell::new("/bin/sh".into(), vec!["-c".into(), script.into()])),
+            working_directory: None,
+            drain_on_exit: false,
+            env: Default::default(),
+        };
+        let pty = tty::new(&options, window_size((40, 5), START_CELL), 0).unwrap();
+        // SAFETY: duplicating a descriptor the pty owns.
+        let fd = unsafe { libc::dup(pty.file().as_raw_fd()) };
+        let pid = pty.child().id() as i32;
+        // What `exec` does to the old program: nothing of `tty::Pty` runs again,
+        // so its drop doesn't hang up the shell.
+        std::mem::forget(pty);
+
+        let mut shell = Shell::adopt(fd, pid, (40, 5)).unwrap();
+        let mut events = shell.events.take().unwrap();
+        shell.write(b"hello\r".as_slice());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut screen = String::new();
+        while std::time::Instant::now() < deadline {
+            let term = shell.term.lock();
+            screen =
+                (0..30).map(|c| term.grid()[alacritty_terminal::index::Line(1)][Column(c)].c).collect::<String>().trim_end().to_string();
+            drop(term);
+            if screen.contains("got:hello") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(screen.contains("got:hello"), "screen: {screen:?}");
+        let mut exited = false;
+        while !exited && std::time::Instant::now() < deadline {
+            match events.try_recv() {
+                Ok(ShellEvent::Term(Event::ChildExit(_))) => exited = true,
+                Ok(_) => {}
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        assert!(exited, "the shell's exit wasn't noticed");
     }
 
     fn bytes(key: &'static str) -> Option<Vec<u8>> {

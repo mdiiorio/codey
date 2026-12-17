@@ -28,6 +28,11 @@
 	<true/>
 	<key>NSSupportsAutomaticGraphicsSwitching</key>
 	<true/>
+	<!-- SIGUSR1 restarts this app into a newly installed binary, keeping
+	     its terminals' shells: scripts/bundle.sh checks for this key before
+	     sending it, since an app without it would just die. -->
+	<key>CodeyRestartsInPlace</key>
+	<true/>
 	<!-- `codey PATH` hands requests to the running app as codey://open?... -->
 	<key>CFBundleURLTypes</key>
 	<array>

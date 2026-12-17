@@ -44,9 +44,18 @@ $install || exit 0
 
 app_dir=${CODEY_APP_DIR:-/Applications}
 bin_dir=${CODEY_BIN_DIR:-$HOME/.cargo/bin}
-# The running app keeps the old binary: quit it so the next request starts the new one.
-if pgrep -qf "$app_dir/Codey.app/Contents/MacOS/codey"; then
-    osascript -e 'tell application id "com.dooproductions.codey" to quit' >/dev/null 2>&1 || true
+# The running app keeps the old binary. One that can restart in place
+# (its Info.plist says so) is sent SIGUSR1 once the new bundle is in place:
+# it becomes the new binary in the same process, keeping its terminals'
+# shells. An older one is quit, so the next request starts the new one.
+exe="$app_dir/Codey.app/Contents/MacOS/codey"
+restart=false
+if pgrep -qxf "$exe"; then
+    if /usr/libexec/PlistBuddy -c 'Print :CodeyRestartsInPlace' "$app_dir/Codey.app/Contents/Info.plist" 2>/dev/null | grep -qx true; then
+        restart=true
+    else
+        osascript -e 'tell application id "com.dooproductions.codey" to quit' >/dev/null 2>&1 || true
+    fi
 fi
 rm -rf "$app_dir/Codey.app"
 ditto "$app" "$app_dir/Codey.app"
@@ -55,3 +64,6 @@ ditto "$app" "$app_dir/Codey.app"
 mkdir -p "$bin_dir"
 ln -sf "$app_dir/Codey.app/Contents/MacOS/codey" "$bin_dir/codey"
 echo "installed $app_dir/Codey.app; $bin_dir/codey links to it"
+if $restart && pkill -USR1 -xf "$exe"; then
+    echo "restarted the running Codey into it; its terminals keep running"
+fi

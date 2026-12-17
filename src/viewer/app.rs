@@ -165,6 +165,17 @@ fn window_bounds(saved: &state::State, kind: &str, default: Size<Pixels>, cx: &A
 /// window for each URL it is given. Either way the process ends when the
 /// last window closes (GPUI doesn't do that by default on macOS).
 pub fn run(first: Option<DirConfig>, memory: Memory, script: Script, mode: Mode) {
+    // Before GPUI starts any thread.
+    #[cfg(unix)]
+    let handed = if mode == Mode::App { crate::restart::take() } else { Vec::new() };
+    #[cfg(unix)]
+    let (restart_tx, mut restarts) = futures::channel::mpsc::unbounded::<()>();
+    #[cfg(unix)]
+    if mode == Mode::App
+        && let Err(err) = crate::restart::listen(move || _ = restart_tx.unbounded_send(()))
+    {
+        eprintln!("codey: can't listen for restarts: {err}");
+    }
     // Without the bundled assets every icon (tree chevrons, the find bar's buttons) draws blank.
     let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets).with_quit_mode(QuitMode::LastWindowClosed);
     // URLs can arrive before launching finishes, and their callback has no
@@ -259,6 +270,8 @@ pub fn run(first: Option<DirConfig>, memory: Memory, script: Script, mode: Mode)
                     let request = handoff::Request { dir: w.dir, file: w.file, line: w.line, diff: w.diff, lang: None };
                     open_incoming(handoff::Incoming::Request(request), w.frame, cx).await;
                 }
+                #[cfg(unix)]
+                cx.update(|cx| adopt_terminals(handed, cx));
                 let _ = restored_tx.send(());
                 while let Some(url) = urls.next().await {
                     asked_in_loop.set(true);
@@ -267,6 +280,13 @@ pub fn run(first: Option<DirConfig>, memory: Memory, script: Script, mode: Mode)
                         None => eprintln!("codey: can't open {url}"),
                     }
                     quit_if_no_windows(cx);
+                }
+            })
+            .detach();
+            #[cfg(unix)]
+            cx.spawn(async move |cx| {
+                while restarts.next().await.is_some() {
+                    cx.update(restart);
                 }
             })
             .detach();
@@ -286,6 +306,37 @@ pub fn run(first: Option<DirConfig>, memory: Memory, script: Script, mode: Mode)
             .detach();
         }
     });
+}
+
+/// SIGUSR1, from `scripts/bundle.sh --install`: save the windows as when
+/// quitting, then become the binary now installed, handing it the
+/// terminals' shells (see `restart.rs`). Returns only if that fails.
+#[cfg(unix)]
+fn restart(cx: &mut App) {
+    save_memory(cx);
+    save_session(cx);
+    let Some(windows) = cx.try_global::<Windows>() else { return };
+    let terminals: Vec<_> =
+        windows.open.iter().filter_map(|w| w.view.read_with(cx, |view, cx| view.terminal_handoff(cx)).ok().flatten()).collect();
+    cx.global_mut::<Windows>().quitting = true;
+    let err = crate::restart::exec(&terminals);
+    cx.global_mut::<Windows>().quitting = false;
+    eprintln!("codey: can't restart: {err}");
+}
+
+/// Give each window brought back after a restart the terminal it had.
+/// A terminal whose window didn't come back is hung up.
+#[cfg(unix)]
+fn adopt_terminals(handed: Vec<crate::restart::Terminal>, cx: &mut App) {
+    for t in handed {
+        let window = cx.global::<Windows>().open.iter().find(|w| w.root == t.dir).map(|w| (w.handle, w.view.clone()));
+        let adopted = window.is_some_and(|(handle, view)| {
+            handle.update(cx, |_, window, cx| view.update(cx, |view, cx| view.adopt_terminal(&t, window, cx))).is_ok_and(|r| r.is_ok())
+        });
+        if !adopted {
+            crate::restart::abandon(&t);
+        }
+    }
 }
 
 /// How long the app waits at launch for a URL before asking what to open.

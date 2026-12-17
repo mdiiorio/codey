@@ -12,6 +12,8 @@ mod link;
 mod open;
 mod program_status;
 mod quick_open;
+#[cfg(unix)]
+mod restart;
 mod run;
 mod state;
 mod symbols;

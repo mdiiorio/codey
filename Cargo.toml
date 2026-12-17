@@ -54,6 +54,9 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 alacritty_terminal = "0.26"
 # The pty trait `alacritty_terminal` registers with; the version it uses.
 polling = "3.11"
+# Restarting into a new build with the terminals kept (`restart.rs`, `terminal.rs`).
+libc = "0.2"
+signal-hook = "0.4"
 
 [features]
 # Dev-only script runner with screenshots (src/walkthrough.rs). Not for release builds.

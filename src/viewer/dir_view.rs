@@ -947,18 +947,8 @@ impl DirView {
     fn show_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let terminal = match &self.terminal {
             Some(terminal) => terminal.clone(),
-            None => match Shell::start(self.root.clone(), (80, 24), size(px(8.), px(16.))) {
-                Ok(shell) => {
-                    let root = self.root.clone();
-                    let terminal = cx.new(|cx| TerminalView::new(root, shell, cx));
-                    // Redraw the tab's status mark when a program reports, not on every output.
-                    self._subscriptions.push(cx.subscribe(&terminal, |_, _, _: &StatusChanged, cx| cx.notify()));
-                    self._subscriptions.push(cx.subscribe_in(&terminal, window, |this, _, event, window, cx| match event {
-                        TerminalEvent::OpenLink(uri) => this.open_link(uri, window, cx),
-                    }));
-                    self.terminal = Some(terminal.clone());
-                    terminal
-                }
+            None => match Shell::start(self.root.clone(), terminal::START_SIZE, terminal::START_CELL) {
+                Ok(shell) => self.attach_terminal(shell, window, cx),
                 Err(err) => {
                     self.status = format!("Can't start a shell: {err}").into();
                     cx.notify();
@@ -970,6 +960,44 @@ impl DirView {
         let focus = terminal.read(cx).focus_handle().clone();
         focus.focus(window, cx);
         cx.notify();
+    }
+
+    /// Make `shell` this window's terminal tab.
+    fn attach_terminal(&mut self, shell: Shell, window: &mut Window, cx: &mut Context<Self>) -> Entity<TerminalView> {
+        let root = self.root.clone();
+        let terminal = cx.new(|cx| TerminalView::new(root, shell, cx));
+        // Redraw the tab's status mark when a program reports, not on every output.
+        self._subscriptions.push(cx.subscribe(&terminal, |_, _, _: &StatusChanged, cx| cx.notify()));
+        self._subscriptions.push(cx.subscribe_in(&terminal, window, |this, _, event, window, cx| match event {
+            TerminalEvent::OpenLink(uri) => this.open_link(uri, window, cx),
+        }));
+        self.terminal = Some(terminal.clone());
+        terminal
+    }
+
+    /// This window's terminal, to hand over across a restart: `None` without a running shell.
+    #[cfg(unix)]
+    pub(super) fn terminal_handoff(&self, cx: &App) -> Option<crate::restart::Terminal> {
+        let (fd, pid, size) = self.terminal.as_ref()?.read(cx).handoff()?;
+        Some(crate::restart::Terminal { dir: self.root.clone(), fd, pid, size, shown: self.show_terminal })
+    }
+
+    /// Take over the terminal the binary this one replaced handed over for
+    /// this window, showing it if it was shown.
+    #[cfg(unix)]
+    pub(super) fn adopt_terminal(&mut self, handed: &crate::restart::Terminal, window: &mut Window, cx: &mut Context<Self>) {
+        match Shell::adopt(handed.fd, handed.pid, handed.size) {
+            Ok(shell) => {
+                self.attach_terminal(shell, window, cx);
+                if handed.shown {
+                    self.show_terminal(window, cx);
+                }
+            }
+            Err(err) => {
+                self.status = format!("Can't take back the terminal: {err}").into();
+                cx.notify();
+            }
+        }
     }
 
     /// A link ⌘-clicked in the terminal: a file under the listed directory
