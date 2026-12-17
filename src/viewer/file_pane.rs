@@ -30,8 +30,6 @@ pub(super) struct FilePane {
     /// Find's query when `*` or `#` last set `vi_search`: a different one
     /// since means find was used after them, and n and N follow it instead.
     find_seen: String,
-    /// Find was opened with `/`: Enter in its field searches as vi does.
-    slash_find: bool,
     /// Made the first time it is shown.
     diff: Option<Entity<DiffPane>>,
     /// ⌘D's toggle. It stays on as other files are opened.
@@ -65,7 +63,6 @@ impl FilePane {
             search,
             vi_search: None,
             find_seen: String::new(),
-            slash_find: false,
             diff: None,
             diff_on: false,
             file: None,
@@ -369,26 +366,18 @@ impl FilePane {
         }
     }
 
-    /// `/` (`slash`) or ⌘F: open the editor's find.
-    pub(super) fn open_find(&mut self, slash: bool, window: &mut Window, cx: &mut App) {
-        if self.with_search(window, cx, |editor, _, _, cx| editor.update(cx, |state, cx| state.open_search(false, cx))).is_some() {
-            self.slash_find = slash;
-        }
+    /// `/` or ⌘F: open the editor's find.
+    pub(super) fn open_find(&mut self, window: &mut Window, cx: &mut App) {
+        self.with_search(window, cx, |editor, _, _, cx| editor.update(cx, |state, cx| state.open_search(false, cx)));
     }
 
-    /// Enter in find's field. After ⌘F it goes to the next match, as the
-    /// field always did. After `/` it closes find, gives the editor back the
-    /// keys and puts the cursor on the next match after it, as vi's
-    /// `/text<Enter>` does, so n and N go on from there. An empty field
-    /// repeats the last search forward.
+    /// Enter in find's field, opened by `/` or ⌘F: close find, give the
+    /// editor back the keys and put the cursor on the next match after it,
+    /// as vi's `/text<Enter>` does, so n and N go on from there. An empty
+    /// field repeats the last search forward.
     pub(super) fn find_enter(&mut self, window: &mut Window, cx: &mut App) {
-        let slash = std::mem::take(&mut self.slash_find);
         let last = self.vi_search.clone();
         let found = self.with_search(window, cx, |editor, matches, window, cx| {
-            if !slash {
-                editor.update(cx, |state, cx| _ = state.next_search_match(cx));
-                return None;
-            }
             let session = editor.read(cx).search_session();
             let query = session.query.clone();
             let pattern = if query.is_empty() {

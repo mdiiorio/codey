@@ -978,7 +978,8 @@ fn star_and_n_step_through_a_word() {
         &script,
         "wait 1\nshot open\nkey *\nshot star\nkey n\nshot n1\nkey n\nshot wrap\nkey shift-n\nshot back\n\
          key escape\nshot cleared\nkey n\nshot shown\nkey /\nwait 0.3\ntype bar\nkey escape\nwait 0.3\nkey n\nshot find\n\
-         key k\nkey k\nkey /\nwait 0.3\ntype again\nkey enter\nwait 0.3\nshot slash\nkey n\nshot slash_n\nquit\n",
+         key k\nkey k\nkey /\nwait 0.3\ntype again\nkey enter\nwait 0.3\nshot slash\nkey n\nshot slash_n\n\
+         key cmd-f\nwait 0.3\ntype start\nkey enter\nwait 0.3\nshot cmd_f\nkey n\nshot cmd_f_n\nquit\n",
     )
     .unwrap();
     let target = format!("{}:2", file.display());
@@ -1008,6 +1009,10 @@ fn star_and_n_step_through_a_word() {
     // works (and wraps to the same line).
     assert_eq!(row("slash"), 4, "/again Enter didn't go to line 5");
     assert_eq!(row("slash_n"), 4, "n after /again Enter didn't stay on line 5");
+    // ⌘F works the same: `start` and Enter goes to line 2 with the editor
+    // holding the keys, so n stays there.
+    assert_eq!(row("cmd_f"), 1, "⌘F start Enter didn't go to line 2");
+    assert_eq!(row("cmd_f_n"), 1, "n after ⌘F start Enter didn't stay on line 2");
 }
 
 /// Whether the editor row at `top` (one line high) has gold in it: a search

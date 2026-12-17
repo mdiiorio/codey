@@ -1347,8 +1347,8 @@ impl Render for DirView {
             .on_action(cx.listener(|this, _: &SearchWordBackward, w, cx| this.pane.search_keyword(false, w, cx)))
             .on_action(cx.listener(|this, _: &SearchNext, w, cx| this.search_next(false, w, cx)))
             .on_action(cx.listener(|this, _: &SearchPrevious, w, cx| this.search_next(true, w, cx)))
-            .on_action(cx.listener(|this, _: &SlashFind, w, cx| this.pane.open_find(true, w, cx)))
-            .on_action(cx.listener(|this, _: &Find, w, cx| this.pane.open_find(false, w, cx)))
+            .on_action(cx.listener(|this, _: &SlashFind, w, cx| this.pane.open_find(w, cx)))
+            .on_action(cx.listener(|this, _: &Find, w, cx| this.pane.open_find(w, cx)))
             .on_action(cx.listener(|this, _: &FindEnter, w, cx| this.pane.find_enter(w, cx)))
             // The editor passes Escape on when it has nothing of its own to close.
             .on_action(cx.listener(|this, _: &Escape, _, cx| this.pane.clear_search(cx)))
