@@ -249,6 +249,11 @@ impl SearchMatches {
         }
     }
 
+    /// Matches are filled in gold.
+    pub(super) fn shown(&self) -> bool {
+        self.found.is_some()
+    }
+
     /// The matches of `pattern` in `editor`'s text, shown.
     fn of(&mut self, editor: &Entity<EditorState>, pattern: &vi::Pattern, cx: &mut App) -> Rc<Vec<Range<usize>>> {
         if let Some((p, matches)) = &self.found

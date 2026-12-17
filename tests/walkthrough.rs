@@ -1402,3 +1402,63 @@ fn tree_half_page_keys_scroll_the_list() {
     assert!(shot("last_down") == shot("last"), "⌃D at the last row moved something");
     assert!(shot("first_up") == shot("start"), "⌃U at the first row moved something");
 }
+
+/// In the diff pane n / N step through the changes as F7 / Shift+F7 do, until
+/// a search shows its matches; Escape hides them and n steps changes again.
+#[test]
+fn n_steps_through_diff_changes_unless_searching() {
+    let repo = out_dir("walkthrough-diff-n-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let ok = Command::new("git")
+            .current_dir(&repo)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .expect("run git")
+            .status
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    let text = |changed: &[usize]| -> String {
+        (1..=150).map(|i| format!("line {i} {}\n", if changed.contains(&i) { "CHANGED" } else { "alpha" })).collect()
+    };
+    git(&["init", "-q"]);
+    std::fs::write(repo.join("a.txt"), text(&[])).unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "base"]);
+    std::fs::write(repo.join("a.txt"), text(&[30, 80, 130])).unwrap();
+
+    let run = |name: &str, script: &str| -> PathBuf {
+        let out = out_dir(&format!("walkthrough-diff-n-{name}"));
+        let path = out_dir(&format!("walkthrough-diff-n-{name}-script")).with_extension("txt");
+        std::fs::write(&path, script).unwrap();
+        let run = Command::new(env!("CARGO_BIN_EXE_codey"))
+            .current_dir(&repo)
+            .args(["a.txt", "--diff", "--script", path.to_str().unwrap(), "--script-out", out.to_str().unwrap()])
+            .output()
+            .expect("run codey");
+        let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();
+        assert!(run.status.success(), "exit {:?}\n{results}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+        out
+    };
+    // The click draws a frame after the background highlighting.
+    let start = "wait 1.2\nclick 900 400\nwait 0.3\nshot start\n";
+    let f7 = run("f7", &format!("{start}key f7\nshot one\nkey f7\nshot two\nkey shift-f7\nshot back\nquit\n"));
+    let n = run(
+        "n",
+        &format!(
+            "{start}key n\nshot one\nkey n\nshot two\nkey shift-n\nshot back\n\
+             # w onto `80`, the only one: n stays on it instead of going to line 130.\n\
+             key w\nkey *\nshot star\nkey n\nshot again\nkey escape\nkey n\nshot after\nquit\n"
+        ),
+    );
+    let shot = |dir: &Path, name: &str| image::open(dir.join(format!("{name}.png"))).unwrap().to_rgba8();
+    for name in ["one", "two", "back"] {
+        assert!(shot(&n, name) == shot(&f7, name), "n differs from F7 at {name}");
+    }
+    assert!(shot(&n, "one") != shot(&n, "start"), "n didn't move");
+    assert!(shot(&n, "two") != shot(&n, "one"), "n didn't move again");
+    assert!(shot(&n, "again") == shot(&n, "star"), "n left the only match");
+    assert!(shot(&n, "after") == shot(&n, "two"), "n after Escape didn't step to the next change");
+}

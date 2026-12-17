@@ -1073,6 +1073,16 @@ impl DirView {
         self.step_file(down, !down, window, cx);
     }
 
+    /// vi n / N (`reverse`): the next match, or in the diff pane with no
+    /// search showing, the next change, as F7 / Shift+F7.
+    fn search_next(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pane.n_steps_changes(window, cx) {
+            self.change(!reverse, window, cx);
+        } else {
+            self.pane.search_again(reverse, window, cx);
+        }
+    }
+
     /// Alt+F7 / Shift+Alt+F7: the next or previous changed file, at its first change.
     fn next_file(&mut self, _: &NextFile, window: &mut Window, cx: &mut Context<Self>) {
         self.step_file(true, false, window, cx);
@@ -1335,8 +1345,8 @@ impl Render for DirView {
             .on_action(cx.listener(|this, _: &LineEnd, w, cx| this.line_edge(true, w, cx)))
             .on_action(cx.listener(|this, _: &SearchWordForward, w, cx| this.pane.search_keyword(true, w, cx)))
             .on_action(cx.listener(|this, _: &SearchWordBackward, w, cx| this.pane.search_keyword(false, w, cx)))
-            .on_action(cx.listener(|this, _: &SearchNext, w, cx| this.pane.search_again(false, w, cx)))
-            .on_action(cx.listener(|this, _: &SearchPrevious, w, cx| this.pane.search_again(true, w, cx)))
+            .on_action(cx.listener(|this, _: &SearchNext, w, cx| this.search_next(false, w, cx)))
+            .on_action(cx.listener(|this, _: &SearchPrevious, w, cx| this.search_next(true, w, cx)))
             .on_action(cx.listener(|this, _: &SlashFind, w, cx| this.pane.open_find(true, w, cx)))
             .on_action(cx.listener(|this, _: &Find, w, cx| this.pane.open_find(false, w, cx)))
             .on_action(cx.listener(|this, _: &FindEnter, w, cx| this.pane.find_enter(w, cx)))

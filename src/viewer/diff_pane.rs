@@ -473,6 +473,12 @@ impl DiffPane {
         Some(f(&editor, &mut self.search[i], window, cx))
     }
 
+    /// The focused side shows a search: its matches filled, or its find open.
+    pub(super) fn searching(&self, window: &Window, cx: &App) -> bool {
+        let Some(i) = self.editors.iter().position(|e| e.focus_handle(cx).contains_focused(window, cx)) else { return false };
+        self.search[i].shown() || self.editors[i].read(cx).search_session().open
+    }
+
     pub(super) fn clear_search(&mut self, cx: &mut App) {
         self.search.iter_mut().for_each(|s| s.clear(cx));
     }

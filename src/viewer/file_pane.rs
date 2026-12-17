@@ -410,6 +410,15 @@ impl FilePane {
         }
     }
 
+    /// n / N step through the diff pane's changes, as F7 does: it is shown
+    /// and has no search showing.
+    pub(super) fn n_steps_changes(&self, window: &Window, cx: &App) -> bool {
+        match &self.diff {
+            Some(diff) if self.showing_diff() => !diff.read(cx).searching(window, cx),
+            _ => false,
+        }
+    }
+
     /// Escape in the editor: hide the matches. n and N show them again.
     pub(super) fn clear_search(&mut self, cx: &mut App) {
         self.search.clear(cx);
