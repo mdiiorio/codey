@@ -162,6 +162,9 @@ fn bands(image: &RgbaImage) -> Vec<(u32, u32)> {
 /// Rows at the bottom of the window taken by the status bar, at most.
 const STATUS_BAR_HEIGHT: u32 = 30;
 
+/// Rows above the status bar where the editor's horizontal scrollbar is drawn.
+const SCROLLBAR_HEIGHT: u32 = 10;
+
 /// Where the editor starts: below the Code and Terminal tabs.
 const EDITOR_TOP: u32 = 38;
 
@@ -171,9 +174,13 @@ fn row_of(top: u32, line_height: u32) -> u32 {
 }
 
 /// The current-line highlight: the band that doesn't touch the top or bottom
-/// edge (status bar, find bar). Returns its top and height.
+/// edge (status bar, find bar) and isn't the horizontal scrollbar, which shows
+/// under the cursor's line when that is the last one in view. Returns its top
+/// and height.
 fn current_line(image: &RgbaImage, name: &str) -> (u32, u32) {
-    let inner: Vec<_> = bands(image).into_iter().filter(|&(top, h)| top > EDITOR_TOP && top + h < image.height()).collect();
+    let scrollbar = image.height() - STATUS_BAR_HEIGHT - SCROLLBAR_HEIGHT;
+    let inner: Vec<_> =
+        bands(image).into_iter().filter(|&(top, h)| top > EDITOR_TOP && top < scrollbar && top + h < image.height()).collect();
     assert_eq!(inner.len(), 1, "{name}: expected one current-line band, found {inner:?}");
     inner[0]
 }
