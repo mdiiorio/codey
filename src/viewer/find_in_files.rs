@@ -233,7 +233,7 @@ impl FindPanel {
         let Some((path, line, query)) = self.selected(cx) else {
             self.preview_task = Task::ready(());
             self.previewed = None;
-            self.preview.update(cx, |state, cx| state.set_value(String::new(), window, cx));
+            self.preview.update(cx, |state, cx| replace_text(state, String::new(), false, window, cx));
             self.preview_marks.clear(cx);
             cx.notify();
             return;
@@ -256,11 +256,9 @@ impl FindPanel {
                 let (text, lang, wrap) = loaded.unwrap_or_default();
                 this.preview.update(cx, |state, cx| {
                     state.set_highlighter(lang.unwrap_or(""), cx);
-                    state.set_value(text, window, cx);
                     // Every language wraps here, so the whole match line shows;
                     // a file over the highlighting cutoff doesn't, to stay fast.
-                    // After the text, as in the file pane.
-                    state.set_soft_wrap(wrap, window, cx);
+                    replace_text(state, text, wrap, window, cx);
                 });
                 this.previewed = Some(path);
                 this.place_preview(line, &query, window, cx);

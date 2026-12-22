@@ -27,6 +27,33 @@ pub(super) fn new_editor<V>(text: String, language: Option<&'static str>, window
     })
 }
 
+/// Replace an editor's text, soft wrapped or not. Every text after an
+/// editor's first goes through here.
+///
+/// An editor that was never drawn (hidden behind the diff pane) takes new
+/// text without updating its wrap map, though turning on soft wrap fills that
+/// map. The old text's lines then stayed in it, and drawing the ones past the
+/// end of a shorter text panicked. So such an editor's map is prepared first,
+/// while it still matches the old text; from then on it follows each change.
+/// Wrap is off meanwhile, so the old text isn't wrapped again for nothing.
+pub(super) fn replace_text(
+    state: &mut EditorState,
+    text: impl Into<SharedString>,
+    wrap: bool,
+    window: &mut Window,
+    cx: &mut Context<EditorState>,
+) {
+    // No line height means never drawn. The first text has no old lines.
+    if state.line_height().is_none() && state.text().len() > 0 {
+        state.set_soft_wrap(false, window, cx);
+        // The width is unused without wrap; the first draw sets the font.
+        state.prewrap(window.text_style().font(), window.rem_size(), px(0.), cx);
+    }
+    state.set_value(text.into(), window, cx);
+    // After the text: before it, wrapping would go over the old one.
+    state.set_soft_wrap(wrap, window, cx);
+}
+
 /// Width of the change marks' strip in the gutter, in px.
 const CHANGE_MARK_WIDTH: f32 = 4.;
 

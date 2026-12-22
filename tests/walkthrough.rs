@@ -433,7 +433,25 @@ fn git_fixture(name: &str, edit: impl Fn(&str) -> String) -> PathBuf {
 /// happened under a key press).
 #[test]
 fn stepping_into_a_wrapped_file_then_toggling_the_diff() {
-    let repo = out_dir("walkthrough-wrap-step-repo");
+    // ⇧F7 at b.rs's first change steps back to a.md, at its last change.
+    step_then_toggle_the_diff("walkthrough-wrap-step", "b.rs", "key shift-f7\nwait 0.3\nkey b");
+}
+
+/// The other way: from a long wrapped file to a shorter one that doesn't wrap,
+/// both loaded into the editor before it was ever drawn. The wrap map kept
+/// the Markdown's lines past the end of the shorter text, and drawing them
+/// panicked.
+#[test]
+fn stepping_out_of_a_wrapped_file_then_toggling_the_diff() {
+    // ⇧F7 at a.md's first change steps back to 0.rs.
+    step_then_toggle_the_diff("walkthrough-wrap-step-out", "a.md", "key shift-f7");
+}
+
+/// Open `file` of a repository with a wrapped file (a.md) between two that
+/// aren't (0.rs, short, and b.rs) as a diff, run `step`, then draw the editor
+/// for the first time with ⌘D.
+fn step_then_toggle_the_diff(name: &str, file: &str, step: &str) {
+    let repo = out_dir(&format!("{name}-repo"));
     std::fs::create_dir_all(&repo).unwrap();
     let git = |args: &[&str]| {
         let ok = Command::new("git")
@@ -457,24 +475,22 @@ fn stepping_into_a_wrapped_file_then_toggling_the_diff() {
         (0..n).map(|i| format!("fn f{i}() {{ {} }}\n", if twice(i) { i * 2 } else { i })).collect()
     };
     git(&["init", "-q"]);
+    std::fs::write(repo.join("0.rs"), rs(5, |_| false)).unwrap();
     std::fs::write(repo.join("a.md"), md(|_| false, 40)).unwrap();
     std::fs::write(repo.join("b.rs"), rs(200, |_| false)).unwrap();
     git(&["add", "."]);
     git(&["commit", "-q", "-m", "base"]);
+    std::fs::write(repo.join("0.rs"), rs(5, |i| i == 2)).unwrap();
     std::fs::write(repo.join("a.md"), md(|i| i % 7 == 0, 30)).unwrap();
     std::fs::write(repo.join("b.rs"), rs(150, |i| i % 9 == 0)).unwrap();
 
-    let out = out_dir("walkthrough-wrap-step");
-    let script = out_dir("walkthrough-wrap-step-script").with_extension("txt");
-    // ⇧F7 at b.rs's first change steps back to a.md, at its last change.
-    std::fs::write(
-        &script,
-        "wait 1.2\nkey shift-f7\nwait 0.3\nkey b\nwait 0.3\nkey cmd-d\nwait 0.3\nclick 500 300\nwait 0.3\nshot editor\nquit\n",
-    )
-    .unwrap();
+    let out = out_dir(name);
+    let script = out_dir(&format!("{name}-script")).with_extension("txt");
+    std::fs::write(&script, format!("wait 1.2\n{step}\nwait 0.3\nkey cmd-d\nwait 0.3\nclick 500 300\nwait 0.3\nshot editor\nquit\n"))
+        .unwrap();
     let run = Command::new(env!("CARGO_BIN_EXE_codey"))
         .current_dir(&repo)
-        .args(["b.rs", "--diff", "--script", script.to_str().unwrap(), "--script-out", out.to_str().unwrap()])
+        .args([file, "--diff", "--script", script.to_str().unwrap(), "--script-out", out.to_str().unwrap()])
         .output()
         .expect("run codey");
     let results = std::fs::read_to_string(out.join("result.txt")).unwrap_or_default();

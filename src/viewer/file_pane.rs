@@ -90,11 +90,7 @@ impl FilePane {
         self.editor.update(cx, |state, cx| {
             // An empty name is the editor's plain text.
             state.set_highlighter(config.language.unwrap_or(""), cx);
-            state.set_value(text, window, cx);
-            // After the text, here and wherever wrap is set: turned on before
-            // it, in an editor hidden behind the diff pane, the wrap map kept
-            // the old text's lines and drawing the editor later panicked.
-            state.set_soft_wrap(language::soft_wraps(config.language), window, cx);
+            replace_text(state, text, language::soft_wraps(config.language), window, cx);
         });
         self.block.text_replaced(cx);
         self.search.clear(cx);
@@ -141,10 +137,7 @@ impl FilePane {
                 if new_language {
                     state.set_highlighter(config.language.unwrap_or(""), cx);
                 }
-                state.set_value(text, window, cx);
-                if new_language {
-                    state.set_soft_wrap(language::soft_wraps(config.language), window, cx);
-                }
+                replace_text(state, text, language::soft_wraps(config.language), window, cx);
                 let last = state.text().lines_len().saturating_sub(1) as u32;
                 // The cursor first: putting it there asks the editor to
                 // reveal it, and the scroll set after this replaces that.
